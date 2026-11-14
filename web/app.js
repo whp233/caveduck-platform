@@ -289,10 +289,11 @@ async function showChat(chatId) {
 }
 
 function updateMeta(chat) {
-  const meta = chat?.messages?.length
-    ? `${chat.messages.length} 条消息 · ${chat.title}`
-    : '新会话';
-  $('#chat-meta').textContent = meta;
+  const bits = [];
+  if (chat?.messages?.length) bits.push(`${chat.messages.length} 条消息`);
+  if (chat?.memory?.summaryChars) bits.push(`摘要 ${chat.memory.summaryChars} 字`);
+  bits.push(chat?.title ?? '新会话');
+  $('#chat-meta').textContent = bits.join(' · ');
 }
 
 function bubble(m, { streaming = false } = {}) {
@@ -459,6 +460,124 @@ function renderPromptReport(report) {
   $('#prompt-report').textContent = lines.join('\n');
 }
 
+// ---------------------------------------------------------------- 记忆
+const MEMORY_KIND_LABEL = {
+  locked_note: '锁定笔记',
+  key_moment: '关键节点',
+  fact: '事实',
+  character_state: '角色状态',
+  summary: '摘要归档',
+};
+
+async function openMemory() {
+  if (!state.chatId) return;
+  const dlg = $('#memory-dialog');
+  if (!dlg.open) dlg.showModal();
+  await refreshMemory();
+}
+
+async function refreshMemory() {
+  if (!state.chatId) return;
+  try {
+    const panel = await api(`/api/chats/${encodeURIComponent(state.chatId)}/memories`);
+    renderMemory(panel);
+  } catch (err) { say(err.message, true); }
+}
+
+function renderMemory(panel) {
+  $('#memory-stats').textContent = panel.enabled === false
+    ? `自动压缩已关闭 · 未压缩 ${panel.uncompacted} 条 · 摘要 ${panel.summaryChars} 字`
+    : `未压缩 ${panel.uncompacted}/${panel.threshold} 条 · 保留最近 ${panel.keepRecent} 条原文 · `
+      + `摘要 ${panel.summaryChars} 字 · 归档 ${panel.counts?.summary ?? 0} 次`;
+  $('#memory-summary').textContent = panel.summary
+    || '（还没有摘要。攒够条数会自动压缩，也可以点「立即压缩」。）';
+
+  const box = $('#memory-list');
+  const items = (panel.items ?? []).filter((i) => i.kind !== 'summary');
+  if (!items.length) {
+    box.replaceChildren(el('div', { class: 'mem-empty', text: '还没有手动记忆条目。' }));
+    return;
+  }
+
+  const order = Object.keys(MEMORY_KIND_LABEL);
+  items.sort((a, b) => Number(b.pinned) - Number(a.pinned)
+    || order.indexOf(a.kind) - order.indexOf(b.kind)
+    || a.id - b.id);
+
+  box.replaceChildren(...items.map((it) => el('div', { class: `mem-item${it.pinned ? ' pinned' : ''}` },
+    el('span', { class: 'mem-kind', text: MEMORY_KIND_LABEL[it.kind] ?? it.kind }),
+    el('span', { class: 'mem-text', text: it.content }),
+    el('button', {
+      class: 'btn small',
+      text: it.pinned ? '取消钉' : '钉住',
+      onclick: () => toggleMemory(it),
+    }),
+    el('button', {
+      class: 'btn small danger',
+      text: '删除',
+      onclick: () => removeMemory(it),
+    }))));
+}
+
+async function compactMemory() {
+  const btn = $('#memory-compact');
+  btn.disabled = true;
+  btn.textContent = '压缩中…';
+  try {
+    const res = await api(`/api/chats/${encodeURIComponent(state.chatId)}/compact`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ force: true }),
+    });
+    if (res.ok && res.skipped) say('没有可压缩的内容');
+    else if (res.ok) say(`已压缩 ${res.compressed} 条，摘要 ${res.summaryChars} 字`);
+    else say(res.reason || '压缩失败', true);
+
+    await refreshMemory();
+    const fresh = await api(`/api/chats/${encodeURIComponent(state.chatId)}`).catch(() => null);
+    if (fresh) { state.chat = fresh; updateMeta(fresh); paintWidget(fresh.state); }
+  } catch (err) {
+    say(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '立即压缩';
+  }
+}
+
+async function addMemoryItem() {
+  const kind = $('#memory-kind').value;
+  const content = $('#memory-content').value.trim();
+  if (!content) { say('先写点内容', true); return; }
+  try {
+    await api(`/api/chats/${encodeURIComponent(state.chatId)}/memories`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind, content, pinned: $('#memory-pinned').checked }),
+    });
+    $('#memory-content').value = '';
+    $('#memory-pinned').checked = false;
+    await refreshMemory();
+  } catch (err) { say(err.message, true); }
+}
+
+async function toggleMemory(item) {
+  try {
+    await api(`/api/memories/${item.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pinned: !item.pinned }),
+    });
+    await refreshMemory();
+  } catch (err) { say(err.message, true); }
+}
+
+async function removeMemory(item) {
+  try {
+    await api(`/api/memories/${item.id}`, { method: 'DELETE' });
+    await refreshMemory();
+  } catch (err) { say(err.message, true); }
+}
+
 // ---------------------------------------------------------------- 设置
 async function openSettings() {
   try {
@@ -502,6 +621,11 @@ $('#back').addEventListener('click', () => { location.hash = '#/'; });
 $('#send').addEventListener('click', send);
 $('#stop').addEventListener('click', () => state.controller?.abort());
 $('#open-settings').addEventListener('click', openSettings);
+$('#open-memory').addEventListener('click', openMemory);
+$('#memory-close').addEventListener('click', () => $('#memory-dialog').close());
+$('#memory-refresh').addEventListener('click', refreshMemory);
+$('#memory-compact').addEventListener('click', compactMemory);
+$('#memory-add').addEventListener('click', addMemoryItem);
 $('#new-chat').addEventListener('click', () => {
   if (state.chat) startChat(state.chat.characterId);
 });

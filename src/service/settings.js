@@ -18,6 +18,11 @@ export const DEFAULT_SETTINGS = {
   retrieval: true,
   retrievalLimit: 3,
   stateProtocol: '',
+  // 记忆压缩（M4）
+  memory: true,
+  memoryThreshold: 24,      // 未压缩条数达到该值自动压缩
+  memoryKeepRecent: 8,      // 最近多少条保留原文
+  summaryMaxChars: 600,     // 摘要长度上限
 };
 
 const ENV_KEYS = {
@@ -43,6 +48,10 @@ function coerce(patch = {}) {
   if (patch.retrieval !== undefined) out.retrieval = !!patch.retrieval;
   if (patch.retrievalLimit !== undefined) out.retrievalLimit = Math.round(clamp(Number(patch.retrievalLimit) || 0, 0, 20));
   if (patch.stateProtocol !== undefined) out.stateProtocol = String(patch.stateProtocol);
+  if (patch.memory !== undefined) out.memory = !!patch.memory;
+  if (patch.memoryThreshold !== undefined) out.memoryThreshold = Math.round(clamp(Number(patch.memoryThreshold) || 0, 6, 500));
+  if (patch.memoryKeepRecent !== undefined) out.memoryKeepRecent = Math.round(clamp(Number(patch.memoryKeepRecent) || 0, 2, 40));
+  if (patch.summaryMaxChars !== undefined) out.summaryMaxChars = Math.round(clamp(Number(patch.summaryMaxChars) || 0, 200, 2000));
   return out;
 }
 

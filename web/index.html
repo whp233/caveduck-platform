@@ -38,6 +38,7 @@
         <div id="chat-meta" class="dim"></div>
       </div>
       <div class="chat-actions">
+        <button id="open-memory" class="btn small">记忆</button>
         <button id="new-chat" class="btn small">新会话</button>
         <button id="open-settings" class="btn small">模型</button>
       </div>
@@ -85,6 +86,36 @@
         <button value="save" class="btn primary" id="settings-save">保存</button>
       </menu>
     </form>
+  </dialog>
+
+  <!-- 记忆面板（M4） -->
+  <dialog id="memory-dialog">
+    <h3>记忆</h3>
+    <div id="memory-stats" class="dim"></div>
+    <div id="memory-summary" class="mem-summary"></div>
+    <div class="row mem-actions">
+      <button id="memory-compact" class="btn small primary">立即压缩</button>
+      <button id="memory-refresh" class="btn small">刷新</button>
+    </div>
+    <div id="memory-list" class="mem-list"></div>
+    <div class="mem-add">
+      <div class="grid2">
+        <label>类型
+          <select id="memory-kind">
+            <option value="locked_note">锁定笔记（永不压缩）</option>
+            <option value="key_moment">关键节点</option>
+            <option value="fact">事实</option>
+            <option value="character_state">角色状态</option>
+          </select>
+        </label>
+        <label class="mem-check"><input type="checkbox" id="memory-pinned"> 钉住</label>
+      </div>
+      <textarea id="memory-content" rows="2" placeholder="加一条要一直记住的内容…"></textarea>
+      <button id="memory-add" class="btn small">添加</button>
+    </div>
+    <menu>
+      <button id="memory-close" class="btn">关闭</button>
+    </menu>
   </dialog>
 
   <aside id="drawer" class="drawer" hidden>

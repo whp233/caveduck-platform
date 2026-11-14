@@ -24,6 +24,7 @@ import {
 } from '../core/state.js';
 import { getProvider } from '../providers/index.js';
 import { loadSettings, runtimeSettings } from './settings.js';
+import { MemoryService } from './memory.js';
 
 function publicMessage(m) {
   if (!m) return null;
@@ -65,6 +66,8 @@ export class ChatService {
     this.dataDir = dataDir ?? library.dataDir;
     this._settings = settings ?? null;
     this._provider = provider ?? null;
+    // 记忆压缩器持有本服务（用它的 db / provider / runtime 设置），不反向持有
+    this.memory = new MemoryService(this);
   }
 
   get db() {
@@ -83,7 +86,11 @@ export class ChatService {
 
   /** 全局设置 + 会话覆盖项 + 环境变量。 */
   runtime(chat) {
-    const merged = { ...this.settings, ...(chat?.settings_json ?? {}) };
+    // chat 是 getChat/listChats 的 hydrate 结果：覆盖项在 chat.settings（对象），
+    // 不是 chat.settings_json（那是原始字符串，spread 出来会变成一堆字符下标）。
+    const overrides = chat?.settings
+      ?? (typeof chat?.settings_json === 'string' ? JSON.parse(chat.settings_json || '{}') : {});
+    const merged = { ...this.settings, ...(overrides ?? {}) };
     return runtimeSettings(merged);
   }
 
@@ -137,6 +144,7 @@ export class ChatService {
       updatedAt: chat.updated_at,
       messages: msgs.map(publicMessage),
       counts: memories.memoryCounts(this.db, id),
+      memory: this.memory.status(id),
     };
   }
 
@@ -318,6 +326,11 @@ export class ChatService {
     }
     if (stateInfo) yield { type: 'state', ...stateInfo };
     yield { type: 'message', message: publicMessage(assistant), aborted };
+
+    // 记忆压缩在 done 之前「启动」、在响应结束后继续跑：不占这一轮的响应时间，
+    // 失败也不影响已生成内容。要等它完成用 chatService.memory.flush()。
+    this.memory.maybeCompact(chatId);
+
     yield { type: 'done', aborted, usage };
   }
 }

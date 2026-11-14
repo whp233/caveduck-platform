@@ -176,6 +176,21 @@ export function createServer({ library, chatService, webDir = WEB_DIR } = {}) {
         return sendError(res, 404, '未知的接口');
       }
 
+      // ------------------------------------------------------------ memories
+      const memMatch = /^\/api\/memories\/(\d+)$/.exec(pathname);
+      if (memMatch) {
+        const id = Number(memMatch[1]);
+        if (method === 'PATCH') {
+          const body = await readJson(req);
+          const updated = chats.memory.update(id, body);
+          return updated ? sendJson(res, 200, updated) : sendError(res, 404, '记忆不存在');
+        }
+        if (method === 'DELETE') {
+          return chats.memory.remove(id) ? sendJson(res, 200, { ok: true }) : sendError(res, 404, '记忆不存在');
+        }
+        return sendError(res, 405, '不支持的方法');
+      }
+
       // ---------------------------------------------------------- settings
       if (pathname === '/api/settings' && method === 'GET') {
         const s = runtimeSettings(loadSettings({ dataDir }));
@@ -221,6 +236,21 @@ export function createServer({ library, chatService, webDir = WEB_DIR } = {}) {
         }
         if (sub === '' && method === 'DELETE') {
           return chats.remove(chatId) ? sendJson(res, 200, { ok: true }) : sendError(res, 404, '会话不存在');
+        }
+        if (sub === '/memories' && method === 'GET') {
+          const panel = chats.memory.panel(chatId);
+          return panel ? sendJson(res, 200, panel) : sendError(res, 404, '会话不存在');
+        }
+        if (sub === '/memories' && method === 'POST') {
+          const body = await readJson(req);
+          const item = chats.memory.add(chatId, body);
+          return item ? sendJson(res, 201, item) : sendError(res, 404, '会话不存在');
+        }
+        if (sub === '/compact' && method === 'POST') {
+          const body = await readJson(req).catch(() => ({}));
+          const result = await chats.memory.compact(chatId, { force: body.force !== false });
+          if (!result.ok && result.reason === '会话不存在') return sendError(res, 404, '会话不存在');
+          return sendJson(res, result.ok ? 200 : 502, { ...result, status: chats.memory.status(chatId) });
         }
         if (sub === '/prompt' && method === 'POST') {
           const body = await readJson(req);

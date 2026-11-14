@@ -64,6 +64,22 @@ export async function* streamChat({ messages = [], signal, model = 'fake-echo' }
 }
 
 export async function complete({ messages = [] } = {}) {
+  const prompt = messages.map((m) => String(m.content ?? '')).join('\n');
   const last = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+
+  // 记忆压缩：给一段确定性的、像样的摘要，让「无 key 也能验收 M4」成立
+  if (prompt.includes('前情提要') || prompt.includes('本次要压缩的记录')) {
+    const old = /已有的前情提要（[^）]*）：\n([\s\S]*?)\n\n本次要压缩的记录/.exec(prompt)?.[1]?.trim();
+    const merge = old ? `此前的经过是：${old.slice(0, 80)}。` : '';
+    return {
+      text: `（本地假模型摘要）${merge}这一段里，两个人把话挑明了：钥匙的来历、校规第三条的含义、`
+        + `以及谁在夜里走过钟楼下的走廊。关系从试探变成有限度的合作，但舍监仍在暗处。`
+        + `时间是当晚十点前后，未解开的悬念是那扇一直锁着的门。`,
+      usage: null,
+      finishReason: 'stop',
+      raw: null,
+    };
+  }
+
   return { text: `（假补抽）${String(last).slice(0, 40)}`, usage: null, finishReason: 'stop', raw: null };
 }

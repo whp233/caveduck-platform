@@ -110,6 +110,18 @@ export const MIGRATIONS = [
       END;
     `,
   },
+  {
+    // M4：记忆压缩的进度标记。
+    // compacted_through_id 之前的消息已经进了摘要，不再重复压缩；
+    // 消息本身永不删除（可回看、可检索），只是不再进「本轮提示词」。
+    version: 2,
+    name: 'memory-compaction',
+    up: `
+      ALTER TABLE chat ADD COLUMN compacted_through_id INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE chat ADD COLUMN compacted_at INTEGER;
+      CREATE INDEX idx_chat_compacted ON chat(compacted_through_id);
+    `,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
