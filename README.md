@@ -1,6 +1,6 @@
 # caveduck-platform
 
-类 Caveduck 的本地 AI 角色扮演平台。**M0 数据层 + M1 卡系统 + M2 对话管线 + M3 状态栏已跑通；M4 记忆压缩未开始。**
+类 Caveduck 的本地 AI 角色扮演平台。**M0–M4 已跑通：数据层 / 卡系统 / 对话管线 / 状态栏 / 记忆压缩。**
 
 ```
 docs/01-research.md    调研：先例 / 原站功能面 / 技术点实测 / DZMM 方法论
@@ -9,22 +9,25 @@ docs/03-m1-report.md   M1 报告：卡系统
 docs/04-prior-art.md   2026-11 先例盘点：谁做过「更好的酒馆」、谁开源
 docs/05-m2-report.md   M2 报告：提示词管线 / provider / SSE / 会话
 docs/06-m3-report.md   M3 报告：状态栏三件套 / 校验 / 补抽 / 渲染
-src/core/              crc32 / png / charx / card / cardio / tokens / prompt / state —— 纯逻辑
+docs/07-usage.md       使用说明：怎么跑、怎么配模型、界面怎么用、怎么备份
+src/core/              crc32 / png / charx / card / cardio / tokens / prompt / state / memory —— 纯逻辑
 src/providers/         openai（兼容）/ fake（本地假模型）/ index（注册表）
-src/service/           library（卡库）/ chat（对话生命周期）/ settings（设置）
+src/service/           library（卡库）/ chat（对话生命周期）/ settings（设置）/ memory（压缩）
 src/store/             db(迁移) / characters / chats / messages / memories / search(FTS)
 src/server/app.js      node:http 路由 + API + SSE + 静态文件
 src/cli/import.js      命令行：导入 / 列表 / 详情 / 导出 / 删除
 web/                   卡库 + 对话视图（原生 ES 模块，无构建）
-tests/                 m0 42 · m1 71 · m2 51 · m3 38 项验收
+tests/                 m0 42 · m1 71 · m2 51 · m3 38 · m4 43 项验收
 ```
 
 ## 跑起来
 
+完整步骤见 **[docs/07-usage.md](docs/07-usage.md)**。最短路径：
+
 ```bash
-npm start              # http://127.0.0.1:8787（真模型，需要 key）
-npm run start:fake     # 不用 key，内置假模型，先把界面/流式跑通
-npm test               # 202 项验收
+npm run start:fake     # 不用 key，先把界面跑通 → http://127.0.0.1:8787
+npm start              # 真模型（先在界面「模型」里填 Base URL / 模型 / key）
+npm test               # 245 项验收
 ```
 
 第一次用：右上角「模型」填 Base URL（如 `https://api.deepseek.com/v1`）、模型名、API key。
@@ -58,8 +61,11 @@ node src/cli/import.js card.json  # 裸 JSON（v1 / v2 / v3 都吃）
 | GET/PUT | `/api/settings` | 模型设置（key 打码回显） |
 | GET/POST | `/api/chats?characterId=` | 会话列表 / 新建 |
 | GET/PATCH/DELETE | `/api/chats/:id` | 会话详情 / 改标题置顶 / 删除 |
-| POST | `/api/chats/:id/messages` | **SSE**：`{content}` → user / prompt / delta / usage / message / error / done |
+| POST | `/api/chats/:id/messages` | **SSE**：`{content}` → user / prompt / delta / usage / state / message / error / done |
 | POST | `/api/chats/:id/prompt` | 只组装不发送（提示词检查器） |
+| GET/POST | `/api/chats/:id/memory` | 记忆面板：状态 / 新增 |
+| PATCH/DELETE | `/api/chats/:id/memory/:mid` | 钉住 / 删除 |
+| POST | `/api/chats/:id/compact` | 立即压缩 |
 
 ## 已拍板的结论（都有实测证据）
 
@@ -70,6 +76,8 @@ node src/cli/import.js card.json  # 裸 JSON（v1 / v2 / v3 都吃）
    迷雾山庄的卡本身占 1522，所以记忆必须靠摘要 + 检索，不能全塞。
 5. **`post_history` 独立**：放历史末尾比放 system 中段遵从率高（83% vs 60%）。
 6. **中断保留半截输出**：`meta.aborted=true`，宁可留半句不留空。
+7. **记忆压缩靠「进度标记」而不是删消息**：`chat.compacted_through_id` 之前的消息已经进了摘要，
+   消息本身永不删除（可回看、可 FTS 检索），只是不再进本轮提示词；压缩失败就不推进标记。
 
 ## 先例
 
@@ -91,6 +99,14 @@ state_vars    模型每轮只能填这些字段
 （字段白名单 / `txt_*` 保护 / AFF 0–100 且单轮 ±5 / TIME 不回退）、合并进 `chat.state_json`
 → 前端按模板渲染。漏写时自动非流式补抽一次。原文留在 `message.raw`，剥完的正文进 `body`。
 
+## 记忆（M4）
+
+聊到「最近 8 条之外、还没压缩的超过 24 条」时，后台把最老的一段交给模型压成 200–400 字摘要，
+写进 `chat.summary` 并推进 `compacted_through_id`；摘要每轮都进提示词。
+**锁定笔记 / 事实 / 角色状态**是结构化记忆，永不参与压缩，直接进提示词。
+面板里可以立即压缩、手动加条目、钉住、删除。
+
 ## 下一步
 
-M4 记忆压缩：滚动摘要 + 分层记忆面板 + 100 轮漂移验收。详见 `HANDOFF.md`。
+M5 卡编辑器（12 段表单）· M6 打磨（reroll / 续写 / prompt 逐段全文视图 / 多 provider 原生接口）。
+详见 `HANDOFF.md`。
