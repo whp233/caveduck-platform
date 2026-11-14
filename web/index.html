@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>caveduck · 卡库</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">caveduck</span>
+      <span class="sub">本地角色卡库</span>
+    </div>
+    <div class="tools">
+      <input id="search" type="search" placeholder="搜索名字 / 昵称" autocomplete="off">
+      <button id="import-btn" class="btn primary">导入卡</button>
+      <input id="file" type="file" multiple accept=".png,.charx,.json,image/png,application/json" hidden>
+    </div>
+  </header>
+
+  <main>
+    <section id="empty" class="empty" hidden>
+      <h1>卡库还是空的</h1>
+      <p>把 SillyTavern 的 PNG 角色卡、.charx 卡包或 card.json 拖到这个窗口，或者点右上角「导入卡」。</p>
+      <p class="dim">数据落在 <code>data/platform.db</code>，头像在 <code>data/assets/</code>。</p>
+    </section>
+
+    <div id="grid" class="grid"></div>
+  </main>
+
+  <aside id="drawer" class="drawer" hidden>
+    <button id="close" class="close" aria-label="关闭">×</button>
+    <div id="drawer-body"></div>
+  </aside>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

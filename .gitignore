@@ -1,0 +1,25 @@
+# 运行时数据与产物
+data/*.db
+data/*.db-*
+data/assets/
+out/
+*.log
+
+# 依赖 / 构建
+node_modules/
+dist/
+.tmp/
+
+# 编辑器与系统
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# 本地配置与密钥（绝不入库）
+config.local.json
+*.local.json
+.env
+.env.*

@@ -1,0 +1,236 @@
+// 卡库（service 层）：把 core 的纯字节能力接到文件系统 + 数据库上。
+//
+// 职责边界：
+//   core/cardio.js  字节 → {卡, 头像}
+//   store/*         卡 → 数据库行
+//   service/library 文件 → 数据库 → 文件（头像、导出件）
+// 头像单独存文件而不是塞进 SQLite：卡可能有几 MB 立绘，放 BLOB 会让备份和列表查询都变慢。
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { openStore } from '../store/index.js';
+import { newId } from '../store/db.js';
+import * as chars from '../store/characters.js';
+import * as chats from '../store/chats.js';
+import { importBuffer, exportBuffer, filenameFor } from '../core/cardio.js';
+import { normalizeCard, cardSummary, cardName, validateCard, mergeCard } from '../core/card.js';
+
+export const DEFAULT_DATA_DIR = path.join(import.meta.dirname, '..', '..', 'data');
+export const ASSET_URL_PREFIX = '/assets/';
+
+const EXT_MIME = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  avif: 'image/avif',
+};
+
+/** 头像落盘：assets/<id>.<ext>，库里只存相对路径。 */
+function writeAvatar(dataDir, id, avatar) {
+  const ext = (avatar.ext || 'png').toLowerCase().replace('jpeg', 'jpg');
+  const rel = `assets/${id}.${ext}`;
+  fs.mkdirSync(path.join(dataDir, 'assets'), { recursive: true });
+  fs.writeFileSync(path.join(dataDir, rel), avatar.data);
+  return rel;
+}
+
+function removeAvatar(dataDir, relPath) {
+  if (!relPath) return false;
+  const abs = path.resolve(dataDir, relPath);
+  if (!abs.startsWith(path.resolve(dataDir) + path.sep)) return false;   // 别删到库外面
+  try {
+    fs.unlinkSync(abs);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export class Library {
+  constructor({ store, dataDir = DEFAULT_DATA_DIR } = {}) {
+    this.store = store ?? openStore();
+    this.dataDir = dataDir;
+    this.assetsDir = path.join(dataDir, 'assets');
+    fs.mkdirSync(this.assetsDir, { recursive: true });
+  }
+
+  static open(opts = {}) {
+    return new Library(opts);
+  }
+
+  // -------------------------------------------------------------------------
+  // 查询
+  // -------------------------------------------------------------------------
+  list({ q } = {}) {
+    return chars.listCharacters(this.store.db, { q }).map((row) => this.decorate(row));
+  }
+
+  get(id) {
+    const row = chars.getCharacter(this.store.db, id);
+    return row ? this.decorate(row) : null;
+  }
+
+  /** id → 精确名 → 唯一子串。重名/多命中就返回 null（让调用方列候选，不要瞎猜）。 */
+  findByRef(ref) {
+    if (!ref) return null;
+    const direct = this.get(ref);
+    if (direct) return direct;
+    const items = this.list({ q: ref });
+    const exact = items.find((r) => r.name === ref || r.nickname === ref);
+    if (exact) return exact;
+    return items.length === 1 ? items[0] : null;
+  }
+
+  /** 子串命中的候选（CLI 报「找到多张」时用）。 */
+  candidates(ref) {
+    return this.list({ q: ref });
+  }
+
+  decorate(row) {
+    const card = row.card ?? {};
+    return {
+      id: row.id,
+      name: row.name,
+      nickname: row.nickname,
+      tags: row.tags ?? [],
+      worldId: row.world_id,
+      chatCount: row.chat_count ?? this.chatCount(row.id),
+      avatarPath: row.avatar_path,
+      avatarUrl: row.avatar_path ? `${ASSET_URL_PREFIX}${path.basename(row.avatar_path)}` : null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      summary: cardSummary(card),
+    };
+  }
+
+  chatCount(id) {
+    return chats.listChats(this.store.db, { characterId: id }).length;
+  }
+
+  /** 详情：卡 + 校验结果（前端详情页直接显示问题，不用自己算）。 */
+  detail(id) {
+    const row = this.get(id);
+    if (!row) return null;
+    const character = chars.getCharacter(this.store.db, id);
+    const check = validateCard(character.card);
+    return { ...row, card: character.card, check };
+  }
+
+  // -------------------------------------------------------------------------
+  // 写入
+  // -------------------------------------------------------------------------
+  /** 新建空卡。 */
+  create({ name = '未命名', card } = {}) {
+    const c = card ? normalizeCard(card, { defaultName: name }).card : undefined;
+    const row = chars.createCharacter(this.store.db, { name, card: c });
+    return this.detail(row.id);
+  }
+
+  importBytes(buf, { filename = '', name } = {}) {
+    const result = importBuffer(buf, { filename, defaultName: name || '未命名' });
+    const id = newId();
+    const avatarPath = result.avatar ? writeAvatar(this.dataDir, id, result.avatar) : null;
+    const card = result.card;
+    const name2 = name || cardName(card, '未命名');
+    const row = chars.createCharacter(this.store.db, {
+      id,
+      name: name2,
+      nickname: card.data.nickname ?? '',
+      card,
+      avatarPath,
+      tags: card.data.tags ?? [],
+    });
+    return {
+      character: this.detail(row.id),
+      format: result.format,
+      sourceSpec: result.sourceSpec,
+      warnings: result.warnings,
+      extra: result.extra,
+    };
+  }
+
+  importFile(file, opts = {}) {
+    const buf = fs.readFileSync(file);
+    return this.importBytes(buf, { filename: path.basename(file), ...opts });
+  }
+
+  update(id, patch = {}) {
+    const cur = chars.getCharacter(this.store.db, id);
+    if (!cur) return null;
+    const nextCard = patch.card ? mergeCard(cur.card, patch.card) : undefined;
+    const row = chars.updateCharacter(this.store.db, id, {
+      ...patch,
+      ...(nextCard ? { card: nextCard, name: patch.name ?? cardName(nextCard, cur.name) } : {}),
+    });
+    return row ? this.detail(id) : null;
+  }
+
+  /** 复制一张卡（连同头像文件另存一份）。 */
+  duplicate(id) {
+    const row = chars.getCharacter(this.store.db, id);
+    if (!row) return null;
+    const newCardId = newId();
+    const avatar = row.avatar_path ? this.readAvatar(row.avatar_path) : null;
+    const avatarPath = avatar
+      ? writeAvatar(this.dataDir, newCardId, { data: avatar, ext: path.extname(row.avatar_path).slice(1) || 'png' })
+      : null;
+    const baseName = cardName(row.card, row.name || '未命名');
+    const card = { ...row.card, data: { ...row.card.data, name: `${baseName} 副本` } };
+    chars.createCharacter(this.store.db, {
+      id: newCardId,
+      name: card.data.name,
+      nickname: row.nickname,
+      card,
+      avatarPath,
+      tags: row.tags ?? [],
+    });
+    return this.detail(newCardId);
+  }
+
+  remove(id) {
+    const cur = chars.getCharacter(this.store.db, id);
+    if (!cur) return false;
+    const ok = chars.deleteCharacter(this.store.db, id);
+    if (ok) removeAvatar(this.dataDir, cur.avatar_path);
+    return ok;
+  }
+
+  // -------------------------------------------------------------------------
+  // 导出
+  // -------------------------------------------------------------------------
+  export(id, { format = 'png', spec = 'v3' } = {}) {
+    const row = chars.getCharacter(this.store.db, id);
+    if (!row) return null;
+    const avatar = row.avatar_path ? this.readAvatar(row.avatar_path) : null;
+    const out = exportBuffer(row.card, { format, spec, avatar });
+    const filename = out.filename || filenameFor(row.card, out.ext);
+    return { ...out, filename };
+  }
+
+  readAvatar(relPath) {
+    try {
+      return fs.readFileSync(path.resolve(this.dataDir, relPath));
+    } catch {
+      return null;
+    }
+  }
+
+  avatarFile(relPath) {
+    if (!relPath) return null;
+    const abs = path.resolve(this.dataDir, relPath);
+    if (!abs.startsWith(path.resolve(this.dataDir) + path.sep)) return null;
+    if (!fs.existsSync(abs)) return null;
+    const ext = path.extname(abs).slice(1).toLowerCase();
+    return { file: abs, mime: EXT_MIME[ext] ?? 'application/octet-stream' };
+  }
+
+  close() {
+    this.store.close();
+  }
+}
+
+export function openLibrary(opts = {}) {
+  return Library.open(opts);
+}

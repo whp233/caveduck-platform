@@ -1,0 +1,223 @@
+// HTTP 层：node:http 手写路由，零依赖。
+//
+// 只做三件事：把请求翻译成 library 调用、把结果翻成 JSON、把 web/ 和 data/assets 当静态文件发。
+// 绑定 127.0.0.1，本地单用户，不做鉴权（写在 docs/02-plan.md §2 的选型里）。
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { CardImportError } from '../core/cardio.js';
+
+const WEB_DIR = path.join(import.meta.dirname, '..', '..', 'web');
+const MAX_BODY = 64 * 1024 * 1024;   // 带立绘的卡包可能几 MB，给到 64MB
+
+const STATIC_MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+};
+
+function sendJson(res, status, value) {
+  const body = Buffer.from(JSON.stringify(value), 'utf8');
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': body.length,
+    'cache-control': 'no-store',
+  });
+  res.end(body);
+}
+
+function sendError(res, status, message, extra = {}) {
+  sendJson(res, status, { error: message, ...extra });
+}
+
+function sendFile(res, file, { download = null, mime } = {}) {
+  let stat;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    return sendError(res, 404, '文件不存在');
+  }
+  if (!stat.isFile()) return sendError(res, 404, '不是文件');
+  const type = mime ?? STATIC_MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream';
+  const headers = { 'content-type': type, 'content-length': stat.size };
+  if (download) headers['content-disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(download)}`;
+  res.writeHead(200, headers);
+  fs.createReadStream(file).pipe(res);
+  return undefined;
+}
+
+function readBody(req, limit = MAX_BODY) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) {
+        reject(Object.assign(new Error(`请求体超过 ${limit} 字节`), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJson(req) {
+  const buf = await readBody(req, 8 * 1024 * 1024);
+  if (!buf.length) return {};
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch (err) {
+    throw Object.assign(new Error(`JSON 解析失败：${err.message}`), { status: 400 });
+  }
+}
+
+/** 统一的「安全地把 URL 路径映射到目录内文件」。 */
+function safeJoin(root, urlPath) {
+  const rel = decodeURIComponent(urlPath).replace(/^\/+/, '');
+  const abs = path.resolve(root, rel);
+  const base = path.resolve(root);
+  if (abs !== base && !abs.startsWith(base + path.sep)) return null;
+  return abs;
+}
+
+/**
+ * @param {{library: import('../service/library.js').Library, webDir?: string}} opts
+ */
+export function createServer({ library, webDir = WEB_DIR } = {}) {
+  if (!library) throw new Error('createServer 需要 library');
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const { pathname } = url;
+    const method = req.method ?? 'GET';
+
+    try {
+      // ---------------------------------------------------------------- api
+      if (pathname === '/api/health' && method === 'GET') {
+        return sendJson(res, 200, { ok: true, cards: library.list().length, node: process.version });
+      }
+
+      if (pathname === '/api/characters' && method === 'GET') {
+        const items = library.list({ q: url.searchParams.get('q') || undefined });
+        return sendJson(res, 200, { items, total: items.length });
+      }
+
+      if (pathname === '/api/characters' && method === 'POST') {
+        const body = await readJson(req);
+        const created = library.create(body);
+        return sendJson(res, 201, created);
+      }
+
+      if (pathname === '/api/characters/import' && method === 'POST') {
+        const buf = await readBody(req);
+        const filename = url.searchParams.get('filename')
+          || decodeURIComponent(req.headers['x-filename'] ?? '')
+          || 'upload';
+        const name = url.searchParams.get('name') || undefined;
+        const out = library.importBytes(buf, { filename, name });
+        return sendJson(res, 201, out);
+      }
+
+      const apiMatch = /^\/api\/characters\/([^/]+)(\/[a-z-]+)?$/.exec(pathname);
+      if (apiMatch) {
+        const id = decodeURIComponent(apiMatch[1]);
+        const sub = apiMatch[2] ?? '';
+
+        if (sub === '' && method === 'GET') {
+          const detail = library.detail(id);
+          return detail ? sendJson(res, 200, detail) : sendError(res, 404, '角色不存在');
+        }
+        if (sub === '' && method === 'PATCH') {
+          const body = await readJson(req);
+          const updated = library.update(id, body);
+          return updated ? sendJson(res, 200, updated) : sendError(res, 404, '角色不存在');
+        }
+        if (sub === '' && method === 'DELETE') {
+          return library.remove(id) ? sendJson(res, 200, { ok: true }) : sendError(res, 404, '角色不存在');
+        }
+        if (sub === '/duplicate' && method === 'POST') {
+          const dup = library.duplicate(id);
+          return dup ? sendJson(res, 201, dup) : sendError(res, 404, '角色不存在');
+        }
+        if (sub === '/export' && method === 'GET') {
+          const format = url.searchParams.get('format') || 'png';
+          const spec = url.searchParams.get('spec') || 'v3';
+          const out = library.export(id, { format, spec });
+          if (!out) return sendError(res, 404, '角色不存在');
+          res.writeHead(200, {
+            'content-type': out.mime,
+            'content-length': out.data.length,
+            'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(out.filename)}`,
+          });
+          return res.end(out.data);
+        }
+        return sendError(res, 404, '未知的接口');
+      }
+
+      // /api/ 下的其余路径：没匹配到路由就是 404；方法不对是 405
+      if (pathname.startsWith('/api/')) {
+        return sendError(res, method === 'GET' || method === 'HEAD' ? 404 : 405, '未知的接口');
+      }
+
+      // ------------------------------------------------------------- assets
+      if (pathname.startsWith('/assets/')) {
+        const file = safeJoin(path.join(library.dataDir, 'assets'), pathname.slice('/assets/'.length));
+        if (!file) return sendError(res, 400, '非法路径');
+        return sendFile(res, file);
+      }
+
+      // ------------------------------------------------------------- static
+      if (method === 'GET' || method === 'HEAD') {
+        const target = pathname === '/' ? '/index.html' : pathname;
+        const file = safeJoin(webDir, target);
+        if (!file) return sendError(res, 400, '非法路径');
+        if (fs.existsSync(file) && fs.statSync(file).isFile()) return sendFile(res, file);
+        // 单页应用：未知路径回 index.html，前端自己路由
+        return sendFile(res, path.join(webDir, 'index.html'));
+      }
+
+      return sendError(res, 405, `不支持 ${method}`);
+    } catch (err) {
+      if (err instanceof CardImportError) {
+        return sendJson(res, 422, {
+          error: err.message,
+          issues: err.issues,
+          warnings: err.warnings,
+          format: err.format,
+        });
+      }
+      const status = err?.status ?? 500;
+      if (status >= 500) console.error('[500]', req.method, pathname, err);
+      return sendError(res, status, err?.message ?? '服务器内部错误');
+    }
+  });
+
+  server.library = library;
+  return server;
+}
+
+/** 起服务。port=0 时由系统分配（测试用）。 */
+export function start({ port = 8787, host = '127.0.0.1', library, webDir } = {}) {
+  const server = createServer({ library, webDir });
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => {
+      const addr = server.address();
+      resolve({ server, port: addr.port, url: `http://${host}:${addr.port}` });
+    });
+  });
+}

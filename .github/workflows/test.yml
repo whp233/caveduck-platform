@@ -1,0 +1,22 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: 语法自检
+        run: node --version && for f in src/**/*.js src/*.js web/app.js tests/*.mjs; do node --check "$f" || exit 1; done
+      - name: M0 数据层
+        run: node tests/m0.mjs
+      - name: M1 卡系统
+        run: node tests/m1.mjs

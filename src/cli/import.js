@@ -1,0 +1,133 @@
+// 命令行：导入 / 列表 / 详情 / 导出 / 删除。给「不想开浏览器」的场景用。
+//
+//   node src/cli/import.js 卡.png 卡2.charx 卡3.json
+//   node src/cli/import.js --list
+//   node src/cli/import.js --show 迷雾山庄
+//   node src/cli/import.js --export 迷雾山庄 --format charx --out ./
+//   node src/cli/import.js --delete 迷雾山庄
+//
+// 卡可以按 id 或名字引用（名字要唯一，重名时用 id）。
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { openLibrary } from '../service/library.js';
+import { CardImportError } from '../core/cardio.js';
+
+const args = process.argv.slice(2);
+const flag = (name) => {
+  const i = args.indexOf(`--${name}`);
+  return i >= 0 ? args[i + 1] : undefined;
+};
+const has = (name) => args.includes(`--${name}`);
+
+const library = openLibrary({
+  dataDir: process.env.CAVEDUCK_DATA || undefined,
+});
+
+function fmtSize(n) {
+  return n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)}M` : n > 1024 ? `${(n / 1024).toFixed(0)}K` : `${n}B`;
+}
+
+/** 解析「id / 名字」：找不到或命中多张就列候选，不猜。 */
+function resolve(ref) {
+  const hit = library.findByRef(ref);
+  if (hit) return hit;
+  const cands = library.candidates(ref);
+  if (!cands.length) {
+    console.error(`找不到卡：${ref}`);
+    process.exitCode = 1;
+    return null;
+  }
+  console.error(`「${ref}」命中 ${cands.length} 张，写得更具体或用 id：`);
+  for (const c of cands) console.error(`  ${c.name}  id=${c.id}`);
+  process.exitCode = 1;
+  return null;
+}
+
+function printList() {
+  const items = library.list();
+  if (!items.length) {
+    console.log('卡库是空的。导入：node src/cli/import.js 某张卡.png');
+    return;
+  }
+  console.log(`${items.length} 张卡：`);
+  for (const it of items) {
+    const s = it.summary;
+    console.log(`  ${it.name}`);
+    console.log(`    id=${it.id}  标签=${s.tags.join('/') || '-'}  文本=${s.chars}字  开场=${s.greetingCount + 1}  会话=${it.chatCount}`);
+    console.log(`    头像=${it.avatarUrl ?? '-'}  spec=${s.spec}`);
+  }
+}
+
+function printDetail(ref) {
+  const hit = resolve(ref);
+  if (!hit) return;
+  const d = library.detail(hit.id);
+  const s = d.summary;
+  console.log(`# ${d.name}`);
+  console.log(`id: ${d.id}`);
+  console.log(`spec: ${s.spec}  标签: ${s.tags.join(', ') || '-'}  世界: ${d.worldId ?? '-'}`);
+  console.log(`文本: ${s.chars} 字  开场白: ${s.greetingCount + 1}  世界书条目: ${s.bookEntries}  资源: ${s.assetCount}`);
+  console.log(`头像: ${d.avatarUrl ?? '-'}`);
+  console.log('\n各段字数:');
+  for (const [k, v] of Object.entries(s.sections)) if (v) console.log(`  ${k.padEnd(28)} ${v}`);
+  if (d.check.warnings.length) {
+    console.log('\n提示:');
+    for (const w of d.check.warnings) console.log(`  - ${w}`);
+  }
+}
+
+function importFiles(files) {
+  let ok = 0;
+  for (const f of files) {
+    try {
+      const out = library.importFile(f);
+      ok++;
+      const s = out.character.summary;
+      console.log(`导入 ${path.basename(f)} → ${out.character.name}`);
+      console.log(`  格式=${out.format} 源spec=${out.sourceSpec} 文本=${s.chars}字 标签=${s.tags.join('/') || '-'}`);
+      for (const w of out.warnings) console.log(`  提示: ${w}`);
+    } catch (err) {
+      process.exitCode = 1;
+      if (err instanceof CardImportError) {
+        console.error(`失败 ${path.basename(f)}：${err.message}`);
+        for (const i of err.issues) console.error(`  - ${i}`);
+      } else {
+        console.error(`失败 ${path.basename(f)}：${err.message}`);
+      }
+    }
+  }
+  if (files.length > 1) console.log(`\n完成 ${ok}/${files.length}`);
+}
+
+function exportCard(ref, format) {
+  const hit = resolve(ref);
+  if (!hit) return;
+  const out = library.export(hit.id, { format, spec: has('v2') ? 'v2' : 'v3' });
+  const dir = flag('out') || '.';
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, out.filename);
+  fs.writeFileSync(file, out.data);
+  console.log(`导出 ${hit.name} → ${file} (${fmtSize(out.data.length)}, ${out.mime})`);
+  if (out.dropped.length) console.log(`  有损字段: ${out.dropped.join(', ')}`);
+}
+
+function deleteCard(ref) {
+  const hit = resolve(ref);
+  if (!hit) return;
+  library.remove(hit.id);
+  console.log(`已删除 ${hit.name}（${hit.id}）`);
+}
+
+const files = args.filter((a, i) => !a.startsWith('--') && !(i > 0 && args[i - 1].startsWith('--')));
+
+if (has('list')) printList();
+else if (has('show')) printDetail(flag('show'));
+else if (has('export')) exportCard(flag('export'), flag('format') || 'png');
+else if (has('delete')) deleteCard(flag('delete'));
+else if (files.length) importFiles(files);
+else {
+  console.log('用法: node src/cli/import.js <卡文件...> | --list | --show <id|名字> | --export <id|名字> [--format png|charx|json] [--v2] [-out DIR] | --delete <id|名字>');
+}
+
+library.close();
