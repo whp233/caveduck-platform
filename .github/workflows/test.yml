@@ -26,3 +26,7 @@ jobs:
         run: node tests/m2.mjs
       - name: M3 状态栏
         run: node tests/m3.mjs
+      - name: M4 记忆
+        run: node tests/m4.mjs
+      - name: M6 打磨
+        run: node tests/m6.mjs

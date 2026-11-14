@@ -566,3 +566,39 @@ body.dragging::after {
   .bubble, .card, .composer { border-width: 2px; }
 }
 
+
+/* ------------------------------------------------------- 消息操作与检查器 */
+.msg-actions {
+  display: flex; gap: var(--sp-2); margin-block-start: 2px;
+  opacity: 0; transition: opacity var(--dur-1) var(--ease);
+}
+.msg:hover .msg-actions, .msg:focus-within .msg-actions { opacity: 1; }
+@media (hover: none) { .msg-actions { opacity: .85; } }
+
+.link-btn {
+  padding: 0; border: 0; background: none; cursor: pointer;
+  font: inherit; font-size: 11px; color: var(--text-faint);
+  border-block-end: 1px solid transparent;
+  transition: color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
+}
+.link-btn:hover { color: var(--accent); border-block-end-color: var(--accent-line); }
+.link-btn:focus-visible { outline-offset: 1px; border-radius: 3px; }
+
+.bubble.editing { display: flex; flex-direction: column; gap: var(--sp-2); inline-size: 100%; }
+.bubble-edit {
+  field-sizing: content; resize: vertical; min-block-size: 72px;
+  padding: var(--sp-2) var(--sp-3); font: inherit; line-height: 1.55;
+  color: var(--text); background: var(--bg-sunken);
+  border: 1px solid var(--accent-line); border-radius: var(--r-sm);
+  outline: none;
+}
+.edit-actions { display: flex; gap: var(--sp-2); justify-content: flex-end; }
+
+.prompt-full {
+  max-block-size: 52vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  padding: var(--sp-3); border-radius: var(--r-sm);
+  background: var(--bg-sunken); border: 1px solid var(--line);
+  font-family: var(--font-mono); font-size: 12px; line-height: 1.6; color: var(--text-dim);
+}
+#prompt-dialog { inline-size: min(760px, 94vw); }
+#prompt-dialog h3 { margin-block-end: var(--sp-2); }

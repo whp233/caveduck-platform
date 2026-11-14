@@ -338,12 +338,50 @@ function updateMeta(chat) {
   $('#chat-meta').textContent = bits.join(' · ');
 }
 
-function bubble(m, { streaming = false } = {}) {
+function bubble(m, { streaming = false, last = false } = {}) {
   const role = m.role === 'user' ? 'user' : 'assistant';
   const body = m.body || m.raw || '';
-  return el('div', { class: `msg ${role}${streaming ? ' streaming' : ''}`, dataset: { id: m.id ?? '' } },
+  const node = el('div', { class: `msg ${role}${streaming ? ' streaming' : ''}`, dataset: { id: m.id ?? '' } },
     el('div', { class: 'bubble', text: body || (streaming ? '' : '（空）') }),
     el('div', { class: 'stamp', text: m.createdAt ? fmtTime(m.createdAt) : (streaming ? '生成中…' : '') }));
+
+  if (!streaming && m.id) {
+    const actions = [];
+    if (role === 'assistant') {
+      actions.push(el('button', {
+        class: 'link-btn', type: 'button', text: '重生成',
+        onclick: () => regenerate(m.id),
+      }));
+      if (last) {
+        actions.push(el('button', {
+          class: 'link-btn', type: 'button', text: '续写',
+          onclick: () => continueReply(),
+        }));
+      }
+    } else {
+      actions.push(el('button', {
+        class: 'link-btn', type: 'button', text: '编辑',
+        onclick: () => startEdit(node, m),
+      }));
+      actions.push(el('button', {
+        class: 'link-btn', type: 'button', text: '从这重来',
+        onclick: () => regenerate(m.id, { fromUser: true }),
+      }));
+    }
+    actions.push(el('button', {
+      class: 'link-btn', type: 'button', text: '复制',
+      onclick: () => copyText(body),
+    }));
+    node.append(el('div', { class: 'msg-actions' }, actions));
+  }
+  return node;
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    say('已复制');
+  } catch { say('复制失败', true); }
 }
 
 function renderMessages(list) {
@@ -353,7 +391,7 @@ function renderMessages(list) {
       el('p', { text: '这是新会话。' }),
       el('p', { class: 'dim', text: '开场白、场景和角色设定已经在提示词里了；直接说第一句话，或者先点「模型」配好 API。' })));
   }
-  for (const m of list) messagesEl.append(bubble(m));
+  list.forEach((m, i) => messagesEl.append(bubble(m, { last: i === list.length - 1 && m.role === 'assistant' })));
   scrollToBottom(true);
 }
 
@@ -382,14 +420,14 @@ function syncSendState() {
   btn.disabled = state.streaming || inputEl.value.trim() === '';
 }
 
-/** 解 SSE：把响应体按事件切开，逐个回调。 */
-async function streamSend(chatId, content, onEvent) {
+/** 解 SSE：把响应体按事件切开，逐个回调。path 可以是任意会返回 SSE 的接口。 */
+async function streamRequest(path, body, onEvent) {
   const controller = new AbortController();
   state.controller = controller;
-  const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}/messages`, {
+  const res = await fetch(path, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ content }),
+    body: JSON.stringify(body ?? {}),
     signal: controller.signal,
   });
   if (!res.ok || !res.body) {
@@ -424,6 +462,127 @@ async function streamSend(chatId, content, onEvent) {
     }
   }
   if (buf.trim()) dispatch(buf);
+}
+
+function streamSend(chatId, content, onEvent) {
+  return streamRequest(`/api/chats/${encodeURIComponent(chatId)}/messages`, { content }, onEvent);
+}
+
+/** 重生成 / 从某条用户消息重来。fromUser 时先用仅用户消息的位置当锚点。 */
+async function regenerate(messageId, { fromUser = false } = {}) {
+  if (state.streaming || !state.chatId) return;
+  setStreaming(true);
+  let failed = null;
+  let streamNode = null;
+  let text = '';
+
+  try {
+    await streamRequest(`/api/chats/${encodeURIComponent(state.chatId)}/regenerate`, { messageId }, (type, ev) => {
+      if (type === 'rolled-back') {
+        messagesEl.querySelectorAll('.msg[data-id]').forEach((n) => {
+          if (Number(n.dataset.id) >= ev.removedFrom) n.remove();
+        });
+      } else if (type === 'delta') {
+        if (!streamNode) {
+          const node = el('div', { class: 'msg assistant streaming' }, el('div', { class: 'bubble', text: '' }));
+          streamNode = node.querySelector('.bubble');
+          messagesEl.append(node);
+        }
+        text += ev.text;
+        streamNode.textContent = text;
+        scrollToBottom();
+      } else if (type === 'error') {
+        failed = ev.message;
+      }
+    });
+  } catch (err) {
+    failed = err.name === 'AbortError' ? null : err.message;
+  } finally {
+    state.controller = null;
+    setStreaming(false);
+    if (failed) messagesEl.append(el('div', { class: 'notice warn', text: `出错了：${failed}` }));
+    await refreshChat();
+  }
+}
+
+/** 续写：把增量接在最后一条助手气泡后面。 */
+async function continueReply() {
+  if (state.streaming || !state.chatId) return;
+  const nodes = [...messagesEl.querySelectorAll('.msg.assistant')];
+  const target = nodes.at(-1);
+  const targetBubble = target?.querySelector('.bubble');
+  const baseText = targetBubble?.textContent ?? '';
+  setStreaming(true);
+  let failed = null;
+  let text = '';
+
+  try {
+    await streamRequest(`/api/chats/${encodeURIComponent(state.chatId)}/continue`, {}, (type, ev) => {
+      if (type === 'delta') {
+        text += ev.text;
+        if (targetBubble) targetBubble.textContent = baseText + text;
+        target?.classList.add('streaming');
+        scrollToBottom();
+      } else if (type === 'error') {
+        failed = ev.message;
+      }
+    });
+  } catch (err) {
+    failed = err.name === 'AbortError' ? null : err.message;
+  } finally {
+    state.controller = null;
+    target?.classList.remove('streaming');
+    setStreaming(false);
+    if (failed) messagesEl.append(el('div', { class: 'notice warn', text: `出错了：${failed}` }));
+    await refreshChat();
+  }
+}
+
+/** 原地编辑一条消息，保存后可选择从这里重生成。 */
+function startEdit(node, message) {
+  const bubbleEl = node.querySelector('.bubble');
+  if (!bubbleEl || node.querySelector('.bubble-edit')) return;
+  const area = el('textarea', { class: 'bubble-edit', rows: '3' });
+  area.value = message.body ?? '';
+  const actions = el('div', { class: 'edit-actions' },
+    el('button', {
+      class: 'btn small primary',
+      type: 'button',
+      text: '保存',
+      onclick: async () => {
+        const body = area.value.trim();
+        if (!body) { say('正文不能为空', true); return; }
+        try {
+          await api(`/api/chats/${encodeURIComponent(state.chatId)}/messages/${message.id}`, {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ body }),
+          });
+          await refreshChat();
+          say('已保存');
+          if (message.role === 'user' && confirm('要从这条重新生成后面的回复吗？')) {
+            await regenerate(message.id, { fromUser: true });
+          }
+        } catch (err) { say(err.message, true); }
+      },
+    }),
+    el('button', { class: 'btn small', type: 'button', text: '取消', onclick: () => refreshChat() }));
+
+  bubbleEl.replaceWith(el('div', { class: 'bubble editing' }, area, actions));
+  area.focus();
+  area.setSelectionRange(area.value.length, area.value.length);
+}
+
+/** 从服务端重新拉一次会话，DOM 以服务端为准重建（动作类操作后统一走这里）。 */
+async function refreshChat() {
+  if (!state.chatId) return null;
+  const fresh = await api(`/api/chats/${encodeURIComponent(state.chatId)}`).catch(() => null);
+  if (!fresh) return null;
+  state.chat = fresh;
+  renderMessages(fresh.messages ?? []);
+  paintWidget(fresh.state);
+  updateMeta(fresh);
+  return fresh;
 }
 
 async function send() {
@@ -488,14 +647,7 @@ async function send() {
     if (failed) {
       messagesEl.append(el('div', { class: 'notice warn', text: `出错了：${failed}` }));
     }
-    if (state.chatId) {
-      const fresh = await api(`/api/chats/${encodeURIComponent(state.chatId)}`).catch(() => null);
-      if (fresh) {
-        state.chat = fresh;
-        updateMeta(fresh);
-        paintWidget(fresh.state);
-      }
-    }
+    await refreshChat();
     scrollToBottom();
   }
 }
@@ -510,6 +662,35 @@ function renderPromptReport(report) {
   ];
   if (report.dropped?.length) lines.push('', `因预算被丢：${report.dropped.join(', ')}`);
   $('#prompt-report').textContent = lines.join('\n');
+}
+
+/** 提示词全文检查器：把这一段真正发出去的内容摊开看（含被丢段的原文）。 */
+async function openPromptInspector() {
+  if (!state.chatId) return;
+  const lastUser = [...(state.chat?.messages ?? [])].reverse().find((m) => m.role === 'user');
+  const dialog = $('#prompt-dialog');
+  $('#prompt-full').textContent = '组装中…';
+  $('#prompt-meta').textContent = '';
+  dialog.showModal();
+  try {
+    const j = await api(`/api/chats/${encodeURIComponent(state.chatId)}/prompt?text=1`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content: lastUser?.body ?? inputEl.value ?? '' }),
+    });
+    const lines = [
+      `模型：${j.model}（${j.provider}）· 估算 ${j.report.used}/${j.report.budget} tok`,
+      '',
+      '── 分段 ──',
+      ...(j.segments ?? []).map((s) => `${s.kept ? '✔' : '✘'} ${s.key}  ${s.tokens} tok\n${s.text ? s.text : '（空）'}\n`),
+      '── 最终 messages ──',
+      ...j.messages.map((m, i) => `[${i}] ${m.role}（${m.content.length} 字）\n${m.content}`),
+    ];
+    $('#prompt-meta').textContent = `预算 ${j.report.budget} · 估算 ${j.report.used} · 历史 ${j.report.historyKept}/${j.report.historyTotal}`;
+    $('#prompt-full').textContent = lines.join('\n\n');
+  } catch (err) {
+    $('#prompt-full').textContent = `组装失败：${err.message}`;
+  }
 }
 
 // ---------------------------------------------------------------- 记忆
@@ -672,6 +853,8 @@ $('#close').addEventListener('click', () => { drawer.hidden = true; state.openId
 $('#back').addEventListener('click', () => { location.hash = '#/'; });
 $('#send').addEventListener('click', send);
 $('#stop').addEventListener('click', () => state.controller?.abort());
+$('#prompt-inspect')?.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); openPromptInspector(); });
+$('#prompt-close')?.addEventListener('click', () => $('#prompt-dialog').close());
 $('#open-settings').addEventListener('click', openSettings);
 $('#open-memory').addEventListener('click', openMemory);
 $('#memory-close').addEventListener('click', () => $('#memory-dialog').close());

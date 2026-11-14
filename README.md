@@ -1,6 +1,6 @@
 # caveduck-platform
 
-类 Caveduck 的本地 AI 角色扮演平台。**M0–M4 已跑通：数据层 / 卡系统 / 对话管线 / 状态栏 / 记忆压缩。**
+类 Caveduck 的本地 AI 角色扮演平台。**M0–M4 已跑通，M6 打磨做了重生成 / 续写 / 编辑历史 / 提示词全文检查器；M5 卡编辑器未开始。**
 
 ```
 docs/01-research.md    调研：先例 / 原站功能面 / 技术点实测 / DZMM 方法论
@@ -11,6 +11,7 @@ docs/05-m2-report.md   M2 报告：提示词管线 / provider / SSE / 会话
 docs/06-m3-report.md   M3 报告：状态栏三件套 / 校验 / 补抽 / 渲染
 docs/07-usage.md       使用说明：怎么跑、怎么配模型、界面怎么用、怎么备份
 docs/08-ui-pass.md     界面整备：design token / 主题 / 动效 / a11y 的证据与取舍
+docs/09-m6-report.md   M6 打磨：重生成 / 续写 / 编辑历史 / 提示词全文
 web/tokens.json        设计 token 单源（颜色 OKLCH、间距、圆角、阴影、动效）
 src/core/              crc32 / png / charx / card / cardio / tokens / prompt / state / memory —— 纯逻辑
 src/providers/         openai（兼容）/ fake（本地假模型）/ index（注册表）
@@ -19,7 +20,7 @@ src/store/             db(迁移) / characters / chats / messages / memories / s
 src/server/app.js      node:http 路由 + API + SSE + 静态文件
 src/cli/import.js      命令行：导入 / 列表 / 详情 / 导出 / 删除
 web/                   卡库 + 对话视图（原生 ES 模块，无构建）
-tests/                 m0 42 · m1 71 · m2 51 · m3 38 · m4 43 项验收
+tests/                 m0 42 · m1 71 · m2 51 · m3 38 · m4 43 · m6 19 项验收
 ```
 
 ## 跑起来
@@ -29,7 +30,7 @@ tests/                 m0 42 · m1 71 · m2 51 · m3 38 · m4 43 项验收
 ```bash
 npm run start:fake     # 不用 key，先把界面跑通 → http://127.0.0.1:8787
 npm start              # 真模型（先在界面「模型」里填 Base URL / 模型 / key）
-npm test               # 245 项验收
+npm test               # 264 项验收
 ```
 
 第一次用：右上角「模型」填 Base URL（如 `https://api.deepseek.com/v1`）、模型名、API key。
@@ -64,7 +65,10 @@ node src/cli/import.js card.json  # 裸 JSON（v1 / v2 / v3 都吃）
 | GET/POST | `/api/chats?characterId=` | 会话列表 / 新建 |
 | GET/PATCH/DELETE | `/api/chats/:id` | 会话详情 / 改标题置顶 / 删除 |
 | POST | `/api/chats/:id/messages` | **SSE**：`{content}` → user / prompt / delta / usage / state / message / error / done |
-| POST | `/api/chats/:id/prompt` | 只组装不发送（提示词检查器） |
+| POST | `/api/chats/:id/prompt?text=1` | 只组装不发送；带全文分段（检查器） |
+| POST | `/api/chats/:id/regenerate` | SSE：重生成（可带 messageId 从某轮重来） |
+| POST | `/api/chats/:id/continue` | SSE：续写最后一条助手消息 |
+| PATCH/DELETE | `/api/chats/:id/messages/:mid` | 改正文 / 删一条消息 |
 | GET/POST | `/api/chats/:id/memory` | 记忆面板：状态 / 新增 |
 | PATCH/DELETE | `/api/chats/:id/memory/:mid` | 钉住 / 删除 |
 | POST | `/api/chats/:id/compact` | 立即压缩 |
@@ -119,7 +123,17 @@ state_vars    模型每轮只能填这些字段
 - 排版：标题 `text-wrap: balance`、正文 `pretty`、数字等宽，行长上限 72ch
 - a11y：skip-link、可见焦点环、`aria-live` 日志区、44px 触控目标、对比度实测见 `docs/08-ui-pass.md`
 
+## 改与重来（M6）
+
+聊到不满意的回复时，不用重开会话：
+
+- **重生成**：删掉这条助手消息及其后的一切，用同一条用户输入重写（状态按剩余消息重放，不会残留已删那一轮的好感度）
+- **从这重来**：在任意用户消息上重来，后面的对话全部作废
+- **续写**：以最后一条回复当 prefill 让模型接着写，增量拼进同一条消息
+- **编辑**：原地改正文（FTS 索引同步更新），改完可选「从这重来」
+- **看全文**：提示词预算面板里点「看全文」，逐段原文 + 最终 messages 一次摊开
+
 ## 下一步
 
-M5 卡编辑器（12 段表单）· M6 打磨（reroll / 续写 / prompt 逐段全文视图 / 多 provider 原生接口）。
-详见 `HANDOFF.md`。
+M5 卡编辑器（12 段表单 + 状态栏字段编辑）· 多 provider 原生接口（Anthropic / Gemini）·
+群聊与表情图。详见 `HANDOFF.md`。

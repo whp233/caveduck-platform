@@ -134,7 +134,8 @@ export function buildPrompt(ctx = {}, opts = {}) {
   const budget = Number(opts.budget ?? ctx.budget ?? DEFAULT_BUDGET);
   const placement = opts.postHistoryPlacement ?? 'system';
   const input = String(ctx.input ?? '').trim();
-  if (!input) throw new Error('buildPrompt: 当前输入是空的');
+  // continuation（续写）时输入是空的：最后一条历史就是模型自己的半截回复，当作 prefill 用
+  if (!input && !ctx.allowEmptyInput) throw new Error('buildPrompt: 当前输入是空的');
 
   const segments = new Map();
   segments.set('system_base', { ...seg(opts.systemBase ?? ctx.systemBase ?? SYSTEM_BASE, 'system_base'), required: true });
@@ -243,13 +244,13 @@ export function buildPrompt(ctx = {}, opts = {}) {
   if (system) messages.push({ role: 'system', content: system });
   messages.push(...history);
   if (postHistory) {
-    if (placement === 'inline') {
+    if (placement === 'inline' && input) {
       messages.push({ role: 'user', content: `${postHistory}\n\n${input}` });
     } else {
       messages.push({ role: 'system', content: postHistory });
-      messages.push({ role: 'user', content: input });
+      if (input) messages.push({ role: 'user', content: input });
     }
-  } else {
+  } else if (input) {
     messages.push({ role: 'user', content: input });
   }
 

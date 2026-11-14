@@ -89,6 +89,36 @@ async function readJson(req) {
   }
 }
 
+/**
+ * 把服务层的异步生成器接成 SSE。客户端断开 → AbortController → 服务层保存半截。
+ * 返回 undefined 是为了让调用处直接 `return streamSse(...)`。
+ */
+async function streamSse(res, req, source) {
+  const controller = new AbortController();
+  const onClose = () => controller.abort();
+  res.on('close', onClose);
+
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  });
+  res.write(': connected\n\n');
+
+  try {
+    for await (const ev of source) {
+      res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+    }
+  } catch (err) {
+    res.write(`event: error\ndata: ${JSON.stringify({ message: err?.message ?? '生成失败', status: err?.status ?? 0 })}\n\n`);
+  } finally {
+    res.off('close', onClose);
+    res.end();
+  }
+  return undefined;
+}
+
 /** 统一的「安全地把 URL 路径映射到目录内文件」。 */
 function safeJoin(root, urlPath) {
   const rel = decodeURIComponent(urlPath).replace(/^\/+/, '');
@@ -217,6 +247,23 @@ export function createServer({ library, chatService, webDir = WEB_DIR } = {}) {
         return sendJson(res, 201, chats.createChat(body));
       }
 
+      // 单条消息：改正文 / 删除（路径比 /api/chats/:id 更长，必须先匹配）
+      const msgMatch = /^\/api\/chats\/([^/]+)\/messages\/(\d+)$/.exec(pathname);
+      if (msgMatch) {
+        const chatId = decodeURIComponent(msgMatch[1]);
+        const messageId = Number(msgMatch[2]);
+        if (method === 'PATCH') {
+          const body = await readJson(req);
+          return sendJson(res, 200, chats.editMessage(chatId, messageId, body.body ?? body.content));
+        }
+        if (method === 'DELETE') {
+          return chats.deleteMessage(chatId, messageId)
+            ? sendJson(res, 200, { ok: true })
+            : sendError(res, 404, '消息不存在');
+        }
+        return sendError(res, 405, `不支持 ${method}`);
+      }
+
       const chatMatch = /^\/api\/chats\/([^/]+)(\/[a-z-]+)?$/.exec(pathname);
       if (chatMatch) {
         const chatId = decodeURIComponent(chatMatch[1]);
@@ -254,45 +301,44 @@ export function createServer({ library, chatService, webDir = WEB_DIR } = {}) {
         }
         if (sub === '/prompt' && method === 'POST') {
           const body = await readJson(req);
-          const { prompt, settings } = chats.prepare(chatId, body.content ?? body.input ?? '');
+          const withText = body.text === true || url.searchParams.get('text') === '1';
+          const { prompt, settings } = chats.prepare(chatId, body.content ?? body.input ?? '', {
+            allowEmptyInput: true,
+            withText,
+          });
           return sendJson(res, 200, {
             report: prompt.report,
             system: prompt.system,
             postHistory: prompt.postHistory,
             messages: prompt.messages,
+            segments: withText ? prompt.report.segments : undefined,
             model: settings.model,
-            reason: settings.provider,
+            provider: settings.provider,
+            withText,
           });
         }
         if (sub === '/messages' && method === 'POST') {
           const body = await readJson(req);
           const content = String(body.content ?? body.input ?? '').trim();
           if (!content) return sendError(res, 400, '消息不能为空');   // 先校验再开流，别让 200 里塞个错误事件
-          const controller = new AbortController();
-          const onClose = () => controller.abort();
-          res.on('close', onClose);
-
-          res.writeHead(200, {
-            'content-type': 'text/event-stream; charset=utf-8',
-            'cache-control': 'no-cache, no-transform',
-            connection: 'keep-alive',
-            'x-accel-buffering': 'no',
-          });
-          res.write(': connected\n\n');
-
-          try {
-            for await (const ev of chats.send({
-              chatId, input: content, signal: controller.signal,
-            })) {
-              res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
-            }
-          } catch (err) {
-            res.write(`event: error\ndata: ${JSON.stringify({ message: err?.message ?? '生成失败' })}\n\n`);
-          } finally {
-            res.off('close', onClose);
-            res.end();
+          return streamSse(res, req, chats.send({ chatId, input: content }));
+        }
+        if (sub === '/regenerate' && method === 'POST') {
+          const body = await readJson(req).catch(() => ({}));
+          const detail = chats.detail(chatId);
+          if (!detail) return sendError(res, 404, '会话不存在');
+          if (!detail.messages.some((m) => m.role === 'assistant')) {
+            return sendError(res, 400, '还没有回复可以重生成');
           }
-          return undefined;
+          return streamSse(res, req, chats.regenerate({ chatId, messageId: body.messageId ?? null }));
+        }
+        if (sub === '/continue' && method === 'POST') {
+          const detail = chats.detail(chatId);
+          if (!detail) return sendError(res, 404, '会话不存在');
+          if (detail.messages.at(-1)?.role !== 'assistant') {
+            return sendError(res, 400, '最后一条不是助手回复，没法续写');
+          }
+          return streamSse(res, req, chats.continueReply({ chatId }));
         }
         return sendError(res, 404, '未知的接口');
       }

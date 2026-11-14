@@ -165,8 +165,16 @@ export class ChatService {
   // -------------------------------------------------------------------------
   // 组装
   // -------------------------------------------------------------------------
-  /** 组装而不发送（提示词检查器 / 测试用）。 */
-  prepare(chatId, input, { settingsOverride = {} } = {}) {
+  /** 组装而不发送（提示词检查器 / 测试用）。
+   *  options:
+   *    settingsOverride 覆盖设置
+   *    historyBefore    只取 id 小于它的历史（重生成时把「这一轮的用户话」排除掉）
+   *    allowEmptyInput  续写模式：输入为空，最后一条历史就是模型自己的半截回复
+   *    skipStateProtocol 续写时不注入状态协议（插在末尾会破坏 prefill）
+   */
+  prepare(chatId, input, {
+    settingsOverride = {}, historyBefore = null, allowEmptyInput = false, skipStateProtocol = false, withText = false,
+  } = {}) {
     const chat = chats.getChat(this.db, chatId);
     if (!chat) throw Object.assign(new Error('会话不存在'), { status: 404 });
     const character = chars.getCharacter(this.db, chat.character_id);
@@ -177,7 +185,10 @@ export class ChatService {
       ? chars.getPersonal(this.db, chat.personal_id)
       : chars.getDefaultPersonal(this.db);
 
-    const historyRows = messages.recentMessages(this.db, chatId, settings.historyLimit);
+    const allRecent = messages.recentMessages(this.db, chatId, settings.historyLimit);
+    const historyRows = historyBefore == null
+      ? allRecent
+      : allRecent.filter((m) => m.id < historyBefore);
     const historyIds = new Set(historyRows.map((m) => m.id));
     const history = historyRows.map((m) => ({ role: m.role, content: m.body || m.raw || '' }));
 
@@ -189,9 +200,11 @@ export class ChatService {
     const spec = widgetSpec(character.card);
     const state = chat.state ?? {};   // 注意用 hydrate 后的对象，不要拿 state_json 字符串
     // 显式配了 stateProtocol 就用配置的，否则按卡的 widget 生成
-    const stateProtocol = String(settings.stateProtocol ?? '').trim()
-      ? settings.stateProtocol
-      : buildStateProtocol(spec, state);
+    const stateProtocol = skipStateProtocol
+      ? ''
+      : (String(settings.stateProtocol ?? '').trim()
+        ? settings.stateProtocol
+        : buildStateProtocol(spec, state));
 
     const prompt = buildPrompt({
       card: character.card,
@@ -202,13 +215,14 @@ export class ChatService {
       history,
       stateProtocol,
       input,
-    }, { budget: settings.budget });
+      allowEmptyInput,
+    }, { budget: settings.budget, withText });
 
     return { chat, character, personal, settings, prompt, retrieval: hits, spec, state };
   }
 
   // -------------------------------------------------------------------------
-  // 发送
+  // 发送 / 重生成 / 续写 / 编辑
   // -------------------------------------------------------------------------
   async *send({ chatId, input, signal, settingsOverride = {} }) {
     const text = String(input ?? '').trim();
@@ -225,6 +239,128 @@ export class ChatService {
     yield { type: 'user', message: publicMessage(userMsg) };
     yield { type: 'prompt', report: prompt.report };
 
+    yield* this._streamAssistant({ chatId, prompt, settings, spec, prevState, signal });
+  }
+
+  /**
+   * 重生成：把目标助手消息（默认最后一条）连同其后的一切删掉，再用同一轮的用户输入写一遍。
+   * 状态按剩余消息重放，压缩进度回退 —— 不能出现「状态里还留着已删那一轮的记忆」。
+   */
+  async *regenerate({ chatId, messageId = null, signal }) {
+    const chat = chats.getChat(this.db, chatId);
+    if (!chat) throw Object.assign(new Error('会话不存在'), { status: 404 });
+
+    const rows = messages.listMessages(this.db, chatId, { limit: 10_000 });
+    if (!rows.length) throw Object.assign(new Error('还没有消息可以重生成'), { status: 400 });
+
+    let target = null;
+    if (messageId != null) {
+      target = rows.find((m) => m.id === Number(messageId));
+      if (!target) throw Object.assign(new Error('消息不存在'), { status: 404 });
+      if (target.role !== 'assistant') throw Object.assign(new Error('只能对助手消息重生成'), { status: 400 });
+    } else {
+      target = [...rows].reverse().find((m) => m.role === 'assistant');
+      if (!target) throw Object.assign(new Error('还没有回复可以重生成'), { status: 400 });
+    }
+
+    messages.deleteMessagesAfter(this.db, chatId, target.id - 1);
+    this._afterRollback(chatId);
+
+    const inputMsg = [...messages.listMessages(this.db, chatId, { limit: 10_000 })]
+      .reverse().find((m) => m.role === 'user');
+    if (!inputMsg) throw Object.assign(new Error('这之前没有用户消息'), { status: 400 });
+
+    const { settings, prompt, spec, state } = this.prepare(chatId, inputMsg.body, {
+      historyBefore: inputMsg.id,
+    });
+
+    yield { type: 'rolled-back', removedFrom: target.id };
+    yield { type: 'prompt', report: prompt.report };
+    yield* this._streamAssistant({ chatId, prompt, settings, spec, prevState: state, signal });
+  }
+
+  /**
+   * 续写：以最后一条助手消息当 prefill，让模型接着写，结果拼进同一条消息。
+   * 不注入状态协议（它要排在末尾，会破坏 prefill）；模型若仍吐了状态块，照常解析。
+   */
+  async *continueReply({ chatId, signal }) {
+    const chat = chats.getChat(this.db, chatId);
+    if (!chat) throw Object.assign(new Error('会话不存在'), { status: 404 });
+    const last = messages.lastMessage(this.db, chatId);
+    if (!last || last.role !== 'assistant') {
+      throw Object.assign(new Error('最后一条不是助手回复，没法续写'), { status: 400 });
+    }
+
+    const { settings, prompt, spec, state } = this.prepare(chatId, '', {
+      allowEmptyInput: true,
+      skipStateProtocol: true,
+    });
+
+    yield { type: 'prompt', report: prompt.report };
+    yield* this._streamAssistant({
+      chatId, prompt, settings, spec, prevState: state, signal, appendTo: last,
+    });
+  }
+
+  /** 编辑消息正文。不自动重生成 —— 前端按需再调 regenerate。 */
+  editMessage(chatId, messageId, body) {
+    const msg = this.db.prepare('SELECT * FROM message WHERE id = ? AND chat_id = ?').get(messageId, chatId);
+    if (!msg) throw Object.assign(new Error('消息不存在'), { status: 404 });
+    const text = String(body ?? '').trim();
+    if (!text) throw Object.assign(new Error('正文不能为空'), { status: 400 });
+
+    const updated = messages.updateMessage(this.db, messageId, {
+      role: msg.role,
+      body: text,
+      ...(msg.role === 'assistant' ? { raw: text } : {}),
+    });
+    if (msg.role === 'assistant') this._afterRollback(chatId, { stateOnly: true });
+    return publicMessage(updated);
+  }
+
+  /** 删掉一条消息（后面的不动）。 */
+  deleteMessage(chatId, messageId) {
+    const msg = this.db.prepare('SELECT role FROM message WHERE id = ? AND chat_id = ?').get(messageId, chatId);
+    if (!msg) return false;
+    const ok = messages.deleteMessage(this.db, messageId);
+    this._afterRollback(chatId);
+    return ok;
+  }
+
+  /**
+   * 回滚之后收拾两件事：
+   *   1. 状态按剩下消息里的 state_patch 重放（否则会留着已删那一轮的好感度/时间）；
+   *   2. 压缩进度不能指到已删的消息上。
+   */
+  _afterRollback(chatId, { stateOnly = false } = {}) {
+    const chat = chats.getChat(this.db, chatId);
+    if (!chat) return;
+    const character = chars.getCharacter(this.db, chat.character_id);
+    const spec = widgetSpec(character?.card);
+
+    const rows = this.db.prepare(
+      'SELECT state_patch_json FROM message WHERE chat_id = ? AND state_patch_json IS NOT NULL ORDER BY id',
+    ).all(chatId);
+    let state = {};
+    for (const r of rows) {
+      let patch = {};
+      try { patch = JSON.parse(r.state_patch_json) ?? {}; } catch { patch = {}; }
+      state = mergeState(state, patch, spec).state;
+    }
+    chats.updateChat(this.db, chatId, { state });
+    if (stateOnly) return;
+
+    const maxId = this.db.prepare('SELECT COALESCE(MAX(id), 0) AS n FROM message WHERE chat_id = ?').get(chatId).n;
+    if ((chat.compacted_through_id ?? 0) > maxId) {
+      this.db.prepare('UPDATE chat SET compacted_through_id = ?, compacted_at = NULL WHERE id = ?')
+        .run(maxId, chatId);
+    }
+  }
+
+  /** 一轮生成的公共后半段：流式 → 剥状态块 → 落库。send / regenerate / continue 共用。 */
+  async *_streamAssistant({
+    chatId, prompt, settings, spec, prevState, signal, appendTo = null,
+  }) {
     const startedAt = Date.now();
     let raw = '';
     let usage = null;
@@ -309,17 +445,29 @@ export class ChatService {
       ...(spec ? { stateFound, stateExtracted } : {}),
       ...(failure && !aborted ? { error: failure.message } : {}),
     };
-    // 只有状态块、没有正文时也存：状态本身是有用信息，但 body 为空不参与检索
-    const assistant = (body || (stateInfo && Object.keys(stateInfo.applied).length))
-      ? messages.appendMessage(this.db, {
+
+    let assistant = null;
+    if (appendTo) {
+      // 续写：结果拼进同一条消息，正文与 raw 都往后接
+      const combinedBody = `${appendTo.body ?? ''}${body}`;
+      const combinedRaw = `${appendTo.raw ?? appendTo.body ?? ''}${raw.trim()}`;
+      assistant = messages.updateMessage(this.db, appendTo.id, {
+        body: combinedBody,
+        raw: combinedRaw || null,
+        ...(stateInfo && Object.keys(stateInfo.applied).length ? { statePatch: stateInfo.applied } : {}),
+        meta: { ...(appendTo.meta ?? {}), ...meta, continued: true },
+      });
+    } else if (body || (stateInfo && Object.keys(stateInfo.applied).length)) {
+      // 只有状态块、没有正文时也存：状态本身是有用信息，但 body 为空不参与检索
+      assistant = messages.appendMessage(this.db, {
         chatId,
         role: 'assistant',
         body,
         raw: raw.trim() || null,
         statePatch: stateInfo ? stateInfo.applied : null,
         meta,
-      })
-      : null;
+      });
+    }
 
     if (failure && !aborted) {
       yield { type: 'error', message: failure.message ?? '生成失败', status: failure.status ?? 0 };
