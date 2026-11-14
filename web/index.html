@@ -3,24 +3,28 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- 让浏览器在任何渲染之前就知道支持亮/暗两套，避免首屏白闪 -->
+<meta name="color-scheme" content="light dark">
 <title>caveduck</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+  <a class="skip-link" href="#view-list">跳到卡库</a>
   <header class="topbar">
     <div class="brand">
       <span class="logo">caveduck</span>
       <span class="sub">本地角色扮演</span>
     </div>
     <div class="tools">
-      <input id="search" type="search" placeholder="搜索名字 / 昵称" autocomplete="off">
-      <button id="import-btn" class="btn primary">导入卡</button>
-      <input id="file" type="file" multiple accept=".png,.charx,.json,image/png,application/json" hidden>
+      <input id="search" type="search" placeholder="搜索名字 / 昵称" autocomplete="off" aria-label="搜索角色">
+      <button id="theme-toggle" class="btn small" type="button" title="切换主题（自动 / 亮 / 暗）" aria-label="切换主题">自动</button>
+      <button id="import-btn" class="btn primary" type="button">导入卡</button>
+      <input id="file" type="file" multiple accept=".png,.charx,.json,image/png,application/json" hidden aria-label="选择角色卡文件">
     </div>
   </header>
 
   <!-- 卡库 -->
-  <main id="view-list">
+  <main id="view-list" tabindex="-1">
     <section id="empty" class="empty" hidden>
       <h1>卡库还是空的</h1>
       <p>把 SillyTavern 的 PNG 角色卡、.charx 卡包或 card.json 拖到这个窗口，或者点右上角「导入卡」。</p>
@@ -32,30 +36,31 @@
   <!-- 对话 -->
   <section id="view-chat" class="chat" hidden>
     <header class="chat-top">
-      <button id="back" class="btn small">← 卡库</button>
+      <button id="back" class="btn small" type="button">← 卡库</button>
+      <div id="chat-avatar" class="chat-avatar" aria-hidden="true"></div>
       <div class="chat-title">
         <div id="chat-character">…</div>
         <div id="chat-meta" class="dim"></div>
       </div>
       <div class="chat-actions">
-        <button id="open-memory" class="btn small">记忆</button>
-        <button id="new-chat" class="btn small">新会话</button>
-        <button id="open-settings" class="btn small">模型</button>
+        <button id="open-memory" class="btn small" type="button">记忆</button>
+        <button id="new-chat" class="btn small" type="button">新会话</button>
+        <button id="open-settings" class="btn small" type="button">模型</button>
       </div>
     </header>
 
     <details id="widget-panel" class="widget-panel" hidden>
-      <summary>状态栏</summary>
+      <summary><span id="widget-summary">状态栏</span></summary>
       <div id="widget" class="widget"></div>
     </details>
 
-    <div id="messages" class="messages"></div>
+    <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions"></div>
 
     <div class="composer">
-      <textarea id="input" rows="1" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+      <textarea id="input" rows="1" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）" aria-label="消息内容"></textarea>
       <div class="composer-actions">
-        <button id="send" class="btn primary">发送</button>
-        <button id="stop" class="btn danger" hidden>停止</button>
+        <button id="send" class="btn primary" type="button">发送</button>
+        <button id="stop" class="btn danger" type="button" hidden>停止</button>
       </div>
     </div>
 
@@ -66,9 +71,9 @@
   </section>
 
   <!-- 设置 -->
-  <dialog id="settings-dialog">
+  <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-title">
     <form method="dialog" id="settings-form">
-      <h3>模型设置</h3>
+      <h3 id="settings-title">模型设置</h3>
       <label>Base URL <input name="baseUrl" placeholder="https://api.deepseek.com/v1"></label>
       <label>模型 <input name="model" placeholder="deepseek-chat"></label>
       <label>API Key <input name="apiKey" type="password" placeholder="sk-…"></label>
@@ -82,20 +87,20 @@
       </div>
       <p class="dim" id="settings-hint"></p>
       <menu>
-        <button value="cancel" class="btn">取消</button>
+        <button value="cancel" class="btn" formnovalidate>取消</button>
         <button value="save" class="btn primary" id="settings-save">保存</button>
       </menu>
     </form>
   </dialog>
 
   <!-- 记忆面板（M4） -->
-  <dialog id="memory-dialog">
-    <h3>记忆</h3>
+  <dialog id="memory-dialog" closedby="any" aria-labelledby="memory-title">
+    <h3 id="memory-title">记忆</h3>
     <div id="memory-stats" class="dim"></div>
     <div id="memory-summary" class="mem-summary"></div>
     <div class="row mem-actions">
-      <button id="memory-compact" class="btn small primary">立即压缩</button>
-      <button id="memory-refresh" class="btn small">刷新</button>
+      <button id="memory-compact" class="btn small primary" type="button">立即压缩</button>
+      <button id="memory-refresh" class="btn small" type="button">刷新</button>
     </div>
     <div id="memory-list" class="mem-list"></div>
     <div class="mem-add">
@@ -111,20 +116,22 @@
         <label class="mem-check"><input type="checkbox" id="memory-pinned"> 钉住</label>
       </div>
       <textarea id="memory-content" rows="2" placeholder="加一条要一直记住的内容…"></textarea>
-      <button id="memory-add" class="btn small">添加</button>
+      <button id="memory-add" class="btn small" type="button">添加</button>
     </div>
     <menu>
-      <button id="memory-close" class="btn">关闭</button>
+      <button id="memory-close" class="btn" type="button">关闭</button>
     </menu>
   </dialog>
 
   <aside id="drawer" class="drawer" hidden>
-    <button id="close" class="close" aria-label="关闭">×</button>
+    <button id="close" class="close" type="button" aria-label="关闭">×</button>
     <div id="drawer-body"></div>
   </aside>
 
-  <div id="toast" class="toast" hidden></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <script type="module" src="/app.js"></script>
 </body>
 </html>
+
+

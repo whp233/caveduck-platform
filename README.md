@@ -10,6 +10,8 @@ docs/04-prior-art.md   2026-11 先例盘点：谁做过「更好的酒馆」、�
 docs/05-m2-report.md   M2 报告：提示词管线 / provider / SSE / 会话
 docs/06-m3-report.md   M3 报告：状态栏三件套 / 校验 / 补抽 / 渲染
 docs/07-usage.md       使用说明：怎么跑、怎么配模型、界面怎么用、怎么备份
+docs/08-ui-pass.md     界面整备：design token / 主题 / 动效 / a11y 的证据与取舍
+web/tokens.json        设计 token 单源（颜色 OKLCH、间距、圆角、阴影、动效）
 src/core/              crc32 / png / charx / card / cardio / tokens / prompt / state / memory —— 纯逻辑
 src/providers/         openai（兼容）/ fake（本地假模型）/ index（注册表）
 src/service/           library（卡库）/ chat（对话生命周期）/ settings（设置）/ memory（压缩）
@@ -105,6 +107,17 @@ state_vars    模型每轮只能填这些字段
 写进 `chat.summary` 并推进 `compacted_through_id`；摘要每轮都进提示词。
 **锁定笔记 / 事实 / 角色状态**是结构化记忆，永不参与压缩，直接进提示词。
 面板里可以立即压缩、手动加条目、钉住、删除。
+
+## 界面
+
+设计 token 在 `web/tokens.json`（颜色用 OKLCH + `light-dark()`，一套值服务亮/暗两主题），
+`web/style.css` 只引用 token，不写死颜色。主强调色只有一个（黄铜），其余颜色只表达状态。
+
+- 主题：顶栏「自动 / 亮 / 暗」，跟随系统或手动钉住，原生控件一起切
+- 动效：视图切换用 View Transitions（卡缩略图 → 对话头像共享元素），气泡/抽屉/弹窗用
+  `@starting-style` 进出，全部尊重 `prefers-reduced-motion`
+- 排版：标题 `text-wrap: balance`、正文 `pretty`、数字等宽，行长上限 72ch
+- a11y：skip-link、可见焦点环、`aria-live` 日志区、44px 触控目标、对比度实测见 `docs/08-ui-pass.md`
 
 ## 下一步
 

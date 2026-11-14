@@ -13,6 +13,7 @@ const state = {
   streaming: false,
   controller: null,
   stickToBottom: true,
+  heroCardId: null,      // 卡 → 对话的共享元素过渡用
 };
 
 const grid = $('#grid');
@@ -94,8 +95,26 @@ function paintWidget(values) {
   const widget = state.chat?.widget;
   if (!widget) { panel.hidden = true; return; }
   panel.hidden = false;
-  if (!panel.open) panel.open = true;
-  box.innerHTML = renderWidgetHtml(widget, values ?? state.chat?.state ?? {});
+  const current = values ?? state.chat?.state ?? {};
+  box.innerHTML = renderWidgetHtml(widget, current);
+
+  // 摘要行：收起来时也能看到「现在几点 / 备忘录写了什么」，不用展开整块
+  const bits = ['状态栏'];
+  if (current.TIME) bits.push(String(current.TIME));
+  if (current.DATE) bits.push(String(current.DATE));
+  const memo = current.MEMO ?? current.MEMO_A;
+  if (memo) bits.push(String(memo).slice(0, 14) + (String(memo).length > 14 ? '…' : ''));
+  const label = $('#widget-summary');
+  if (label) label.textContent = bits.join(' · ');
+
+  if (state.widgetOpen === undefined) {
+    try { state.widgetOpen = localStorage.getItem('caveduck-widget-open') === '1'; } catch { state.widgetOpen = false; }
+  }
+  panel.open = state.widgetOpen;
+  panel.ontoggle = () => {
+    state.widgetOpen = panel.open;
+    try { localStorage.setItem('caveduck-widget-open', panel.open ? '1' : '0'); } catch { /* 隐私模式 */ }
+  };
 }
 
 // ---------------------------------------------------------------- 卡库列表
@@ -117,6 +136,7 @@ function renderGrid() {
     grid.append(el('article', {
       class: 'card',
       tabindex: '0',
+      dataset: { cardId: it.id },
       onclick: () => openCard(it.id),
       onkeydown: (e) => { if (e.key === 'Enter') openCard(it.id); },
     },
@@ -231,6 +251,10 @@ async function startChat(characterId) {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ characterId }),
     });
+    // 让卡片缩略图和对话页头像共享一个 view-transition-name：点进去时是「同一张图长大」
+    state.heroCardId = characterId;
+    const thumb = document.querySelector(`.card[data-card-id="${characterId}"] .thumb`);
+    if (thumb) thumb.style.viewTransitionName = 'hero';
     drawer.hidden = true;
     location.hash = `#/chat/${chat.id}`;
   } catch (err) { say(err.message, true); }
@@ -279,12 +303,30 @@ async function showChat(chatId) {
     state.chat = chat;
     document.title = `${chat.characterName} · caveduck`;
     $('#chat-character').textContent = chat.characterName;
+    paintAvatar(chat);
     renderMessages(chat.messages ?? []);
     paintWidget(chat.state);
     updateMeta(chat);
+    syncSendState();
     inputEl.focus();
   } catch (err) {
     messagesEl.replaceChildren(el('p', { class: 'notice warn', text: err.message }));
+  }
+}
+
+/** 对话页头像：有立绘用立绘，没有就用名字首字；参与卡→对话的共享元素过渡。 */
+function paintAvatar(chat) {
+  const box = $('#chat-avatar');
+  if (!box) return;
+  box.replaceChildren();
+  if (chat?.avatarUrl) {
+    const img = el('img', { src: chat.avatarUrl, alt: '', style: 'inline-size:100%;block-size:100%;object-fit:cover;border-radius:50%' });
+    box.append(img);
+  } else {
+    box.textContent = (chat?.characterName || '?').slice(0, 1);
+  }
+  if (state.heroCardId && state.heroCardId === chat?.characterId) {
+    box.style.viewTransitionName = 'hero';
   }
 }
 
@@ -330,6 +372,14 @@ function setStreaming(on) {
   $('#send').hidden = on;
   $('#stop').hidden = !on;
   inputEl.disabled = false;
+  syncSendState();
+}
+
+/** 输入为空 / 正在生成时就别让「发送」显得可点。 */
+function syncSendState() {
+  const btn = $('#send');
+  if (!btn) return;
+  btn.disabled = state.streaming || inputEl.value.trim() === '';
 }
 
 /** 解 SSE：把响应体按事件切开，逐个回调。 */
@@ -384,7 +434,9 @@ async function send() {
   setStreaming(true);
   messagesEl.querySelectorAll('.chat-hint').forEach((n) => n.remove());
 
-  const placeholder = el('div', { class: 'msg user' }, el('div', { class: 'bubble', text: content }));
+  const placeholder = el('div', { class: 'msg user' },
+    el('div', { class: 'bubble', text: content }),
+    el('div', { class: 'stamp', text: fmtTime(Date.now()) }));
   messagesEl.append(placeholder, el('div', { class: 'chat-hint', id: 'thinking' }, el('p', { class: 'dim', text: '…' })));
   scrollToBottom(true);
 
@@ -632,8 +684,12 @@ $('#new-chat').addEventListener('click', () => {
 $('#settings-save').addEventListener('click', (e) => { e.preventDefault(); saveSettings(); });
 
 inputEl.addEventListener('input', () => {
-  inputEl.style.height = 'auto';
-  inputEl.style.height = `${Math.min(inputEl.scrollHeight, 200)}px`;
+  syncSendState();
+  // field-sizing: content 已能自适应高度；只在老浏览器里用 JS 兜底
+  if (!window.CSS?.supports?.('field-sizing', 'content')) {
+    inputEl.style.height = 'auto';
+    inputEl.style.height = `${Math.min(inputEl.scrollHeight, 220)}px`;
+  }
 });
 inputEl.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -672,11 +728,60 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ---------------------------------------------------------------- 路由
-function route() {
-  const m = /^#\/chat\/(.+)$/.exec(location.hash);
-  if (m) showChat(decodeURIComponent(m[1]));
-  else showList();
+/**
+ * 视图切换包在 View Transition 里：列表 ↔ 对话是有方向的淡入淡出，
+ * 卡片与头像之间还能变成「同一个元素长大」。
+ * 关掉动效的用户直接切，不做过渡。
+ */
+function withViewTransition(update) {
+  const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+  if (!document.startViewTransition || reduce) {
+    return Promise.resolve(update());
+  }
+  const t = document.startViewTransition(update);
+  return t.finished.catch(() => {}).then(() => undefined);
 }
 
-window.addEventListener('hashchange', route);
-route();
+function clearHeroNames() {
+  document.querySelectorAll('.card .thumb').forEach((n) => { n.style.viewTransitionName = ''; });
+  const avatar = document.querySelector('#chat-avatar');
+  if (avatar) avatar.style.viewTransitionName = '';
+  state.heroCardId = null;
+}
+
+async function route() {
+  const m = /^#\/chat\/(.+)$/.exec(location.hash);
+  await withViewTransition(async () => {
+    if (m) await showChat(decodeURIComponent(m[1]));
+    else await showList();
+  });
+  clearHeroNames();
+}
+
+window.addEventListener('hashchange', () => { route().catch((err) => say(err.message, true)); });
+route().catch((err) => say(err.message, true));
+
+// ---------------------------------------------------------------- 主题
+// auto 跟随系统；light / dark 手动钉住。写在 <html style="color-scheme"> 上，
+// CSS 里的 light-dark() 与原生控件（滚动条、输入框）会一起跟着变。
+const THEME_KEY = 'caveduck-theme';
+const THEME_LABEL = { auto: '自动', light: '亮', dark: '暗' };
+
+function applyTheme(mode) {
+  const m = ['auto', 'light', 'dark'].includes(mode) ? mode : 'auto';
+  document.documentElement.style.colorScheme = m === 'auto' ? 'light dark' : m;
+  const btn = $('#theme-toggle');
+  if (btn) {
+    btn.textContent = THEME_LABEL[m];
+    btn.setAttribute('aria-label', `主题：${THEME_LABEL[m]}（点击切换）`);
+  }
+  try { localStorage.setItem(THEME_KEY, m); } catch { /* 隐私模式 */ }
+}
+
+$('#theme-toggle')?.addEventListener('click', () => {
+  const cur = document.documentElement.style.colorScheme;
+  const next = cur === 'light dark' || cur === '' ? 'light' : cur === 'light' ? 'dark' : 'auto';
+  withViewTransition(() => applyTheme(next));
+});
+
+try { applyTheme(localStorage.getItem(THEME_KEY) || 'auto'); } catch { applyTheme('auto'); }
