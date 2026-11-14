@@ -2,11 +2,12 @@
 
 ## 状态
 
-M0 数据层 ✅ · M1 卡系统 ✅ · M2 对话管线 ✅ · M3 状态栏 ✅ · M4 记忆压缩 ✅ · **M6 打磨（第一批）✅**
-未做：M5 卡编辑器、多 provider 原生接口、群聊 / 表情图 / 导演层 / TTS。
+M0 数据层 ✅ · M1 卡系统 ✅ · M2 对话管线 ✅ · M3 状态栏 ✅ · M4 记忆压缩 ✅ ·
+**M6 打磨 ✅（重生成 / 续写 / 编辑历史 / 提示词全文 / Anthropic + Gemini 原生 provider）**
+未做：M5 卡编辑器、分支对话、群聊 / 表情图 / 导演层 / TTS。
 
 ```
-npm test            → 264 项全绿（42 + 71 + 51 + 38 + 43 + 19）
+npm test            → 278 项全绿（42 + 71 + 51 + 38 + 43 + 19 + 14）
 npm run start:fake  → http://127.0.0.1:8787（内置假模型，无需 key）
 npm start           → 真模型（界面「模型」里填 Base URL / 模型 / key）
 ```
@@ -35,14 +36,11 @@ npm start           → 真模型（界面「模型」里填 Base URL / 模型 /
 
 ## 下一步（按优先级）
 
-1. **多 provider 原生**：`src/providers/anthropic.js`、`gemini.js`，事件契约不变；
-   注意 Anthropic 的 system 是顶层字段、不支持多条 system —— `postHistoryPlacement:'inline'` 已有兜底。
-   验收：三个 provider 共用同一份 `tests/provider-contract.mjs`（假 fetch 回放三家的 SSE 形状）。
-2. **M5 卡编辑器**：12 段表单（basic / appearance / backstory / personality / speech / habits /
+1. **M5 卡编辑器**：12 段表单（basic / appearance / backstory / personality / speech / habits /
    life / worldview / relationship / secrets / guidelines / public-desc），写回走
    `PATCH /api/characters/:id` 的 `card` 合并（`mergeCard` 已就绪）；顺带做状态栏字段编辑器。
-3. **分支对话**：同一轮保留多个版本对比（现在重生成直接覆盖）。
-4. **群聊 / 表情图 / 导演层**（P2）。
+2. **分支对话**：同一轮保留多个版本对比（现在重生成直接覆盖 —— 想做得留 message 版本表）。
+3. **群聊 / 表情图 / 导演层**（P2）。
 
 ## 冷启动检查
 

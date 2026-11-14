@@ -1,6 +1,6 @@
 # caveduck-platform
 
-类 Caveduck 的本地 AI 角色扮演平台。**M0–M4 已跑通，M6 打磨做了重生成 / 续写 / 编辑历史 / 提示词全文检查器；M5 卡编辑器未开始。**
+类 Caveduck 的本地 AI 角色扮演平台。**M0–M4 已跑通；M6 做了重生成 / 续写 / 编辑历史 / 提示词全文 / 三家 provider；M5 卡编辑器未开始。**
 
 ```
 docs/01-research.md    调研：先例 / 原站功能面 / 技术点实测 / DZMM 方法论
@@ -20,7 +20,7 @@ src/store/             db(迁移) / characters / chats / messages / memories / s
 src/server/app.js      node:http 路由 + API + SSE + 静态文件
 src/cli/import.js      命令行：导入 / 列表 / 详情 / 导出 / 删除
 web/                   卡库 + 对话视图（原生 ES 模块，无构建）
-tests/                 m0 42 · m1 71 · m2 51 · m3 38 · m4 43 · m6 19 项验收
+tests/                 m0 42 · m1 71 · m2 51 · m3 38 · m4 43 · m6 19 · provider 14 项
 ```
 
 ## 跑起来
@@ -30,7 +30,7 @@ tests/                 m0 42 · m1 71 · m2 51 · m3 38 · m4 43 · m6 19 项验
 ```bash
 npm run start:fake     # 不用 key，先把界面跑通 → http://127.0.0.1:8787
 npm start              # 真模型（先在界面「模型」里填 Base URL / 模型 / key）
-npm test               # 264 项验收
+npm test               # 278 项验收
 ```
 
 第一次用：右上角「模型」填 Base URL（如 `https://api.deepseek.com/v1`）、模型名、API key。
@@ -112,6 +112,19 @@ state_vars    模型每轮只能填这些字段
 **锁定笔记 / 事实 / 角色状态**是结构化记忆，永不参与压缩，直接进提示词。
 面板里可以立即压缩、手动加条目、钉住、删除。
 
+## 模型接口
+
+设置页的「接口」下拉里四选一，切换时自动填该家的默认 Base URL 与模型：
+
+| 接口 | 默认 Base URL | 默认模型 | 说明 |
+|---|---|---|---|
+| OpenAI 兼容 | `https://api.deepseek.com/v1` | `deepseek-chat` | DeepSeek / OpenRouter / 本地 vLLM / llama.cpp |
+| Anthropic | `https://api.anthropic.com/v1` | `claude-sonnet-4-5` | 原生 Messages API（system 走顶层字段） |
+| Google Gemini | `https://generativelanguage.googleapis.com/v1beta` | `gemini-2.5-pro` | 原生 streamGenerateContent |
+| 假模型 | — | `fake-echo` | 不用 key，验证界面与流程 |
+
+三家共用同一套事件契约（delta / reasoning / usage / done），业务层不认识具体厂商；
+`tests/providers.mjs` 用假 fetch 回放三家的 SSE，不需要真 key。
 ## 界面
 
 设计 token 在 `web/tokens.json`（颜色用 OKLCH + `light-dark()`，一套值服务亮/暗两主题），

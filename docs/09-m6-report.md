@@ -37,10 +37,26 @@
 - 动作按钮走 `.msg-actions`，只在 hover / focus-within 时出现（触控设备常显），
   不抢正文注意力。
 
-## 4. 验收
+## 5. 多 provider（同一套事件契约）
+
+| provider | 文件 | 适配要点 |
+|---|---|---|
+| OpenAI 兼容 | `providers/openai.js` | DeepSeek / OpenRouter / 本地 vLLM / llama.cpp |
+| Anthropic | `providers/anthropic.js` | system 合并到顶层（只认一条）；相邻同角色合并成交替；`x-api-key` + `anthropic-version`；`content_block_delta` / `message_delta` → delta / usage |
+| Gemini | `providers/gemini.js` | `assistant → model`；system 走 `systemInstruction`；`streamGenerateContent?alt=sse`；片段拼 delta、`usageMetadata` 转 usage |
+| fake | `providers/fake.js` | 无需 key，连状态块都照协议吐，用于界面验收与测试夹具 |
+
+注册表 `providers/index.js` 里每家都声明 `needsKey / defaultBaseUrl / defaultModel`，
+设置页的「接口」下拉直接从 `GET /api/settings` 的 `providers` 取；切换时把还停留在默认值的
+Base URL / 模型换成该家的默认值（用户手填过的不动）。
+
+验收：`tests/providers.mjs` 14 项 —— 两个适配器的消息/角色/system 映射、SSE 事件映射、
+请求头与查询参数、错误对象、非流式 complete、注册表完整性。全部用假 fetch 回放，不需要真 key。
+
+## 6. 验收（累计）
 
 ```
-npm test  → M0 42 + M1 71 + M2 51 + M3 38 + M4 43 + M6 19 = 264 项全绿
+npm test  → M0 42 + M1 71 + M2 51 + M3 38 + M4 43 + M6 19 + provider 14 = 278 项全绿
 ```
 
 M6 覆盖：重生成最后一条 / 指定中间那条（连带删除后续）/ 无助手消息 400 / 对用户消息 400 /
@@ -51,9 +67,9 @@ HTTP 四个新接口 / 提示词全文带 segment.text。
 编辑用户话并自动确认重来 → 提示词全文 8688 字含角色卡 → 零 console 报错。
 截图 `docs/shots/m6-chat.png`、`m6-prompt.png`。
 
-## 5. 还没做
+## 7. 还没做
 
 - **M5 卡编辑器**（12 段表单）—— 目前只能导入和改 JSON 段落。
-- 多 provider 原生接口（Anthropic / Gemini），现在只有 OpenAI 兼容 + 假模型。
+- 分支对话（同一轮留多个版本对比）。
 - 群聊（多角色同场）、表情图 / 立绘、导演层、TTS。
 - 分支对话（同一轮留多个版本对比）—— 现在重生成会直接覆盖。

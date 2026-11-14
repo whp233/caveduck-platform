@@ -11,6 +11,7 @@ import {
   loadSettings, saveSettings, runtimeSettings, publicSettings,
 } from '../service/settings.js';
 import { ChatService } from '../service/chat.js';
+import { listProviders } from '../providers/index.js';
 
 const WEB_DIR = path.join(import.meta.dirname, '..', '..', 'web');
 const MAX_BODY = 64 * 1024 * 1024;   // 带立绘的卡包可能几 MB，给到 64MB
@@ -225,7 +226,7 @@ export function createServer({ library, chatService, webDir = WEB_DIR } = {}) {
       if (pathname === '/api/settings' && method === 'GET') {
         const s = runtimeSettings(loadSettings({ dataDir }));
         const pub = publicSettings(s);
-        return sendJson(res, 200, { ...pub, providers: [{ id: 'openai', label: 'OpenAI 兼容（DeepSeek / OpenRouter / 本地）' }] });
+        return sendJson(res, 200, { ...pub, providers: listProviders() });
       }
 
       if (pathname === '/api/settings' && method === 'PUT') {

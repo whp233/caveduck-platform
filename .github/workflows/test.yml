@@ -30,3 +30,5 @@ jobs:
         run: node tests/m4.mjs
       - name: M6 打磨
         run: node tests/m6.mjs
+      - name: provider 契约
+        run: node tests/providers.mjs

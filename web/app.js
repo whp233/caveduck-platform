@@ -812,6 +812,8 @@ async function removeMemory(item) {
 }
 
 // ---------------------------------------------------------------- 设置
+let providerCatalog = [];
+
 async function openSettings() {
   try {
     const s = await api('/api/settings');
@@ -819,6 +821,12 @@ async function openSettings() {
     for (const key of ['baseUrl', 'model', 'temperature', 'maxTokens', 'budget', 'historyLimit']) {
       if (f.elements[key]) f.elements[key].value = s[key] ?? '';
     }
+    providerCatalog = s.providers ?? [];
+    const sel = f.elements.provider;
+    sel.replaceChildren(...providerCatalog.map((p) => el('option', { value: p.id, text: p.label })));
+    sel.value = s.provider ?? 'openai';
+    applyProviderDefaults(sel.value, { keepValues: true });
+
     f.elements.apiKey.value = '';
     f.elements.apiKey.placeholder = s.hasKey ? `${s.apiKey}（已保存，留空不改）` : 'sk-…';
     $('#settings-hint').textContent = s.hasKey ? '已配置 key。' : '还没配 key：填一个才能发消息。';
@@ -826,9 +834,30 @@ async function openSettings() {
   } catch (err) { say(err.message, true); }
 }
 
+/** 切 provider 时把「还是默认值」的 Base URL / 模型换成该家的默认值。 */
+function applyProviderDefaults(id, { keepValues = false } = {}) {
+  const f = $('#settings-form');
+  const next = providerCatalog.find((x) => x.id === id);
+  if (!next) return;
+  const defaults = new Set(providerCatalog.flatMap((p) => [p.defaultBaseUrl, p.defaultModel]).filter(Boolean));
+  const baseEl = f.elements.baseUrl;
+  const modelEl = f.elements.model;
+
+  const baseVal = keepValues ? 'keep' : baseEl.value.trim();
+  if (!keepValues && (!baseVal || defaults.has(baseVal))) baseEl.value = next.defaultBaseUrl || '';
+  const modelVal = keepValues ? 'keep' : modelEl.value.trim();
+  if (!keepValues && (!modelVal || defaults.has(modelVal))) modelEl.value = next.defaultModel || '';
+
+  baseEl.placeholder = next.defaultBaseUrl || '';
+  modelEl.placeholder = next.defaultModel || '';
+  $('#settings-hint').textContent = next.needsKey
+    ? '这家需要 API key。'
+    : '本地假模型：不用 key，用来验证界面。';
+}
+
 async function saveSettings() {
   const f = $('#settings-form');
-  const patch = {};
+  const patch = { provider: f.elements.provider.value };
   for (const key of ['baseUrl', 'model', 'temperature', 'maxTokens', 'budget', 'historyLimit']) {
     const v = f.elements[key].value;
     if (v !== '') patch[key] = key === 'baseUrl' || key === 'model' ? v : Number(v);
@@ -856,6 +885,7 @@ $('#stop').addEventListener('click', () => state.controller?.abort());
 $('#prompt-inspect')?.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); openPromptInspector(); });
 $('#prompt-close')?.addEventListener('click', () => $('#prompt-dialog').close());
 $('#open-settings').addEventListener('click', openSettings);
+$('#settings-provider')?.addEventListener('change', (e) => applyProviderDefaults(e.target.value));
 $('#open-memory').addEventListener('click', openMemory);
 $('#memory-close').addEventListener('click', () => $('#memory-dialog').close());
 $('#memory-refresh').addEventListener('click', refreshMemory);
