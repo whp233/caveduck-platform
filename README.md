@@ -1,65 +1,82 @@
 # caveduck-platform
 
-类 Caveduck 的本地 AI 角色扮演平台。**状态：M0 数据层 + M1 卡系统已跑通，聊天还没接。**
+类 Caveduck 的本地 AI 角色扮演平台。**M0 数据层 + M1 卡系统 + M2 对话管线已跑通；状态栏（M3）未开始。**
 
 ```
-docs/01-research.md    调研：先例 / 原站功能面 / 三个技术点实测 / DZMM 方法论
+docs/01-research.md    调研：先例 / 原站功能面 / 技术点实测 / DZMM 方法论
 docs/02-plan.md        实施计划：功能矩阵 / 选型 / 架构 / 提示词管线 / 里程碑
-docs/03-m1-report.md   M1 里程碑报告：做了什么、验收证据、已知取舍
-src/core/              crc32 / png / charx / card / cardio —— 纯逻辑，不碰 IO
+docs/03-m1-report.md   M1 报告：卡系统
+docs/04-prior-art.md   2026-11 先例盘点：谁做过「更好的酒馆」、谁开源
+docs/05-m2-report.md   M2 报告：提示词管线 / provider / SSE / 会话
+src/core/              crc32 / png / charx / card / cardio / tokens / prompt —— 纯逻辑
+src/providers/         openai（兼容）/ fake（本地假模型）/ index（注册表）
+src/service/           library（卡库）/ chat（对话生命周期）/ settings（设置）
 src/store/             db(迁移) / characters / chats / messages / memories / search(FTS)
-src/service/library.js 卡库：文件 ↔ 数据库 ↔ 头像
-src/server/app.js      node:http 路由 + API + 静态文件
+src/server/app.js      node:http 路由 + API + SSE + 静态文件
 src/cli/import.js      命令行：导入 / 列表 / 详情 / 导出 / 删除
-web/                   卡列表 + 详情抽屉（原生 ES 模块，无构建）
-tests/m0.mjs           数据层验收（42 项）
-tests/m1.mjs           卡系统验收（71 项）
-spike/                 三个可复跑的技术验证脚本
+web/                   卡库 + 对话视图（原生 ES 模块，无构建）
+tests/                 m0 42 · m1 71 · m2 51 项验收
 ```
 
 ## 跑起来
 
 ```bash
-node src/server.js          # http://127.0.0.1:8787
-npm test                    # M0 + M1 全部验收
+npm start              # http://127.0.0.1:8787（真模型，需要 key）
+npm run start:fake     # 不用 key，内置假模型，先把界面/流式跑通
+npm test               # 三套验收
 ```
 
-导入一张卡：
+第一次用：右上角「模型」填 Base URL（如 `https://api.deepseek.com/v1`）、模型名、API key。
+也可以直接给环境变量：
 
 ```bash
-node src/cli/import.js 卡.png            # SillyTavern PNG（chara / ccv3 块）
-node src/cli/import.js 卡.charx          # CHARX 卡包（card.json + assets/）
-node src/cli/import.js card.json         # 裸 JSON（v1 / v2 / v3 都吃）
-node src/cli/import.js --list
-node src/cli/import.js --show 迷雾山庄
-node src/cli/import.js --export 迷雾山庄 --format charx --out ./
+CAVEDUCK_API_KEY=sk-… CAVEDUCK_MODEL=deepseek-chat CAVEDUCK_BASE_URL=https://api.deepseek.com/v1 npm start
 ```
 
-也可以直接把卡拖进网页，或点右上角「导入卡」。
+导入卡：
+
+```bash
+node src/cli/import.js 卡.png     # SillyTavern PNG（chara / ccv3 块）
+node src/cli/import.js 卡.charx   # CHARX 卡包
+node src/cli/import.js card.json  # 裸 JSON（v1 / v2 / v3 都吃）
+```
+
+或者把文件拖进网页。
 
 ## HTTP 接口
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/health` | 存活 + 卡数 |
-| GET | `/api/characters?q=` | 列表（带摘要、会话数、头像 URL） |
-| POST | `/api/characters` | 新建空卡 `{name}` |
-| POST | `/api/characters/import?filename=x.png` | 原始字节上传导入（octet-stream） |
-| GET | `/api/characters/:id` | 完整卡 + 校验结果 |
-| PATCH | `/api/characters/:id` | 改名 / 改段落（`{name, card:{...}}`） |
-| DELETE | `/api/characters/:id` | 删卡 + 会话 + 头像文件 |
+| GET | `/api/characters?q=` | 卡列表（摘要 / 会话数 / 头像） |
+| POST | `/api/characters` | 新建空卡 |
+| POST | `/api/characters/import?filename=x.png` | 原始字节导入（octet-stream） |
+| GET/PATCH/DELETE | `/api/characters/:id` | 详情 / 改名改段落 / 删除 |
 | POST | `/api/characters/:id/duplicate` | 复制 |
-| GET | `/api/characters/:id/export?format=png\|charx\|json&spec=v3\|v2` | 下载 |
+| GET | `/api/characters/:id/export?format=png\|charx\|json&spec=v3\|v2` | 导出 |
+| GET/PUT | `/api/settings` | 模型设置（key 打码回显） |
+| GET/POST | `/api/chats?characterId=` | 会话列表 / 新建 |
+| GET/PATCH/DELETE | `/api/chats/:id` | 会话详情 / 改标题置顶 / 删除 |
+| POST | `/api/chats/:id/messages` | **SSE**：`{content}` → user / prompt / delta / usage / message / error / done |
+| POST | `/api/chats/:id/prompt` | 只组装不发送（提示词检查器） |
 
 ## 已拍板的结论（都有实测证据）
 
-1. **数据层 `node:sqlite`**：Node 24.16 内置 SQLite 3.53，3000 条含 FTS 双写 1.6s，WAL 可用，零依赖。
-2. **中文检索必须 unicode61 + 逐字切分**：FTS5 的 trigram 只按 3 字符切，中文两字词全漏。
-3. **三种卡格式全部零依赖**：PNG（`ccv3`/`chara` 文本块）、CHARX（手写 zip）、JSON（v1/v2/v3 归一化到 v3）。
-4. **头像单独存文件**、库里只存相对路径；从 PNG 导入时把卡块剥掉再存（卡已经结构化入库，图里不用再塞一份）。
-5. **导出 PNG 同时写 `ccv3` 与 `chara`**：老读取器只认 chara，新读取器优先 ccv3 —— 代价是文件里卡存两份。
+1. **数据层 `node:sqlite`**：Node 24.16 内置 SQLite 3.53，WAL 可用，零依赖。
+2. **中文检索必须 unicode61 + 逐字切分**：FTS5 trigram 对中文两字词全漏。
+3. **三种卡格式零依赖**：PNG（`ccv3`/`chara`）、CHARX（手写 zip）、JSON（v1/v2/v3 归一化到 v3）。
+4. **提示词九段管线**：固定顺序、按优先级裁剪、历史从最老丢；一轮 12000 token 预算里
+   迷雾山庄的卡本身占 1522，所以记忆必须靠摘要 + 检索，不能全塞。
+5. **`post_history` 独立**：放历史末尾比放 system 中段遵从率高（83% vs 60%）。
+6. **中断保留半截输出**：`meta.aborted=true`，宁可留半句不留空。
 
-## 底座与下一步
+## 先例
 
-单卡版 `C:\Users\whp18\dev\misthill-local` 已验证 SSE 流式、状态块解析、摘要压缩；
-平台版按 `docs/02-plan.md` §7 推进，下一步 **M2 对话 MVP**：提示词管线 + provider + SSE + 消息落库。
+`docs/04-prior-art.md` 有完整盘点。一句话：Luker（"Better SillyTavern"）最接近但**只发版不给源码**；
+SillyTavern / RisuAI / Agnai 都卡在浏览器端数据模型；KokoroMemo 只做记忆层。
+「卡库 + 分层记忆 + 状态栏协议」这一组能力，开源侧目前是空的。
+
+## 下一步
+
+M3 状态栏：`src/core/state.js`（解析 / 合并 / 校验 / widget 渲染 / 协议生成）→ 接进 `chat.send`
+→ 漏写补抽 → 用迷雾山庄卡端到端验收。详见 `HANDOFF.md`。

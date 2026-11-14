@@ -15,8 +15,12 @@ jobs:
         with:
           node-version: '24'
       - name: 语法自检
-        run: node --version && for f in src/**/*.js src/*.js web/app.js tests/*.mjs; do node --check "$f" || exit 1; done
+        run: |
+          node --version
+          for f in src/**/*.js src/*.js web/app.js tests/*.mjs spike/*.mjs; do node --check "$f" || exit 1; done
       - name: M0 数据层
         run: node tests/m0.mjs
       - name: M1 卡系统
         run: node tests/m1.mjs
+      - name: M2 对话管线
+        run: node tests/m2.mjs

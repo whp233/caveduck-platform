@@ -7,6 +7,9 @@
 import { openLibrary } from './service/library.js';
 import { start } from './server/app.js';
 
+// --fake：不配 key 也能跑通界面（provider 换成内置假模型）
+if (process.argv.includes('--fake')) process.env.CAVEDUCK_PROVIDER = 'fake';
+
 const port = Number(process.env.PORT || 8787);
 const host = process.env.HOST || '127.0.0.1';
 

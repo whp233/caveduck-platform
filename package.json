@@ -1,6 +1,6 @@
 {
   "name": "caveduck-platform",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "本地运行的 AI 角色扮演平台：分层提示词 + 分层记忆 + 结构化状态栏",
@@ -9,9 +9,11 @@
   },
   "scripts": {
     "start": "node src/server.js",
-    "test": "node tests/m0.mjs && node tests/m1.mjs",
+    "start:fake": "node src/server.js --fake",
+    "test": "node tests/m0.mjs && node tests/m1.mjs && node tests/m2.mjs",
     "test:m0": "node tests/m0.mjs",
     "test:m1": "node tests/m1.mjs",
+    "test:m2": "node tests/m2.mjs",
     "import": "node src/cli/import.js",
     "spike:sqlite": "node spike/sqlite-fts.mjs",
     "spike:png": "node spike/png-card.mjs",

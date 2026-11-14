@@ -1,10 +1,19 @@
-// 卡库前端：列表 + 详情抽屉 + 拖拽导入 + 导出。无框架、无构建。
+// 前端：卡库（列表 + 详情抽屉 + 拖拽导入）+ 对话（SSE 流式）。原生 ES 模块，无构建。
 //
-// 视图只有两处状态：items（列表数据）和当前打开的卡 id。
-// 每次变更整体重绘列表（几十张卡的量级，不需要 diff）。
+// 两个视图靠 hash 路由：#/ 卡库，#/chat/<id> 对话。
+// 对话的流式走 fetch + ReadableStream 自己解 SSE（EventSource 不支持 POST）。
 const $ = (sel) => document.querySelector(sel);
 
-const state = { items: [], q: '', openId: null };
+const state = {
+  items: [],
+  q: '',
+  openId: null,
+  chatId: null,
+  chat: null,
+  streaming: false,
+  controller: null,
+  stickToBottom: true,
+};
 
 const grid = $('#grid');
 const empty = $('#empty');
@@ -13,6 +22,10 @@ const drawerBody = $('#drawer-body');
 const toast = $('#toast');
 const search = $('#search');
 const fileInput = $('#file');
+const viewList = $('#view-list');
+const viewChat = $('#view-chat');
+const messagesEl = $('#messages');
+const inputEl = $('#input');
 
 // ---------------------------------------------------------------- 小工具
 let toastTimer = null;
@@ -29,6 +42,7 @@ function el(tag, props = {}, ...kids) {
   for (const [k, v] of Object.entries(props)) {
     if (k === 'class') node.className = v;
     else if (k === 'text') node.textContent = v;
+    else if (k === 'style') node.setAttribute('style', v);
     else if (k.startsWith('on')) node.addEventListener(k.slice(2).toLowerCase(), v);
     else if (k === 'dataset') Object.assign(node.dataset, v);
     else node.setAttribute(k, v);
@@ -48,12 +62,15 @@ async function api(path, opts = {}) {
   if (!res.ok) {
     const err = new Error(body?.error || `HTTP ${res.status}`);
     err.body = body;
+    err.status = res.status;
     throw err;
   }
   return body;
 }
 
-// ---------------------------------------------------------------- 列表
+const fmtTime = (ts) => new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+
+// ---------------------------------------------------------------- 卡库列表
 function renderGrid() {
   grid.replaceChildren();
   empty.hidden = state.items.length > 0;
@@ -69,7 +86,7 @@ function renderGrid() {
       thumb.textContent = initial;
     }
 
-    const card = el('article', {
+    grid.append(el('article', {
       class: 'card',
       tabindex: '0',
       onclick: () => openCard(it.id),
@@ -80,8 +97,7 @@ function renderGrid() {
       el('div', { class: 'name', text: it.name }),
       el('div', { class: 'tags' }, (s.tags ?? []).slice(0, 3).map((t) => el('span', { class: 'tag', text: t }))),
       el('div', { class: 'stat', text: `${s.chars ?? 0} 字 · ${(s.greetingCount ?? 0) + 1} 个开场白 · ${it.chatCount ?? 0} 会话` })),
-    );
-    grid.append(card);
+    ));
   }
 }
 
@@ -92,34 +108,46 @@ async function loadList() {
   renderGrid();
 }
 
-// ---------------------------------------------------------------- 详情
+// ---------------------------------------------------------------- 详情抽屉
 async function openCard(id) {
   state.openId = id;
   drawer.hidden = false;
   drawerBody.replaceChildren(el('p', { class: 'dim', text: '载入中…' }));
   try {
-    const d = await api(`/api/characters/${encodeURIComponent(id)}`);
-    renderDetail(d);
+    const [d, chatList] = await Promise.all([
+      api(`/api/characters/${encodeURIComponent(id)}`),
+      api(`/api/chats?characterId=${encodeURIComponent(id)}`),
+    ]);
+    renderDetail(d, chatList.items ?? []);
   } catch (err) {
     drawerBody.replaceChildren(el('p', { class: 'notice warn', text: err.message }));
   }
 }
 
-function renderDetail(d) {
+function renderDetail(d, sessions = []) {
   const s = d.summary;
   const sections = Object.entries(s.sections).filter(([, n]) => n > 0);
 
   const actions = el('div', { class: 'row' },
-    ...[['png', '导出 PNG'], ['charx', '导出 CHARX'], ['json', '导出 JSON']].map(([fmt, label]) =>
-      el('a', {
-        class: 'btn small',
-        href: `/api/characters/${encodeURIComponent(d.id)}/export?format=${fmt}`,
-        download: '',
-        text: label,
-      })),
+    ...['png', 'charx', 'json'].map((fmt) => el('a', {
+      class: 'btn small',
+      href: `/api/characters/${encodeURIComponent(d.id)}/export?format=${fmt}`,
+      download: '',
+      text: `导出 ${fmt.toUpperCase()}`,
+    })),
     el('button', { class: 'btn small', text: '复制', onclick: () => duplicate(d.id) }),
     el('button', { class: 'btn small danger', text: '删除', onclick: () => removeCard(d.id, d.name) }),
   );
+
+  const sessionList = el('div', { class: 'sessions' },
+    sessions.length
+      ? sessions.map((c) => el('button', {
+        class: 'session',
+        onclick: () => { location.hash = `#/chat/${c.id}`; drawer.hidden = true; },
+      },
+      el('span', { class: 'session-title', text: c.title }),
+      el('span', { class: 'dim', text: `${c.messageCount} 条` })))
+      : el('p', { class: 'dim', text: '还没有会话。' }));
 
   const notices = [];
   if (d.check?.warnings?.length) {
@@ -135,16 +163,17 @@ function renderDetail(d) {
       [s.spec, ...(s.tags ?? [])].filter(Boolean).map((t) => el('span', { class: 'tag', text: t }))),
     el('div', { class: 'excerpt', text: s.excerpt || '（没有 description）' }),
     el('div', { class: 'row' },
+      el('button', { class: 'btn primary', text: '开始对话', onclick: () => startChat(d.id) }),
       el('span', { class: 'tag', text: `${s.chars} 字` }),
       el('span', { class: 'tag', text: `${s.greetingCount + 1} 个开场白` }),
       el('span', { class: 'tag', text: `${s.bookEntries} 条世界书` }),
-      el('span', { class: 'tag', text: `${d.chatCount} 个会话` }),
       el('span', { class: 'tag', text: d.avatarUrl ? '有立绘' : '无立绘' })),
+    el('h4', { text: '会话' }),
+    sessionList,
     actions,
     ...notices,
     el('div', { class: 'sections' },
       sections.map(([k, n]) => el('div', {}, el('span', { text: k }), el('span', { text: `${n} 字` })))),
-    el('p', { class: 'dim', text: '聊天、状态栏、记忆面板在 M2–M4 接上来；这一版只验收卡库。' }),
   );
 }
 
@@ -167,6 +196,18 @@ async function removeCard(id, name) {
   } catch (err) { say(err.message, true); }
 }
 
+async function startChat(characterId) {
+  try {
+    const chat = await api('/api/chats', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ characterId }),
+    });
+    drawer.hidden = true;
+    location.hash = `#/chat/${chat.id}`;
+  } catch (err) { say(err.message, true); }
+}
+
 // ---------------------------------------------------------------- 导入
 async function importFiles(files) {
   const list = [...files];
@@ -179,8 +220,7 @@ async function importFiles(files) {
         headers: { 'content-type': 'application/octet-stream' },
         body: f,
       });
-      const warns = out.warnings?.length ? `（${out.warnings.length} 条提示）` : '';
-      say(`导入成功：${out.character.name}${warns}`);
+      say(`导入成功：${out.character.name}${out.warnings?.length ? `（${out.warnings.length} 条提示）` : ''}`);
     } catch (err) {
       const issues = err.body?.issues?.length ? `：${err.body.issues.join('；')}` : '';
       say(`${f.name} 失败 —— ${err.message}${issues}`, true);
@@ -189,10 +229,256 @@ async function importFiles(files) {
   await loadList();
 }
 
+// ---------------------------------------------------------------- 对话视图
+function showList() {
+  state.chatId = null;
+  state.chat = null;
+  viewChat.hidden = true;
+  viewList.hidden = false;
+  document.body.classList.remove('in-chat');
+  document.title = 'caveduck';
+  loadList().catch((err) => say(err.message, true));
+}
+
+async function showChat(chatId) {
+  state.chatId = chatId;
+  viewList.hidden = true;
+  viewChat.hidden = false;
+  document.body.classList.add('in-chat');
+  messagesEl.replaceChildren(el('p', { class: 'dim', text: '载入中…' }));
+  try {
+    const chat = await api(`/api/chats/${encodeURIComponent(chatId)}`);
+    state.chat = chat;
+    document.title = `${chat.characterName} · caveduck`;
+    $('#chat-character').textContent = chat.characterName;
+    renderMessages(chat.messages ?? []);
+    updateMeta(chat);
+    inputEl.focus();
+  } catch (err) {
+    messagesEl.replaceChildren(el('p', { class: 'notice warn', text: err.message }));
+  }
+}
+
+function updateMeta(chat) {
+  const meta = chat?.messages?.length
+    ? `${chat.messages.length} 条消息 · ${chat.title}`
+    : '新会话';
+  $('#chat-meta').textContent = meta;
+}
+
+function bubble(m, { streaming = false } = {}) {
+  const role = m.role === 'user' ? 'user' : 'assistant';
+  const body = m.body || m.raw || '';
+  return el('div', { class: `msg ${role}${streaming ? ' streaming' : ''}`, dataset: { id: m.id ?? '' } },
+    el('div', { class: 'bubble', text: body || (streaming ? '' : '（空）') }),
+    el('div', { class: 'stamp', text: m.createdAt ? fmtTime(m.createdAt) : (streaming ? '生成中…' : '') }));
+}
+
+function renderMessages(list) {
+  messagesEl.replaceChildren();
+  if (!list.length) {
+    messagesEl.append(el('div', { class: 'chat-hint' },
+      el('p', { text: '这是新会话。' }),
+      el('p', { class: 'dim', text: '开场白、场景和角色设定已经在提示词里了；直接说第一句话，或者先点「模型」配好 API。' })));
+  }
+  for (const m of list) messagesEl.append(bubble(m));
+  scrollToBottom(true);
+}
+
+function scrollToBottom(force = false) {
+  if (!force && !state.stickToBottom) return;
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+messagesEl.addEventListener('scroll', () => {
+  const gap = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
+  state.stickToBottom = gap < 80;
+});
+
+function setStreaming(on) {
+  state.streaming = on;
+  $('#send').hidden = on;
+  $('#stop').hidden = !on;
+  inputEl.disabled = false;
+}
+
+/** 解 SSE：把响应体按事件切开，逐个回调。 */
+async function streamSend(chatId, content, onEvent) {
+  const controller = new AbortController();
+  state.controller = controller;
+  const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ content }),
+    signal: controller.signal,
+  });
+  if (!res.ok || !res.body) {
+    const text = await res.text().catch(() => '');
+    let msg = `HTTP ${res.status}`;
+    try { msg = JSON.parse(text).error || msg; } catch { /* 原样 */ }
+    throw new Error(msg);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  const dispatch = (raw) => {
+    let type = 'message';
+    let data = '';
+    for (const line of raw.split('\n')) {
+      if (line.startsWith('event:')) type = line.slice(6).trim();
+      else if (line.startsWith('data:')) data += line.slice(5).trim();
+    }
+    if (!data) return;
+    try { onEvent(type, JSON.parse(data)); } catch { /* 坏事件忽略 */ }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.indexOf('\n\n')) >= 0) {
+      dispatch(buf.slice(0, idx));
+      buf = buf.slice(idx + 2);
+    }
+  }
+  if (buf.trim()) dispatch(buf);
+}
+
+async function send() {
+  const content = inputEl.value.trim();
+  if (!content || state.streaming || !state.chatId) return;
+  inputEl.value = '';
+  inputEl.style.height = '';
+  setStreaming(true);
+  messagesEl.querySelectorAll('.chat-hint').forEach((n) => n.remove());
+
+  const placeholder = el('div', { class: 'msg user' }, el('div', { class: 'bubble', text: content }));
+  messagesEl.append(placeholder, el('div', { class: 'chat-hint', id: 'thinking' }, el('p', { class: 'dim', text: '…' })));
+  scrollToBottom(true);
+
+  let streamBubble = null;
+  let streamNode = null;
+  let text = '';
+  let failed = null;
+
+  try {
+    await streamSend(state.chatId, content, (type, ev) => {
+      if (type === 'user' && ev.message) {
+        placeholder.dataset.id = ev.message.id;
+        placeholder.replaceChildren(el('div', { class: 'bubble', text: ev.message.body }));
+      } else if (type === 'prompt') {
+        renderPromptReport(ev.report);
+        $('#thinking')?.remove();
+      } else if (type === 'delta') {
+        if (!streamBubble) {
+          streamBubble = el('div', { class: 'msg assistant streaming' }, el('div', { class: 'bubble', text: '' }));
+          streamNode = streamBubble.querySelector('.bubble');
+          messagesEl.append(streamBubble);
+        }
+        text += ev.text;
+        streamNode.textContent = text;
+        scrollToBottom();
+      } else if (type === 'error') {
+        failed = ev.message;
+      } else if (type === 'message') {
+        if (streamBubble && ev.message) {
+          streamBubble.classList.remove('streaming');
+          streamNode.textContent = ev.message.body;
+          streamBubble.append(el('div', { class: 'stamp', text: fmtTime(ev.message.createdAt) }));
+        } else if (ev.message && !streamBubble) {
+          messagesEl.append(bubble(ev.message));
+        }
+      }
+    });
+  } catch (err) {
+    failed = err.name === 'AbortError' ? null : err.message;
+  } finally {
+    state.controller = null;
+    $('#thinking')?.remove();
+    setStreaming(false);
+    if (failed) {
+      messagesEl.append(el('div', { class: 'notice warn', text: `出错了：${failed}` }));
+    }
+    if (state.chatId) {
+      const fresh = await api(`/api/chats/${encodeURIComponent(state.chatId)}`).catch(() => null);
+      if (fresh) { state.chat = fresh; updateMeta(fresh); }
+    }
+    scrollToBottom();
+  }
+}
+
+function renderPromptReport(report) {
+  if (!report) return;
+  const lines = [
+    `预算 ${report.budget} tok · 估算 ${report.used} · 剩余 ${report.remaining}`,
+    `历史 ${report.historyKept}/${report.historyTotal} 条`,
+    '',
+    ...report.segments.map((s) => `${s.kept ? '✔' : '✘'} ${s.key.padEnd(14)} ${String(s.tokens).padStart(6)} tok  ${s.reason}`),
+  ];
+  if (report.dropped?.length) lines.push('', `因预算被丢：${report.dropped.join(', ')}`);
+  $('#prompt-report').textContent = lines.join('\n');
+}
+
+// ---------------------------------------------------------------- 设置
+async function openSettings() {
+  try {
+    const s = await api('/api/settings');
+    const f = $('#settings-form');
+    for (const key of ['baseUrl', 'model', 'temperature', 'maxTokens', 'budget', 'historyLimit']) {
+      if (f.elements[key]) f.elements[key].value = s[key] ?? '';
+    }
+    f.elements.apiKey.value = '';
+    f.elements.apiKey.placeholder = s.hasKey ? `${s.apiKey}（已保存，留空不改）` : 'sk-…';
+    $('#settings-hint').textContent = s.hasKey ? '已配置 key。' : '还没配 key：填一个才能发消息。';
+    $('#settings-dialog').showModal();
+  } catch (err) { say(err.message, true); }
+}
+
+async function saveSettings() {
+  const f = $('#settings-form');
+  const patch = {};
+  for (const key of ['baseUrl', 'model', 'temperature', 'maxTokens', 'budget', 'historyLimit']) {
+    const v = f.elements[key].value;
+    if (v !== '') patch[key] = key === 'baseUrl' || key === 'model' ? v : Number(v);
+  }
+  const key = f.elements.apiKey.value.trim();
+  if (key) patch.apiKey = key;
+  try {
+    await api('/api/settings', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    $('#settings-dialog').close();
+    say('已保存');
+  } catch (err) { say(err.message, true); }
+}
+
 // ---------------------------------------------------------------- 事件
 $('#import-btn').addEventListener('click', () => fileInput.click());
 fileInput.addEventListener('change', () => { importFiles(fileInput.files); fileInput.value = ''; });
 $('#close').addEventListener('click', () => { drawer.hidden = true; state.openId = null; });
+$('#back').addEventListener('click', () => { location.hash = '#/'; });
+$('#send').addEventListener('click', send);
+$('#stop').addEventListener('click', () => state.controller?.abort());
+$('#open-settings').addEventListener('click', openSettings);
+$('#new-chat').addEventListener('click', () => {
+  if (state.chat) startChat(state.chat.characterId);
+});
+$('#settings-save').addEventListener('click', (e) => { e.preventDefault(); saveSettings(); });
+
+inputEl.addEventListener('input', () => {
+  inputEl.style.height = 'auto';
+  inputEl.style.height = `${Math.min(inputEl.scrollHeight, 200)}px`;
+});
+inputEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    send();
+  }
+});
 
 let searchTimer = null;
 search.addEventListener('input', () => {
@@ -223,4 +509,12 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !drawer.hidden) { drawer.hidden = true; state.openId = null; }
 });
 
-loadList().catch((err) => say(`连不上服务：${err.message}`, true));
+// ---------------------------------------------------------------- 路由
+function route() {
+  const m = /^#\/chat\/(.+)$/.exec(location.hash);
+  if (m) showChat(decodeURIComponent(m[1]));
+  else showList();
+}
+
+window.addEventListener('hashchange', route);
+route();

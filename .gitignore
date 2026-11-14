@@ -23,3 +23,5 @@ config.local.json
 *.local.json
 .env
 .env.*
+data/settings.json
+data/settings.json.tmp

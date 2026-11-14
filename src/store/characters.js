@@ -40,6 +40,7 @@ export function createCharacter(db, input = {}) {
 }
 
 export function getCharacter(db, id) {
+  if (!id) return null;                       // node:sqlite 拒绝绑定 undefined
   const row = db.prepare('SELECT * FROM character WHERE id = ?').get(id);
   return hydrate(row, { json: { card_json: {}, tags_json: [] } });
 }
@@ -112,6 +113,7 @@ export function createWorld(db, { id, name = '', description = '', lorebook = {}
 }
 
 export function getWorld(db, id) {
+  if (!id) return null;
   return hydrate(db.prepare('SELECT * FROM world WHERE id = ?').get(id), { json: { lorebook_json: {} } });
 }
 
@@ -151,6 +153,7 @@ export function createPersonal(db, { id, name = '', persona = {}, isDefault = fa
 }
 
 export function getPersonal(db, id) {
+  if (!id) return null;
   return hydrate(db.prepare('SELECT * FROM personal WHERE id = ?').get(id), {
     json: { persona_json: {} },
     bool: ['is_default'],
@@ -163,7 +166,8 @@ export function listPersonals(db) {
 }
 
 export function getDefaultPersonal(db) {
-  return getPersonal(db, db.prepare('SELECT id FROM personal WHERE is_default = 1 LIMIT 1').get()?.id);
+  const row = db.prepare('SELECT id FROM personal WHERE is_default = 1 LIMIT 1').get();
+  return row ? getPersonal(db, row.id) : null;
 }
 
 export function updatePersonal(db, id, patch = {}) {

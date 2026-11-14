@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>caveduck · 卡库</title>
+<title>caveduck</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="logo">caveduck</span>
-      <span class="sub">本地角色卡库</span>
+      <span class="sub">本地角色扮演</span>
     </div>
     <div class="tools">
       <input id="search" type="search" placeholder="搜索名字 / 昵称" autocomplete="off">
@@ -19,15 +19,68 @@
     </div>
   </header>
 
-  <main>
+  <!-- 卡库 -->
+  <main id="view-list">
     <section id="empty" class="empty" hidden>
       <h1>卡库还是空的</h1>
       <p>把 SillyTavern 的 PNG 角色卡、.charx 卡包或 card.json 拖到这个窗口，或者点右上角「导入卡」。</p>
       <p class="dim">数据落在 <code>data/platform.db</code>，头像在 <code>data/assets/</code>。</p>
     </section>
-
     <div id="grid" class="grid"></div>
   </main>
+
+  <!-- 对话 -->
+  <section id="view-chat" class="chat" hidden>
+    <header class="chat-top">
+      <button id="back" class="btn small">← 卡库</button>
+      <div class="chat-title">
+        <div id="chat-character">…</div>
+        <div id="chat-meta" class="dim"></div>
+      </div>
+      <div class="chat-actions">
+        <button id="new-chat" class="btn small">新会话</button>
+        <button id="open-settings" class="btn small">模型</button>
+      </div>
+    </header>
+
+    <div id="messages" class="messages"></div>
+
+    <div class="composer">
+      <textarea id="input" rows="1" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+      <div class="composer-actions">
+        <button id="send" class="btn primary">发送</button>
+        <button id="stop" class="btn danger" hidden>停止</button>
+      </div>
+    </div>
+
+    <details id="prompt-panel" class="prompt-panel">
+      <summary>本轮提示词预算</summary>
+      <pre id="prompt-report">还没发送。</pre>
+    </details>
+  </section>
+
+  <!-- 设置 -->
+  <dialog id="settings-dialog">
+    <form method="dialog" id="settings-form">
+      <h3>模型设置</h3>
+      <label>Base URL <input name="baseUrl" placeholder="https://api.deepseek.com/v1"></label>
+      <label>模型 <input name="model" placeholder="deepseek-chat"></label>
+      <label>API Key <input name="apiKey" type="password" placeholder="sk-…"></label>
+      <div class="grid2">
+        <label>温度 <input name="temperature" type="number" step="0.1" min="0" max="2"></label>
+        <label>单轮上限 <input name="maxTokens" type="number" min="64" max="8192"></label>
+      </div>
+      <div class="grid2">
+        <label>上下文预算 <input name="budget" type="number" min="1000" max="200000"></label>
+        <label>历史条数 <input name="historyLimit" type="number" min="2" max="200"></label>
+      </div>
+      <p class="dim" id="settings-hint"></p>
+      <menu>
+        <button value="cancel" class="btn">取消</button>
+        <button value="save" class="btn primary" id="settings-save">保存</button>
+      </menu>
+    </form>
+  </dialog>
 
   <aside id="drawer" class="drawer" hidden>
     <button id="close" class="close" aria-label="关闭">×</button>

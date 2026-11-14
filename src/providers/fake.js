@@ -1,0 +1,27 @@
+// 假 provider：不需要 key，用来验证流式、落库、前端渲染，以及给用户「先看看长什么样」。
+//
+// 打开方式：设置里把 provider 改成 fake，或启动时 CAVEDUCK_PROVIDER=fake。
+// 它的输出是确定性的（把用户最后一句原样引回来），所以测试里也拿它当夹具。
+export async function* streamChat({ messages = [], signal, model = 'fake-echo' } = {}) {
+  const last = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+  const quoted = String(last).replace(/\s+/g, ' ').slice(0, 60);
+  const reply = [
+    `（本地假模型）我听见你说：「${quoted}」。`,
+    '',
+    '这一段是流式吐出来的：前端每收到一个增量就追加一个字，落库的是完整正文。',
+    '去「模型」里填上 Base URL 和 API key，就会换成真模型；不填也能把界面、历史、中断这些跑通。',
+  ].join('\n');
+
+  for (const ch of [...reply]) {
+    if (signal?.aborted) throw Object.assign(new Error('请求被中止'), { name: 'AbortError' });
+    yield { type: 'delta', text: ch };
+    await new Promise((r) => setTimeout(r, 6));
+  }
+  yield { type: 'usage', usage: { prompt_tokens: 0, completion_tokens: 0, model } };
+  yield { type: 'done', finishReason: 'stop' };
+}
+
+export async function complete({ messages = [] } = {}) {
+  const last = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+  return { text: `（假补抽）${String(last).slice(0, 40)}`, usage: null, finishReason: 'stop', raw: null };
+}

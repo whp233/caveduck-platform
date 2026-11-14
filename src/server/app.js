@@ -7,6 +7,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { CardImportError } from '../core/cardio.js';
+import {
+  loadSettings, saveSettings, runtimeSettings, publicSettings,
+} from '../service/settings.js';
+import { ChatService } from '../service/chat.js';
 
 const WEB_DIR = path.join(import.meta.dirname, '..', '..', 'web');
 const MAX_BODY = 64 * 1024 * 1024;   // 带立绘的卡包可能几 MB，给到 64MB
@@ -95,10 +99,14 @@ function safeJoin(root, urlPath) {
 }
 
 /**
- * @param {{library: import('../service/library.js').Library, webDir?: string}} opts
+ * @param {{library: import('../service/library.js').Library,
+ *          chatService?: import('../service/chat.js').ChatService,
+ *          webDir?: string}} opts
  */
-export function createServer({ library, webDir = WEB_DIR } = {}) {
+export function createServer({ library, chatService, webDir = WEB_DIR } = {}) {
   if (!library) throw new Error('createServer 需要 library');
+  const chats = chatService ?? new ChatService({ library });
+  const dataDir = library.dataDir || path.join(import.meta.dirname, '..', '..', 'data');
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -168,6 +176,97 @@ export function createServer({ library, webDir = WEB_DIR } = {}) {
         return sendError(res, 404, '未知的接口');
       }
 
+      // ---------------------------------------------------------- settings
+      if (pathname === '/api/settings' && method === 'GET') {
+        const s = runtimeSettings(loadSettings({ dataDir }));
+        const pub = publicSettings(s);
+        return sendJson(res, 200, { ...pub, providers: [{ id: 'openai', label: 'OpenAI 兼容（DeepSeek / OpenRouter / 本地）' }] });
+      }
+
+      if (pathname === '/api/settings' && method === 'PUT') {
+        const patch = await readJson(req);
+        // 前端把打码后的 key 原样回传时不要覆盖真实 key
+        if (typeof patch.apiKey === 'string' && patch.apiKey.includes('••')) delete patch.apiKey;
+        const saved = saveSettings({ dataDir }, patch);
+        return sendJson(res, 200, publicSettings(runtimeSettings(saved)));
+      }
+
+      // ------------------------------------------------------------- chats
+      if (pathname === '/api/chats' && method === 'GET') {
+        const items = chats.listChats({ characterId: url.searchParams.get('characterId') || undefined });
+        return sendJson(res, 200, { items, total: items.length });
+      }
+
+      if (pathname === '/api/chats' && method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 201, chats.createChat(body));
+      }
+
+      const chatMatch = /^\/api\/chats\/([^/]+)(\/[a-z-]+)?$/.exec(pathname);
+      if (chatMatch) {
+        const chatId = decodeURIComponent(chatMatch[1]);
+        const sub = chatMatch[2] ?? '';
+
+        if (sub === '' && method === 'GET') {
+          const detail = chats.detail(chatId);
+          return detail ? sendJson(res, 200, detail) : sendError(res, 404, '会话不存在');
+        }
+        if (sub === '' && method === 'PATCH') {
+          const body = await readJson(req);
+          let ok = false;
+          if (body.title !== undefined) ok = !!chats.rename(chatId, body.title) || ok;
+          if (body.pinned !== undefined) ok = !!chats.pin(chatId, body.pinned) || ok;
+          if (!ok) return sendError(res, 404, '会话不存在');
+          return sendJson(res, 200, chats.detail(chatId));
+        }
+        if (sub === '' && method === 'DELETE') {
+          return chats.remove(chatId) ? sendJson(res, 200, { ok: true }) : sendError(res, 404, '会话不存在');
+        }
+        if (sub === '/prompt' && method === 'POST') {
+          const body = await readJson(req);
+          const { prompt, settings } = chats.prepare(chatId, body.content ?? body.input ?? '');
+          return sendJson(res, 200, {
+            report: prompt.report,
+            system: prompt.system,
+            postHistory: prompt.postHistory,
+            messages: prompt.messages,
+            model: settings.model,
+            reason: settings.provider,
+          });
+        }
+        if (sub === '/messages' && method === 'POST') {
+          const body = await readJson(req);
+          const content = String(body.content ?? body.input ?? '').trim();
+          if (!content) return sendError(res, 400, '消息不能为空');   // 先校验再开流，别让 200 里塞个错误事件
+          const controller = new AbortController();
+          const onClose = () => controller.abort();
+          res.on('close', onClose);
+
+          res.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache, no-transform',
+            connection: 'keep-alive',
+            'x-accel-buffering': 'no',
+          });
+          res.write(': connected\n\n');
+
+          try {
+            for await (const ev of chats.send({
+              chatId, input: content, signal: controller.signal,
+            })) {
+              res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+            }
+          } catch (err) {
+            res.write(`event: error\ndata: ${JSON.stringify({ message: err?.message ?? '生成失败' })}\n\n`);
+          } finally {
+            res.off('close', onClose);
+            res.end();
+          }
+          return undefined;
+        }
+        return sendError(res, 404, '未知的接口');
+      }
+
       // /api/ 下的其余路径：没匹配到路由就是 404；方法不对是 405
       if (pathname.startsWith('/api/')) {
         return sendError(res, method === 'GET' || method === 'HEAD' ? 404 : 405, '未知的接口');
@@ -207,12 +306,13 @@ export function createServer({ library, webDir = WEB_DIR } = {}) {
   });
 
   server.library = library;
+  server.chats = chats;
   return server;
 }
 
 /** 起服务。port=0 时由系统分配（测试用）。 */
-export function start({ port = 8787, host = '127.0.0.1', library, webDir } = {}) {
-  const server = createServer({ library, webDir });
+export function start({ port = 8787, host = '127.0.0.1', library, chatService, webDir } = {}) {
+  const server = createServer({ library, chatService, webDir });
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => {

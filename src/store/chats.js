@@ -32,6 +32,7 @@ export function createChat(db, {
 }
 
 export function getChat(db, id) {
+  if (!id) return null;
   return hydrate(db.prepare('SELECT * FROM chat WHERE id = ?').get(id), {
     json: { state_json: {}, settings_json: {} },
     bool: ['pinned'],
