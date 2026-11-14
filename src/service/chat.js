@@ -18,6 +18,10 @@ import * as messages from '../store/messages.js';
 import * as memories from '../store/memories.js';
 import * as search from '../store/search.js';
 import { buildPrompt } from '../core/prompt.js';
+import {
+  widgetSpec, splitState, mergeState, buildStateProtocol,
+  buildExtractMessages, parseExtractResult, stateSummary,
+} from '../core/state.js';
 import { getProvider } from '../providers/index.js';
 import { loadSettings, runtimeSettings } from './settings.js';
 
@@ -111,6 +115,7 @@ export class ChatService {
     if (!chat) return null;
     const character = chars.getCharacter(this.db, chat.character_id);
     const msgs = messages.listMessages(this.db, id, { limit: 200 });
+    const spec = widgetSpec(character?.card);
     return {
       id: chat.id,
       characterId: chat.character_id,
@@ -119,8 +124,16 @@ export class ChatService {
       title: chat.title,
       pinned: chat.pinned,
       summary: chat.summary,
-      state: chat.state_json,
-      settings: chat.settings_json,
+      state: chat.state ?? {},                       // hydrate 后的对象，不是 state_json 字符串
+      stateSummary: stateSummary(spec, chat.state ?? {}),
+      widget: spec ? {
+        template: spec.template,
+        labels: spec.labels,
+        textVars: spec.textVars,
+        stateVars: spec.stateVars,
+        entryLabels: spec.entryLabels,
+      } : null,
+      settings: chat.settings ?? {},
       updatedAt: chat.updated_at,
       messages: msgs.map(publicMessage),
       counts: memories.memoryCounts(this.db, id),
@@ -165,6 +178,13 @@ export class ChatService {
         .filter((r) => !historyIds.has(r.id))
       : [];
 
+    const spec = widgetSpec(character.card);
+    const state = chat.state ?? {};   // 注意用 hydrate 后的对象，不要拿 state_json 字符串
+    // 显式配了 stateProtocol 就用配置的，否则按卡的 widget 生成
+    const stateProtocol = String(settings.stateProtocol ?? '').trim()
+      ? settings.stateProtocol
+      : buildStateProtocol(spec, state);
+
     const prompt = buildPrompt({
       card: character.card,
       world: chat.world ?? null,
@@ -172,11 +192,11 @@ export class ChatService {
       memory: memoryForPrompt(this.db, chat, chatId),
       retrieval: hits,
       history,
-      stateProtocol: settings.stateProtocol,
+      stateProtocol,
       input,
     }, { budget: settings.budget });
 
-    return { chat, character, personal, settings, prompt, retrieval: hits };
+    return { chat, character, personal, settings, prompt, retrieval: hits, spec, state };
   }
 
   // -------------------------------------------------------------------------
@@ -186,7 +206,7 @@ export class ChatService {
     const text = String(input ?? '').trim();
     if (!text) throw Object.assign(new Error('消息不能为空'), { status: 400 });
 
-    const { settings, prompt } = this.prepare(chatId, text, { settingsOverride });
+    const { settings, prompt, spec, state: prevState } = this.prepare(chatId, text, { settingsOverride });
 
     // 先落用户消息：即使后面挂了，用户这条也在，不会出现「发了但没记录」
     const userMsg = messages.appendMessage(this.db, {
@@ -228,21 +248,75 @@ export class ChatService {
       failure = err;
     }
 
-    const body = raw.trim();
+    // ---- 状态块：先剥再存；模型漏写就非流式补抽一次 -------------------------
+    let body = raw.trim();
+    let stateInfo = null;
+    let stateFound = false;
+    let stateExtracted = false;
+
+    if (spec) {
+      const parsed = splitState(raw);
+      let patch = parsed.patch;
+      stateFound = parsed.found;
+
+      if (!stateFound && body) {
+        try {
+          const res = await this.provider.complete({
+            baseUrl: settings.baseUrl,
+            apiKey: settings.apiKey,
+            model: settings.model,
+            messages: buildExtractMessages(spec, body, prevState),
+            maxTokens: 400,
+          });
+          const obj = parseExtractResult(res?.text);
+          if (obj) {
+            patch = obj;
+            stateFound = true;
+            stateExtracted = true;
+          }
+        } catch { /* 补抽失败不算错误：正文已经写完了 */ }
+      }
+
+      const merged = mergeState(prevState, patch, spec);
+      if (Object.keys(merged.applied).length) {
+        chats.mergeChatState(this.db, chatId, merged.applied);
+      }
+      body = parsed.body;
+      stateInfo = {
+        found: stateFound,
+        extracted: stateExtracted,
+        patch,
+        applied: merged.applied,
+        dropped: merged.dropped,
+        warnings: merged.warnings,
+        state: merged.state,
+      };
+    }
+
     const meta = {
       model: settings.model,
       usage,
       ms: Date.now() - startedAt,
       aborted,
+      ...(spec ? { stateFound, stateExtracted } : {}),
       ...(failure && !aborted ? { error: failure.message } : {}),
     };
-    const assistant = body
-      ? messages.appendMessage(this.db, { chatId, role: 'assistant', body, raw: body, meta })
+    // 只有状态块、没有正文时也存：状态本身是有用信息，但 body 为空不参与检索
+    const assistant = (body || (stateInfo && Object.keys(stateInfo.applied).length))
+      ? messages.appendMessage(this.db, {
+        chatId,
+        role: 'assistant',
+        body,
+        raw: raw.trim() || null,
+        statePatch: stateInfo ? stateInfo.applied : null,
+        meta,
+      })
       : null;
 
     if (failure && !aborted) {
       yield { type: 'error', message: failure.message ?? '生成失败', status: failure.status ?? 0 };
     }
+    if (stateInfo) yield { type: 'state', ...stateInfo };
     yield { type: 'message', message: publicMessage(assistant), aborted };
     yield { type: 'done', aborted, usage };
   }

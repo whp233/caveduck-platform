@@ -1,6 +1,6 @@
 # caveduck-platform
 
-类 Caveduck 的本地 AI 角色扮演平台。**M0 数据层 + M1 卡系统 + M2 对话管线已跑通；状态栏（M3）未开始。**
+类 Caveduck 的本地 AI 角色扮演平台。**M0 数据层 + M1 卡系统 + M2 对话管线 + M3 状态栏已跑通；M4 记忆压缩未开始。**
 
 ```
 docs/01-research.md    调研：先例 / 原站功能面 / 技术点实测 / DZMM 方法论
@@ -8,14 +8,15 @@ docs/02-plan.md        实施计划：功能矩阵 / 选型 / 架构 / 提示词
 docs/03-m1-report.md   M1 报告：卡系统
 docs/04-prior-art.md   2026-11 先例盘点：谁做过「更好的酒馆」、谁开源
 docs/05-m2-report.md   M2 报告：提示词管线 / provider / SSE / 会话
-src/core/              crc32 / png / charx / card / cardio / tokens / prompt —— 纯逻辑
+docs/06-m3-report.md   M3 报告：状态栏三件套 / 校验 / 补抽 / 渲染
+src/core/              crc32 / png / charx / card / cardio / tokens / prompt / state —— 纯逻辑
 src/providers/         openai（兼容）/ fake（本地假模型）/ index（注册表）
 src/service/           library（卡库）/ chat（对话生命周期）/ settings（设置）
 src/store/             db(迁移) / characters / chats / messages / memories / search(FTS)
 src/server/app.js      node:http 路由 + API + SSE + 静态文件
 src/cli/import.js      命令行：导入 / 列表 / 详情 / 导出 / 删除
 web/                   卡库 + 对话视图（原生 ES 模块，无构建）
-tests/                 m0 42 · m1 71 · m2 51 项验收
+tests/                 m0 42 · m1 71 · m2 51 · m3 38 项验收
 ```
 
 ## 跑起来
@@ -23,7 +24,7 @@ tests/                 m0 42 · m1 71 · m2 51 项验收
 ```bash
 npm start              # http://127.0.0.1:8787（真模型，需要 key）
 npm run start:fake     # 不用 key，内置假模型，先把界面/流式跑通
-npm test               # 三套验收
+npm test               # 202 项验收
 ```
 
 第一次用：右上角「模型」填 Base URL（如 `https://api.deepseek.com/v1`）、模型名、API key。
@@ -76,7 +77,20 @@ node src/cli/import.js card.json  # 裸 JSON（v1 / v2 / v3 都吃）
 SillyTavern / RisuAI / Agnai 都卡在浏览器端数据模型；KokoroMemo 只做记忆层。
 「卡库 + 分层记忆 + 状态栏协议」这一组能力，开源侧目前是空的。
 
+## 状态栏（M3）
+
+卡里的 `extensions.widget` 就是状态栏规格：
+
+```
+template      作者写的 HTML，模型碰不到
+labels        txt_* 的文案，只有作者能改
+state_vars    模型每轮只能填这些字段
+```
+
+每一轮：协议注入到 post-history → 模型在正文后吐 ```` ```state ```` 块 → 服务端剥离、校验
+（字段白名单 / `txt_*` 保护 / AFF 0–100 且单轮 ±5 / TIME 不回退）、合并进 `chat.state_json`
+→ 前端按模板渲染。漏写时自动非流式补抽一次。原文留在 `message.raw`，剥完的正文进 `body`。
+
 ## 下一步
 
-M3 状态栏：`src/core/state.js`（解析 / 合并 / 校验 / widget 渲染 / 协议生成）→ 接进 `chat.send`
-→ 漏写补抽 → 用迷雾山庄卡端到端验收。详见 `HANDOFF.md`。
+M4 记忆压缩：滚动摘要 + 分层记忆面板 + 100 轮漂移验收。详见 `HANDOFF.md`。

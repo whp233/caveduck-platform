@@ -197,6 +197,16 @@ body.in-chat .topbar .tools { display: none; }
 
 .chat-hint { color: var(--dim); font-size: 13px; text-align: center; padding: 8px 0; }
 
+/* 状态栏：模板是作者写的 HTML，这里只负责给个容器和滚动 */
+.widget-panel { border-bottom: 1px solid var(--line); padding: 6px 0; font-size: 12px; color: var(--dim); }
+.widget-panel summary { cursor: pointer; }
+.widget {
+  margin-top: 8px; padding: 10px; border-radius: 10px;
+  background: #0b0d12; border: 1px solid var(--line);
+  max-height: 340px; overflow: auto;
+}
+.widget:empty { display: none; }
+
 .prompt-panel { border-top: 1px solid var(--line); padding: 8px 0 16px; font-size: 12px; color: var(--dim); }
 .prompt-panel pre { white-space: pre-wrap; font-family: ui-monospace, Consolas, monospace; margin: 8px 0 0; }
 

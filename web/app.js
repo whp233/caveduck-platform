@@ -70,6 +70,34 @@ async function api(path, opts = {}) {
 
 const fmtTime = (ts) => new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
 
+const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+}[c]));
+
+/** 状态栏渲染：模板是作者写的 HTML（本地可信），插入的变量值一律转义。 */
+function renderWidgetHtml(widget, values = {}) {
+  if (!widget?.template) return '';
+  const labels = widget.labels ?? {};
+  return widget.template.replace(/\{\{([A-Za-z_0-9]+)\}\}/g, (_full, key) => {
+    if (key.startsWith('txt_')) {
+      const label = labels[key] ?? widget.entryLabels?.[key];
+      return label == null ? '' : escapeHtml(label);
+    }
+    const v = values[key];
+    return v == null ? '' : escapeHtml(v);
+  });
+}
+
+function paintWidget(values) {
+  const panel = $('#widget-panel');
+  const box = $('#widget');
+  const widget = state.chat?.widget;
+  if (!widget) { panel.hidden = true; return; }
+  panel.hidden = false;
+  if (!panel.open) panel.open = true;
+  box.innerHTML = renderWidgetHtml(widget, values ?? state.chat?.state ?? {});
+}
+
 // ---------------------------------------------------------------- 卡库列表
 function renderGrid() {
   grid.replaceChildren();
@@ -252,6 +280,7 @@ async function showChat(chatId) {
     document.title = `${chat.characterName} · caveduck`;
     $('#chat-character').textContent = chat.characterName;
     renderMessages(chat.messages ?? []);
+    paintWidget(chat.state);
     updateMeta(chat);
     inputEl.focus();
   } catch (err) {
@@ -382,6 +411,11 @@ async function send() {
         scrollToBottom();
       } else if (type === 'error') {
         failed = ev.message;
+      } else if (type === 'state') {
+        paintWidget(ev.state);
+        if (ev.dropped?.length) {
+          console.warn('状态字段被丢弃：', ev.dropped);
+        }
       } else if (type === 'message') {
         if (streamBubble && ev.message) {
           streamBubble.classList.remove('streaming');
@@ -403,7 +437,11 @@ async function send() {
     }
     if (state.chatId) {
       const fresh = await api(`/api/chats/${encodeURIComponent(state.chatId)}`).catch(() => null);
-      if (fresh) { state.chat = fresh; updateMeta(fresh); }
+      if (fresh) {
+        state.chat = fresh;
+        updateMeta(fresh);
+        paintWidget(fresh.state);
+      }
     }
     scrollToBottom();
   }

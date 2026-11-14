@@ -24,3 +24,5 @@ jobs:
         run: node tests/m1.mjs
       - name: M2 对话管线
         run: node tests/m2.mjs
+      - name: M3 状态栏
+        run: node tests/m3.mjs
