@@ -1,6 +1,6 @@
 # caveduck-platform
 
-类 Caveduck 的本地 AI 角色扮演平台。**M0–M4 已跑通；M6 做了重生成 / 续写 / 编辑历史 / 提示词全文 / 三家 provider；M5 卡编辑器未开始。**
+类 Caveduck 的本地 AI 角色扮演平台。**M0–M6 全部跑通**：数据层 / 卡系统 / 对话管线 / 状态栏 / 记忆压缩 / 12 段卡编辑器 / 重生成续写 / 三家 provider。
 
 ```
 docs/01-research.md    调研：先例 / 原站功能面 / 技术点实测 / DZMM 方法论
@@ -12,6 +12,7 @@ docs/06-m3-report.md   M3 报告：状态栏三件套 / 校验 / 补抽 / 渲染
 docs/07-usage.md       使用说明：怎么跑、怎么配模型、界面怎么用、怎么备份
 docs/08-ui-pass.md     界面整备：design token / 主题 / 动效 / a11y 的证据与取舍
 docs/09-m6-report.md   M6 打磨：重生成 / 续写 / 编辑历史 / 提示词全文
+docs/10-m5-report.md   M5 报告：12 段结构 / 状态栏编辑 / 编辑器界面
 web/tokens.json        设计 token 单源（颜色 OKLCH、间距、圆角、阴影、动效）
 src/core/              crc32 / png / charx / card / cardio / tokens / prompt / state / memory —— 纯逻辑
 src/providers/         openai（兼容）/ fake（本地假模型）/ index（注册表）
@@ -20,7 +21,7 @@ src/store/             db(迁移) / characters / chats / messages / memories / s
 src/server/app.js      node:http 路由 + API + SSE + 静态文件
 src/cli/import.js      命令行：导入 / 列表 / 详情 / 导出 / 删除
 web/                   卡库 + 对话视图（原生 ES 模块，无构建）
-tests/                 m0 42 · m1 71 · m2 51 · m3 38 · m4 43 · m6 19 · provider 14 项
+tests/                 m0 42 · m1 71 · m2 51 · m3 38 · m4 43 · m5 28 · m6 19 · provider 14 项
 ```
 
 ## 跑起来
@@ -30,7 +31,7 @@ tests/                 m0 42 · m1 71 · m2 51 · m3 38 · m4 43 · m6 19 · pro
 ```bash
 npm run start:fake     # 不用 key，先把界面跑通 → http://127.0.0.1:8787
 npm start              # 真模型（先在界面「模型」里填 Base URL / 模型 / key）
-npm test               # 278 项验收
+npm test               # 306 项验收
 ```
 
 第一次用：右上角「模型」填 Base URL（如 `https://api.deepseek.com/v1`）、模型名、API key。
@@ -112,6 +113,17 @@ state_vars    模型每轮只能填这些字段
 **锁定笔记 / 事实 / 角色状态**是结构化记忆，永不参与压缩，直接进提示词。
 面板里可以立即压缩、手动加条目、钉住、删除。
 
+## 卡编辑器（M5）
+
+卡片详情里点「编辑」进入 `#/edit/<id>`：左侧 14 项导航（基础字段 + 12 段 + 状态栏），右侧表单，
+顶部「未保存」提示。
+
+- **12 段结构**：基本信息 / 外貌 / 过往 / 性格 / 说话方式 / 习惯与小动作 / 日常 / 世界观 /
+  与玩家的关系 / 秘密（带触发条件）/ 写作要求 / 对外简介 —— 存进 `extensions.caveduck.sections`，
+  导出 PNG / CHARX 时随卡带走，SillyTavern 会保留
+- **进提示词**：按段拼进「角色」块（对外简介除外），空段跳过
+- **状态栏**：模板 HTML、字段表、`txt_*` 文案、字段说明都能在界面里改，右侧实时预览；
+  留空模板 = 关闭状态栏
 ## 模型接口
 
 设置页的「接口」下拉里四选一，切换时自动填该家的默认 Base URL 与模型：

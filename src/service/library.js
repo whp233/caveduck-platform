@@ -14,6 +14,9 @@ import * as chars from '../store/characters.js';
 import * as chats from '../store/chats.js';
 import { importBuffer, exportBuffer, filenameFor } from '../core/cardio.js';
 import { normalizeCard, cardSummary, cardName, validateCard, mergeCard } from '../core/card.js';
+import {
+  SECTION_DEFS, readSections, writeSections, sectionStats, writeWidget,
+} from '../core/sections.js';
 
 export const DEFAULT_DATA_DIR = path.join(import.meta.dirname, '..', '..', 'data');
 export const ASSET_URL_PREFIX = '/assets/';
@@ -167,8 +170,69 @@ export class Library {
     return row ? this.detail(id) : null;
   }
 
-  /** 复制一张卡（连同头像文件另存一份）。 */
-  duplicate(id) {
+  /** 编辑器要的全部素材：12 段定义与取值、状态栏配置、基础字段。 */
+  editor(id) {
+    const row = chars.getCharacter(this.store.db, id);
+    if (!row) return null;
+    const card = row.card ?? {};
+    const widget = card?.data?.extensions?.widget ?? null;
+    return {
+      id: row.id,
+      name: row.name,
+      nickname: row.nickname,
+      tags: row.tags ?? [],
+      avatarUrl: row.avatar_path ? `${ASSET_URL_PREFIX}${path.basename(row.avatar_path)}` : null,
+      defs: SECTION_DEFS,
+      sections: readSections(card),
+      stats: sectionStats(card),
+      widget: widget ? JSON.parse(JSON.stringify(widget)) : null,
+      summary: cardSummary(card),
+      // 提示词里会真正出现在「角色」段里的几个大口袋字段，编辑器也让人改
+      fields: {
+        description: card?.data?.description ?? '',
+        personality: card?.data?.personality ?? '',
+        scenario: card?.data?.scenario ?? '',
+        first_mes: card?.data?.first_mes ?? '',
+        mes_example: card?.data?.mes_example ?? '',
+      },
+    };
+  }
+
+  /** 保存 12 段（局部合并）。 */
+  updateSections(id, patch = {}) {
+    const row = chars.getCharacter(this.store.db, id);
+    if (!row) return null;
+    const nextCard = writeSections(row.card, patch);
+    chars.updateCharacter(this.store.db, id, {
+      card: nextCard,
+      name: cardName(nextCard, row.name),
+      tags: nextCard?.data?.tags ?? row.tags ?? [],
+    });
+    return this.editor(id);
+  }
+
+  /** 保存状态栏配置（模板 / labels / 字段表 / 说明）。 */
+  updateWidget(id, input = {}) {
+    const row = chars.getCharacter(this.store.db, id);
+    if (!row) return null;
+    const nextCard = writeWidget(row.card, input);
+    chars.updateCharacter(this.store.db, id, { card: nextCard });
+    return this.editor(id);
+  }
+
+  /** 保存几个大口袋字段（description / personality / scenario / first_mes / mes_example）。 */
+  updateFields(id, patch = {}) {
+    const row = chars.getCharacter(this.store.db, id);
+    if (!row) return null;
+    const allowed = ['description', 'personality', 'scenario', 'first_mes', 'mes_example'];
+    const cardPatch = {};
+    for (const k of allowed) if (patch[k] !== undefined) cardPatch[k] = String(patch[k] ?? '');
+    const nextCard = mergeCard(row.card, cardPatch);
+    chars.updateCharacter(this.store.db, id, { card: nextCard, name: cardName(nextCard, row.name) });
+    return this.editor(id);
+  }
+
+  /** 复制一张卡（连同头像文件另存一份）。 */  duplicate(id) {
     const row = chars.getCharacter(this.store.db, id);
     if (!row) return null;
     const newCardId = newId();

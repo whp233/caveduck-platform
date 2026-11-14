@@ -7,6 +7,7 @@
 //      post-history 单独出来是因为「放在历史末尾」的状态协议遵从率明显更高（实测 83% vs 60%）。
 import { estimateTokens, estimateMessage, MESSAGE_OVERHEAD } from './tokens.js';
 import { cardName } from './card.js';
+import { renderSectionsBlock } from './sections.js';
 
 /** 拼装顺序（也是检查器里的展示顺序）。 */
 export const SEGMENT_ORDER = [
@@ -56,6 +57,9 @@ export function renderCardBlock(card) {
   if (String(d.personality ?? '').trim()) parts.push(`性格：${d.personality.trim()}`);
   if (String(d.description ?? '').trim()) parts.push(`设定：\n${d.description.trim()}`);
   if (String(d.scenario ?? '').trim()) parts.push(`当前场景：\n${d.scenario.trim()}`);
+  // 12 段结构（extensions.caveduck.sections）按段渲染，放在大口袋字段之后
+  const sectionsBlock = renderSectionsBlock(card);
+  if (sectionsBlock) parts.push(sectionsBlock);
   if (String(d.mes_example ?? '').trim()) parts.push(`示例对话（只学语气与节奏，不要照抄内容）：\n${d.mes_example.trim()}`);
   if (String(d.system_prompt ?? '').trim()) parts.push(d.system_prompt.trim());
   return block(name, parts.join('\n\n'));

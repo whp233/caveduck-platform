@@ -33,6 +33,25 @@
     <div id="grid" class="grid"></div>
   </main>
 
+  <!-- 卡编辑器（M5） -->
+  <section id="view-editor" class="editor" hidden>
+    <header class="chat-top">
+      <button id="editor-back" class="btn small" type="button">← 返回</button>
+      <div class="chat-title">
+        <div id="editor-title">编辑角色</div>
+        <div id="editor-sub" class="dim"></div>
+      </div>
+      <div class="chat-actions">
+        <span id="editor-dirty" class="tag" hidden>未保存</span>
+        <button id="editor-save" class="btn primary" type="button">保存</button>
+      </div>
+    </header>
+    <div class="editor-body">
+      <nav id="editor-nav" class="editor-nav" aria-label="编辑分区"></nav>
+      <div id="editor-pane" class="editor-pane"></div>
+    </div>
+  </section>
+
   <!-- 对话 -->
   <section id="view-chat" class="chat" hidden>
     <header class="chat-top">

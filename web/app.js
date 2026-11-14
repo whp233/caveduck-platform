@@ -212,6 +212,7 @@ function renderDetail(d, sessions = []) {
     el('div', { class: 'excerpt', text: s.excerpt || '（没有 description）' }),
     el('div', { class: 'row' },
       el('button', { class: 'btn primary', text: '开始对话', onclick: () => startChat(d.id) }),
+      el('button', { class: 'btn', text: '编辑', onclick: () => { drawer.hidden = true; location.hash = `#/edit/${d.id}`; } }),
       el('span', { class: 'tag', text: `${s.chars} 字` }),
       el('span', { class: 'tag', text: `${s.greetingCount + 1} 个开场白` }),
       el('span', { class: 'tag', text: `${s.bookEntries} 条世界书` }),
@@ -286,17 +287,227 @@ function showList() {
   state.chatId = null;
   state.chat = null;
   viewChat.hidden = true;
+  const ev = $('#view-editor');
+  if (ev) ev.hidden = true;
   viewList.hidden = false;
-  document.body.classList.remove('in-chat');
+  document.body.classList.remove('in-chat', 'in-editor');
   document.title = 'caveduck';
   loadList().catch((err) => say(err.message, true));
+}
+
+// ---------------------------------------------------------------- 卡编辑器（M5）
+const editor = {
+  id: null, payload: null, active: 'basic', dirty: false, draft: null,
+};
+
+function markDirty() {
+  editor.dirty = true;
+  const tag = $('#editor-dirty');
+  if (tag) tag.hidden = false;
+}
+
+async function openEditor(cardId) {
+  const payload = await api(`/api/characters/${encodeURIComponent(cardId)}/editor`);
+  editor.id = cardId;
+  editor.payload = payload;
+  editor.active = 'basic';
+  editor.dirty = false;
+  editor.draft = {
+    sections: structuredClone(payload.sections),
+    fields: { ...payload.fields },
+    widget: {
+      template: payload.widget?.template ?? '',
+      stateVars: [...(payload.widget?.state_vars ?? [])],
+      labels: { ...(payload.widget?.labels ?? {}) },
+      varDoc: { ...(payload.widget?.var_doc ?? {}) },
+    },
+  };
+  viewList.hidden = true;
+  viewChat.hidden = true;
+  $('#view-editor').hidden = false;
+  document.body.classList.add('in-editor');
+  document.body.classList.remove('in-chat');
+  document.title = `编辑 · ${payload.name}`;
+  $('#editor-title').textContent = payload.name || '未命名';
+  renderEditor();
+}
+
+function editorNavItems() {
+  const items = [{ key: 'fields', label: '基础字段', hint: '大口袋' }];
+  for (const def of editor.payload.defs) items.push({ key: def.key, label: def.label });
+  items.push({ key: 'widget', label: '状态栏', hint: 'widget' });
+  return items;
+}
+
+function renderEditor() {
+  const nav = $('#editor-nav');
+  nav.replaceChildren(...editorNavItems().map((item) => el('button', {
+    type: 'button',
+    'aria-current': item.key === editor.active ? 'true' : 'false',
+    onclick: () => { editor.active = item.key; renderEditor(); },
+  },
+  el('span', { text: item.label }),
+  el('span', { class: 'count', text: editorCount(item.key) }))));
+
+  const pane = $('#editor-pane');
+  pane.replaceChildren();
+  if (editor.active === 'fields') renderFieldsPane(pane);
+  else if (editor.active === 'widget') renderWidgetPane(pane);
+  else renderSectionPane(pane, editor.active);
+
+  $('#editor-dirty').hidden = !editor.dirty;
+  $('#editor-sub').textContent = `${editor.payload.stats.filter((s) => s.filled).length}/12 段已填 · 保存后才进提示词`;
+}
+
+function editorCount(key) {
+  if (key === 'fields') {
+    const n = Object.values(editor.draft.fields).join('').length;
+    return n ? `${n}字` : '';
+  }
+  if (key === 'widget') return editor.draft.widget.template ? '已启用' : '未启用';
+  const stat = editor.payload.stats.find((s) => s.key === key);
+  return stat?.filled ? `${stat.chars}字` : '';
+}
+
+function textField(labelText, value, rows, onInput) {
+  const ta = el('textarea', { rows: String(rows ?? 4), class: 'mono' });
+  ta.value = value ?? '';
+  ta.addEventListener('input', () => onInput(ta.value));
+  return el('label', { class: 'field' }, el('span', { text: labelText }), ta);
+}
+
+function renderSectionPane(pane, key) {
+  const def = editor.payload.defs.find((d) => d.key === key);
+  if (!def) return;
+  pane.append(
+    el('h3', { text: def.label }),
+    el('p', { class: 'hint', text: '这些段落会按顺序进「角色」段；留空即不出现。' }),
+    ...def.fields.map((f) => textField(
+      f.hint ? `${f.label} · ${f.hint}` : f.label,
+      editor.draft.sections[key]?.[f.key],
+      f.rows ?? 4,
+      (v) => { editor.draft.sections[key][f.key] = v; markDirty(); },
+    )),
+  );
+}
+
+function renderFieldsPane(pane) {
+  const labels = {
+    description: '设定（description）',
+    personality: '性格（personality）',
+    scenario: '当前场景（scenario）',
+    first_mes: '开场白（first_mes）',
+    mes_example: '示例对话（mes_example）',
+  };
+  pane.append(
+    el('h3', { text: '基础字段' }),
+    el('p', { class: 'hint', text: '这些是 chara_card_v3 的主字段，SillyTavern 直接读它们。' }),
+    ...Object.entries(labels).map(([k, label]) => textField(
+      label, editor.draft.fields[k], k === 'mes_example' ? 6 : 4,
+      (v) => { editor.draft.fields[k] = v; markDirty(); },
+    )),
+  );
+}
+
+function linesOf(list) { return list.join('\n'); }
+function parseLines(text) {
+  return String(text ?? '').split('\n').map((s) => s.trim()).filter(Boolean);
+}
+function parseKv(text) {
+  const out = {};
+  for (const line of parseLines(text)) {
+    const i = line.indexOf('=');
+    if (i <= 0) continue;
+    out[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
+  return out;
+}
+
+function renderWidgetPane(pane) {
+  const w = editor.draft.widget;
+  const template = el('textarea', { rows: '8', class: 'mono' });
+  template.value = w.template ?? '';
+  template.addEventListener('input', () => { w.template = template.value; markDirty(); });
+
+  const vars = el('textarea', { rows: '5', class: 'mono' });
+  vars.value = linesOf(w.stateVars ?? []);
+  vars.addEventListener('input', () => {
+    w.stateVars = parseLines(vars.value).filter((v) => !v.startsWith('txt_'));
+    markDirty();
+  });
+
+  const labels = el('textarea', { rows: '4', class: 'mono' });
+  labels.value = Object.entries(w.labels ?? {}).map(([k, v]) => `${k}=${v}`).join('\n');
+  labels.addEventListener('input', () => { w.labels = parseKv(labels.value); markDirty(); });
+
+  const doc = el('textarea', { rows: '4', class: 'mono' });
+  doc.value = Object.entries(w.varDoc ?? {}).map(([k, v]) => `${k}=${v}`).join('\n');
+  doc.addEventListener('input', () => { w.varDoc = parseKv(doc.value); markDirty(); });
+
+  const output = el('pre', { class: 'mono preview', text: '' });
+  const preview = () => {
+    const merged = { ...(editor.payload.sections ? {} : {}), ...{} };
+    output.textContent = renderWidgetHtml(
+      { template: w.template, labels: w.labels, entryLabels: {} },
+      { TIME: '20:05', DATE: '11月4日', MEMO: '示例备忘录', AFF_A: 42 },
+    ) || '（模板为空：状态栏不启用）';
+  };
+  template.addEventListener('input', preview);
+  labels.addEventListener('input', preview);
+  preview();
+
+  pane.append(
+    el('h3', { text: '状态栏' }),
+    el('p', { class: 'hint', text: '模板是作者 HTML，模型只填变量；{{txt_*}} 用下面的文案，{{VAR}} 用模型给的值。留空模板即关闭状态栏。' }),
+    el('label', { class: 'field' }, el('span', { text: '模板（HTML）' }), template),
+    el('label', { class: 'field' }, el('span', { text: '字段表（一行一个，模型可填）' }), vars),
+    el('label', { class: 'field' }, el('span', { text: '文案（txt_xxx=文字）' }), labels),
+    el('label', { class: 'field' }, el('span', { text: '字段说明（VAR=说明）' }), doc),
+    el('h3', { text: '预览（示例值）' }), output,
+  );
+}
+
+async function saveEditor() {
+  if (!editor.id) return;
+  const id = encodeURIComponent(editor.id);
+  try {
+    if (editor.active === 'fields') {
+      editor.payload = await api(`/api/characters/${id}/fields`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ fields: editor.draft.fields }),
+      });
+    } else if (editor.active === 'widget') {
+      editor.payload = await api(`/api/characters/${id}/widget`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          widget: {
+            template: editor.draft.widget.template,
+            stateVars: editor.draft.widget.stateVars,
+            labels: editor.draft.widget.labels,
+            varDoc: editor.draft.widget.varDoc,
+          },
+        }),
+      });
+    } else {
+      editor.payload = await api(`/api/characters/${id}/sections`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sections: { [editor.active]: editor.draft.sections[editor.active] } }),
+      });
+    }
+    editor.dirty = false;
+    renderEditor();
+    say('已保存');
+  } catch (err) { say(err.message, true); }
 }
 
 async function showChat(chatId) {
   state.chatId = chatId;
   viewList.hidden = true;
+  const ev = $('#view-editor');
+  if (ev) ev.hidden = true;
   viewChat.hidden = false;
   document.body.classList.add('in-chat');
+  document.body.classList.remove('in-editor');
   messagesEl.replaceChildren(el('p', { class: 'dim', text: '载入中…' }));
   try {
     const chat = await api(`/api/chats/${encodeURIComponent(chatId)}`);
@@ -963,9 +1174,11 @@ function clearHeroNames() {
 }
 
 async function route() {
-  const m = /^#\/chat\/(.+)$/.exec(location.hash);
+  const chat = /^#\/chat\/(.+)$/.exec(location.hash);
+  const edit = /^#\/edit\/(.+)$/.exec(location.hash);
   await withViewTransition(async () => {
-    if (m) await showChat(decodeURIComponent(m[1]));
+    if (edit) await openEditor(decodeURIComponent(edit[1]));
+    else if (chat) await showChat(decodeURIComponent(chat[1]));
     else await showList();
   });
   clearHeroNames();
@@ -973,6 +1186,13 @@ async function route() {
 
 window.addEventListener('hashchange', () => { route().catch((err) => say(err.message, true)); });
 route().catch((err) => say(err.message, true));
+
+// 编辑器按钮
+$('#editor-back')?.addEventListener('click', () => {
+  if (editor.dirty && !confirm('有改动没保存，确定离开？')) return;
+  location.hash = '#/';
+});
+$('#editor-save')?.addEventListener('click', saveEditor);
 
 // ---------------------------------------------------------------- 主题
 // auto 跟随系统；light / dark 手动钉住。写在 <html style="color-scheme"> 上，

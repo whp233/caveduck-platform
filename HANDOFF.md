@@ -3,11 +3,11 @@
 ## 状态
 
 M0 数据层 ✅ · M1 卡系统 ✅ · M2 对话管线 ✅ · M3 状态栏 ✅ · M4 记忆压缩 ✅ ·
-**M6 打磨 ✅（重生成 / 续写 / 编辑历史 / 提示词全文 / Anthropic + Gemini 原生 provider）**
-未做：M5 卡编辑器、分支对话、群聊 / 表情图 / 导演层 / TTS。
+**M6 打磨 ✅** · **M5 卡编辑器 ✅（12 段结构 + 状态栏编辑 + 编辑器界面）**
+未做：分支对话、群聊 / 表情图 / 导演层 / TTS、世界书条目编辑、多开场白管理。
 
 ```
-npm test            → 278 项全绿（42 + 71 + 51 + 38 + 43 + 19 + 14）
+npm test            → 306 项全绿（42 + 71 + 51 + 38 + 43 + 28 + 19 + 14）
 npm run start:fake  → http://127.0.0.1:8787（内置假模型，无需 key）
 npm start           → 真模型（界面「模型」里填 Base URL / 模型 / key）
 ```
@@ -36,17 +36,18 @@ npm start           → 真模型（界面「模型」里填 Base URL / 模型 /
 
 ## 下一步（按优先级）
 
-1. **M5 卡编辑器**：12 段表单（basic / appearance / backstory / personality / speech / habits /
-   life / worldview / relationship / secrets / guidelines / public-desc），写回走
-   `PATCH /api/characters/:id` 的 `card` 合并（`mergeCard` 已就绪）；顺带做状态栏字段编辑器。
-2. **分支对话**：同一轮保留多个版本对比（现在重生成直接覆盖 —— 想做得留 message 版本表）。
-3. **群聊 / 表情图 / 导演层**（P2）。
+1. **分支对话**：同一轮留多个版本对比。现在重生成是覆盖式的，要做需要一张 message 版本表
+   （`message_variant`）＋ 前端左右切换。
+2. **世界书条目编辑 / 多开场白管理**：现在只能改 JSON 或重导入；`character_book.entries`
+   的字段（keys / content / constant / position / order）都在，缺界面。
+3. **导入时把 12 段映射回 v3 大字段**（或反过来），减少跨平台交换时的信息丢失。
+4. **群聊 / 表情图 / 导演层**（P2）。
 
 ## 冷启动检查
 
 ```powershell
 cd C:\Users\whp18\dev\caveduck-platform
-npm test                 # 264 项
+npm test                 # 306 项
 npm run start:fake       # 打开 8787 点两下
 git log --oneline -5
 ```

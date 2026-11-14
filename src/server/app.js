@@ -12,6 +12,7 @@ import {
 } from '../service/settings.js';
 import { ChatService } from '../service/chat.js';
 import { listProviders } from '../providers/index.js';
+import { WidgetError } from '../core/sections.js';
 
 const WEB_DIR = path.join(import.meta.dirname, '..', '..', 'web');
 const MAX_BODY = 64 * 1024 * 1024;   // 带立绘的卡包可能几 MB，给到 64MB
@@ -191,6 +192,30 @@ export function createServer({ library, chatService, webDir = WEB_DIR } = {}) {
         if (sub === '/duplicate' && method === 'POST') {
           const dup = library.duplicate(id);
           return dup ? sendJson(res, 201, dup) : sendError(res, 404, '角色不存在');
+        }
+        if (sub === '/editor' && method === 'GET') {
+          const payload = library.editor(id);
+          return payload ? sendJson(res, 200, payload) : sendError(res, 404, '角色不存在');
+        }
+        if (sub === '/sections' && method === 'PATCH') {
+          const body = await readJson(req);
+          const payload = library.updateSections(id, body.sections ?? body);
+          return payload ? sendJson(res, 200, payload) : sendError(res, 404, '角色不存在');
+        }
+        if (sub === '/widget' && method === 'PATCH') {
+          const body = await readJson(req);
+          try {
+            const payload = library.updateWidget(id, body.widget ?? body);
+            return payload ? sendJson(res, 200, payload) : sendError(res, 404, '角色不存在');
+          } catch (err) {
+            if (err instanceof WidgetError) return sendError(res, 400, err.message);
+            throw err;
+          }
+        }
+        if (sub === '/fields' && method === 'PATCH') {
+          const body = await readJson(req);
+          const payload = library.updateFields(id, body.fields ?? body);
+          return payload ? sendJson(res, 200, payload) : sendError(res, 404, '角色不存在');
         }
         if (sub === '/export' && method === 'GET') {
           const format = url.searchParams.get('format') || 'png';

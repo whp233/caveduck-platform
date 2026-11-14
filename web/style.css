@@ -292,7 +292,7 @@ main { max-inline-size: 1240px; margin-inline: auto; padding: var(--sp-5); }
 .chat[hidden], #view-list[hidden] { display: none; }
 
 /* ------------------------------------------------------------------ chat */
-body.in-chat .topbar .tools { display: none; }
+body.in-chat .topbar .tools, body.in-editor .topbar .tools { display: none; }
 
 .chat {
   display: flex; flex-direction: column;
@@ -602,3 +602,53 @@ body.dragging::after {
 }
 #prompt-dialog { inline-size: min(760px, 94vw); }
 #prompt-dialog h3 { margin-block-end: var(--sp-2); }
+
+/* --------------------------------------------------------------- 卡编辑器 */
+.editor {
+  display: flex; flex-direction: column;
+  block-size: calc(100dvh - var(--topbar-h));
+  max-inline-size: 1080px; margin-inline: auto; padding-inline: var(--sp-5);
+}
+.editor-body {
+  display: grid; grid-template-columns: 190px minmax(0, 1fr);
+  gap: var(--sp-5); flex: 1; min-block-size: 0;
+  padding-block: var(--sp-4);
+}
+.editor-nav {
+  display: flex; flex-direction: column; gap: 2px;
+  overflow-y: auto; padding-block-end: var(--sp-4);
+  border-inline-end: 1px solid var(--line);
+}
+.editor-nav button {
+  display: flex; justify-content: space-between; gap: var(--sp-2);
+  padding: 8px 10px; border: 0; border-radius: var(--r-sm);
+  background: none; color: var(--text-dim); font: inherit; text-align: start; cursor: pointer;
+  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.editor-nav button:hover { background: var(--bg-hover); color: var(--text); }
+.editor-nav button[aria-current="true"] { background: var(--accent-soft); color: var(--text); }
+.editor-nav .count { color: var(--text-faint); font-size: 11px; font-variant-numeric: tabular-nums; }
+.editor-pane { overflow-y: auto; padding-block-end: var(--sp-7); }
+.editor-pane h3 { margin-block: 0 var(--sp-2); font-size: 16px; }
+.editor-pane .hint { color: var(--text-faint); font-size: 12px; margin-block-end: var(--sp-4); }
+.editor-pane label.field { display: flex; flex-direction: column; gap: 6px; margin-block-end: var(--sp-4); }
+.editor-pane label.field > span { font-size: 12px; color: var(--text-faint); }
+.editor-pane textarea, .editor-pane input[type="text"] {
+  field-sizing: content; resize: vertical;
+  padding: 9px 11px; font: inherit; line-height: 1.6;
+  background: var(--bg-sunken); color: var(--text);
+  border: 1px solid var(--line); border-radius: var(--r-sm); outline: none;
+}
+.editor-pane textarea:focus, .editor-pane input[type="text"]:focus { border-color: var(--accent-line); }
+.editor-pane .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3); }
+.editor-pane .mono { font-family: var(--font-mono); font-size: 12px; }
+.editor-pane .preview {
+  margin-block-start: var(--sp-3); padding: var(--sp-3); border-radius: var(--r-sm);
+  background: var(--bg-sunken); border: 1px solid var(--line);
+}
+@media (max-width: 820px) {
+  .editor { padding-inline: var(--sp-3); }
+  .editor-body { grid-template-columns: 1fr; gap: var(--sp-3); }
+  .editor-nav { flex-direction: row; overflow-x: auto; border-inline-end: 0; border-block-end: 1px solid var(--line); padding-block-end: var(--sp-2); }
+  .editor-nav button { white-space: nowrap; }
+}
