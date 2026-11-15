@@ -1,14 +1,18 @@
 // 入口：起本地服务。
 //
 //   node src/server.js            → http://127.0.0.1:8787
+//   node src/server.js --fake     → 演示模式：只有在本机没存过 provider 时才默认用假模型
 //   PORT=9000 node src/server.js
 //
 // 单用户本地服务，绑定 127.0.0.1，不做鉴权。
 import { openLibrary } from './service/library.js';
 import { start } from './server/app.js';
+import { loadSettings, runtimeSettings, hasKey } from './service/settings.js';
+import { hasAuthHeader } from './providers/auth.js';
 
-// --fake：不配 key 也能跑通界面（provider 换成内置假模型）
-if (process.argv.includes('--fake')) process.env.CAVEDUCK_PROVIDER = 'fake';
+// --fake 不再改环境变量：环境变量会盖住用户后来在界面上存的值，
+// 表现就是「填了 key 却还在用本地假模型」。改成把 demo 传下去，由设置层当最低优先级。
+const demo = process.argv.includes('--fake');
 
 const port = Number(process.env.PORT || 8787);
 const host = process.env.HOST || '127.0.0.1';
@@ -17,9 +21,19 @@ const library = openLibrary({
   dataDir: process.env.CAVEDUCK_DATA || undefined,
 });
 
-const { url } = await start({ port, host, library });
+const { url } = await start({ port, host, library, demo });
 
+// 启动时把「到底在跟谁说话」打出来。这几行就是为了不让配置问题再隐身。
+const s = runtimeSettings(loadSettings({ dataDir: library.dataDir, demo }));
+const where = s.provider === 'fake' ? '内置假模型（不联网）' : `${s.provider} · ${s.model || '(默认模型)'}`;
+const target = s.provider === 'fake' ? '' : ` · ${s.baseUrl || '(默认地址)'}`;
+const auth = hasKey(s) ? '有 key' : hasAuthHeader(s.headers) ? 'key 在请求头里' : '没有 key';
 console.log(`caveduck-platform · ${url}`);
+console.log(`模型:   ${where}${target} · ${auth}`);
+if (s.provider !== 'fake' && auth === '没有 key') {
+  console.log('         ↳ 还没配 key：点界面右上角「模型」填上，或设 CAVEDUCK_API_KEY。');
+}
+for (const note of s.notes ?? []) console.log(`提示:   ${note}`);
 console.log(`数据库: ${library.store.file}`);
 console.log(`卡库:   ${library.dataDir}`);
 console.log(`已有卡: ${library.list().length} 张`);

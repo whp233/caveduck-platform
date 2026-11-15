@@ -167,7 +167,9 @@ await check('URL 带 model 与 key，body 带 generationConfig', async () => {
     fetchImpl: async (url, init) => { captured = { url, init }; return sseResponse(''); },
   })) { /* 空流 */ }
   assert.match(captured.url, /models\/gemini-test:streamGenerateContent/);
-  assert.match(captured.url, /key=g-key/);
+  // key 走 x-goog-api-key 头，不进 URL（URL 会进日志与报错文本）
+  assert.match(captured.init.headers['x-goog-api-key'], /^g-key$/);
+  assert.ok(!captured.url.includes('key='), 'URL 里不该出现 key');
   const body = JSON.parse(captured.init.body);
   assert.equal(body.generationConfig.temperature, 0.7);
   assert.equal(body.generationConfig.maxOutputTokens, 300);

@@ -172,6 +172,7 @@ export class MemoryService {
         baseUrl: settings.baseUrl,
         apiKey: settings.apiKey,
         model: settings.model,
+        headers: settings.headers,
         messages: buildCompactMessages({
           summary: chat.summary, transcript, maxChars: opts.summaryMaxChars,
         }),

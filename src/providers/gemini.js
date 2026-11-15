@@ -6,6 +6,7 @@
 //   3. 流是 SSE，但每条 data 是一个完整的 GenerateContentResponse 片段。
 // 事件契约与 openai.js 一致。
 import { ProviderError } from './openai.js';
+import { buildHeaders, hasAuthHeader } from './auth.js';
 
 const DEFAULT_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const DEFAULT_MODEL = 'gemini-2.5-pro';
@@ -47,12 +48,13 @@ export async function* streamChat(opts) {
     timeoutMs = 180_000,
   } = opts ?? {};
 
-  if (!apiKey) throw new ProviderError('缺少 API key（Gemini 用 key 查询参数）');
+  if (!apiKey && !hasAuthHeader(headers)) throw new ProviderError('缺少 API key（Gemini 用 key 查询参数或 x-goog-api-key）');
   const { systemInstruction, contents } = toGeminiContents(messages);
   if (!contents.length) throw new ProviderError('messages 不能为空');
 
   const base = String(baseUrl).replace(/\/+$/, '');
-  const url = `${base}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+  // key 一律走 x-goog-api-key 头，不放 URL：URL 会进日志、进 referer、进报错文本
+  const url = `${base}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
   const body = {
     contents,
     generationConfig: { temperature, maxOutputTokens: maxTokens },
@@ -67,7 +69,12 @@ export async function* streamChat(opts) {
   try {
     res = await fetchImpl(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'text/event-stream', ...headers },
+      headers: buildHeaders({
+        provider: 'gemini',
+        apiKey,
+        custom: headers,
+        base: { 'content-type': 'application/json', accept: 'text/event-stream' },
+      }),
       body: JSON.stringify(body),
       signal: composite,
     });
@@ -142,17 +149,22 @@ export async function complete(opts) {
     fetchImpl = globalThis.fetch,
     timeoutMs = 120_000,
   } = opts ?? {};
-  if (!apiKey) throw new ProviderError('缺少 API key');
+  if (!apiKey && !hasAuthHeader(headers)) throw new ProviderError('缺少 API key');
 
   const { systemInstruction, contents } = toGeminiContents(messages);
   const base = String(baseUrl).replace(/\/+$/, '');
-  const url = `${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const url = `${base}/models/${encodeURIComponent(model)}:generateContent`;
   const timeout = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : null;
   const composite = signal && timeout && AbortSignal.any ? AbortSignal.any([signal, timeout]) : (signal ?? timeout);
 
   const res = await fetchImpl(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', ...headers },
+    headers: buildHeaders({
+      provider: 'gemini',
+      apiKey,
+      custom: headers,
+      base: { 'content-type': 'application/json', accept: 'application/json' },
+    }),
     body: JSON.stringify({
       contents,
       generationConfig: { temperature, maxOutputTokens: maxTokens },

@@ -23,7 +23,7 @@ import {
   buildExtractMessages, parseExtractResult, stateSummary,
 } from '../core/state.js';
 import { getProvider } from '../providers/index.js';
-import { loadSettings, runtimeSettings } from './settings.js';
+import { loadSettings, runtimeSettings, mergeSettings } from './settings.js';
 import { MemoryService } from './memory.js';
 
 function publicMessage(m) {
@@ -58,14 +58,16 @@ function memoryForPrompt(db, chat, chatId) {
 export class ChatService {
   /**
    * @param {{library: import('./library.js').Library, dataDir?:string,
-   *          settings?:object, provider?:{stream:Function, complete:Function}}} opts
+   *          settings?:object, provider?:{stream:Function, complete:Function},
+   *          demo?:boolean}} opts
    */
-  constructor({ library, dataDir, settings, provider } = {}) {
+  constructor({ library, dataDir, settings, provider, demo = false } = {}) {
     if (!library) throw new Error('ChatService 需要 library');
     this.library = library;
     this.dataDir = dataDir ?? library.dataDir;
     this._settings = settings ?? null;
     this._provider = provider ?? null;
+    this.demo = demo;
     // 记忆压缩器持有本服务（用它的 db / provider / runtime 设置），不反向持有
     this.memory = new MemoryService(this);
   }
@@ -75,12 +77,12 @@ export class ChatService {
   }
 
   get settings() {
-    return this._settings ?? loadSettings({ dataDir: this.dataDir });
+    return this._settings ?? loadSettings({ dataDir: this.dataDir, demo: this.demo });
   }
 
   get provider() {
     if (this._provider) return this._provider;
-    // 注意：provider 名字也要过 runtimeSettings，否则 CAVEDUCK_PROVIDER=fake 之类的覆盖不生效
+    // provider 名字也要过 runtimeSettings（环境变量只填空缺，文件里的值优先）
     return getProvider(runtimeSettings(this.settings).provider);
   }
 
@@ -90,8 +92,9 @@ export class ChatService {
     // 不是 chat.settings_json（那是原始字符串，spread 出来会变成一堆字符下标）。
     const overrides = chat?.settings
       ?? (typeof chat?.settings_json === 'string' ? JSON.parse(chat.settings_json || '{}') : {});
-    const merged = { ...this.settings, ...(overrides ?? {}) };
-    return runtimeSettings(merged);
+    // 必须用 mergeSettings：直接用展开会丢掉「哪些键是用户显式写过的」，
+    // 环境变量就会把等于默认值的配置（provider=openai 之类）顶掉。
+    return runtimeSettings(mergeSettings(this.settings, overrides ?? {}));
   }
 
   // -------------------------------------------------------------------------
@@ -374,6 +377,7 @@ export class ChatService {
         model: settings.model,
         temperature: settings.temperature,
         maxTokens: settings.maxTokens,
+        headers: settings.headers,
         messages: prompt.messages,
         signal,
       })) {
@@ -409,6 +413,7 @@ export class ChatService {
             baseUrl: settings.baseUrl,
             apiKey: settings.apiKey,
             model: settings.model,
+            headers: settings.headers,
             messages: buildExtractMessages(spec, body, prevState),
             maxTokens: 400,
           });

@@ -17,7 +17,7 @@ jobs:
       - name: 语法自检
         run: |
           node --version
-          for f in src/**/*.js src/*.js web/app.js tests/*.mjs spike/*.mjs; do node --check "$f" || exit 1; done
+          for f in src/**/*.js src/*.js web/app.js tests/*.mjs tools/*.mjs spike/*.mjs; do node --check "$f" || exit 1; done
       - name: M0 数据层
         run: node tests/m0.mjs
       - name: M1 卡系统
@@ -34,3 +34,5 @@ jobs:
         run: node tests/m6.mjs
       - name: provider 契约
         run: node tests/providers.mjs
+      - name: M7 配置与网关
+        run: node tests/m7.mjs

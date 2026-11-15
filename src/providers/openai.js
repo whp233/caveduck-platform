@@ -6,6 +6,8 @@
 //   { type:'reasoning', text }    推理增量（DeepSeek-R1 之类，可选）
 //   { type:'usage', usage }       服务端 token 用量
 //   { type:'done', finishReason } 流结束
+import { buildHeaders, hasAuthHeader } from './auth.js';
+
 export class ProviderError extends Error {
   constructor(message, { status = 0, body = '' } = {}) {
     super(message);
@@ -68,7 +70,9 @@ export async function* streamChat(opts) {
     timeoutMs = 180_000,
   } = opts ?? {};
 
-  if (!apiKey) throw new ProviderError('缺少 API key（设置页填，或设 CAVEDUCK_API_KEY）');
+  if (!apiKey && !hasAuthHeader(headers)) {
+    throw new ProviderError('缺少 API key（设置页填，或设 CAVEDUCK_API_KEY，或在自定义请求头里写 Authorization）');
+  }
   if (!Array.isArray(messages) || messages.length === 0) throw new ProviderError('messages 不能为空');
 
   const url = `${String(baseUrl).replace(/\/+$/, '')}/chat/completions`;
@@ -90,12 +94,12 @@ export async function* streamChat(opts) {
   try {
     res = await fetchImpl(url, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'text/event-stream',
-        authorization: `Bearer ${apiKey}`,
-        ...headers,
-      },
+      headers: buildHeaders({
+        provider: 'openai',
+        apiKey,
+        custom: headers,
+        base: { 'content-type': 'application/json', accept: 'text/event-stream' },
+      }),
       body: JSON.stringify(body),
       signal: composite,
     });
@@ -158,7 +162,7 @@ export async function complete(opts) {
     fetchImpl = globalThis.fetch,
     timeoutMs = 120_000,
   } = opts ?? {};
-  if (!apiKey) throw new ProviderError('缺少 API key');
+  if (!apiKey && !hasAuthHeader(headers)) throw new ProviderError('缺少 API key');
   const url = `${String(baseUrl).replace(/\/+$/, '')}/chat/completions`;
   const body = {
     model,
@@ -171,7 +175,12 @@ export async function complete(opts) {
   const composite = signal && timeout && AbortSignal.any ? AbortSignal.any([signal, timeout]) : (signal ?? timeout);
   const res = await fetchImpl(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}`, ...headers },
+    headers: buildHeaders({
+      provider: 'openai',
+      apiKey,
+      custom: headers,
+      base: { 'content-type': 'application/json', accept: 'application/json' },
+    }),
     body: JSON.stringify(body),
     signal: composite,
   });

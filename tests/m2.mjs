@@ -20,7 +20,10 @@ import { getProvider, listProviders } from '../src/providers/index.js';
 import { openStore } from '../src/store/index.js';
 import { Library } from '../src/service/library.js';
 import { ChatService } from '../src/service/chat.js';
-import { loadSettings, saveSettings, runtimeSettings, publicSettings } from '../src/service/settings.js';
+import {
+  loadSettings, saveSettings, runtimeSettings, publicSettings,
+  settingSources, settingNotes, normalizeHeaders, hasHeaderAuth, canAuthenticate,
+} from '../src/service/settings.js';
 
 let pass = 0;
 const failures = [];
@@ -421,18 +424,103 @@ await check('保存后能读回，数值被夹到合法区间', () => {
   assert.equal(s.maxTokens, 8192);
 });
 
-await check('环境变量覆盖文件设置', () => {
+await check('环境变量补空缺：文件里没存过的项才被覆盖', () => {
+  const dir = path.join(tmpRoot, 'settings-env');
+  fs.mkdirSync(dir, { recursive: true });
   process.env.CAVEDUCK_MODEL = 'env-model';
-  const s = runtimeSettings(loadSettings({ dataDir }));
+  const s = runtimeSettings(loadSettings({ dataDir: dir }));
   assert.equal(s.model, 'env-model');
   delete process.env.CAVEDUCK_MODEL;
 });
 
-await check('对外的设置里 key 打码', () => {
-  const s = publicSettings({ ...loadSettings({ dataDir }), apiKey: 'sk-1234567890abcd' });
-  assert.match(s.apiKey, /^sk-1/);
-  assert.ok(!s.apiKey.includes('56789'));
-  assert.equal(s.hasKey, true);
+// 回归：曾经 `--fake` 把 CAVEDUCK_PROVIDER=fake 写进环境变量，无条件压过设置文件，
+// 表现是「界面上刚保存了 openai，回话的还是本地假模型」。
+await check('文件里存过的值赢过环境变量（曾经踩过的坑）', () => {
+  const dir = path.join(tmpRoot, 'settings-precedence');
+  fs.mkdirSync(dir, { recursive: true });
+  saveSettings({ dataDir: dir }, { provider: 'openai', model: 'deepseek-chat' });
+  process.env.CAVEDUCK_PROVIDER = 'fake';
+  process.env.CAVEDUCK_MODEL = 'fake-echo';
+  const s = runtimeSettings(loadSettings({ dataDir: dir }));
+  assert.equal(s.provider, 'openai');
+  assert.equal(s.model, 'deepseek-chat');
+  assert.equal(settingSources(s).provider, 'file');
+  delete process.env.CAVEDUCK_PROVIDER;
+  delete process.env.CAVEDUCK_MODEL;
+});
+
+await check('要强行用环境变量压过文件，给 CAVEDUCK_ENV_FORCE=1', () => {
+  const dir = path.join(tmpRoot, 'settings-force');
+  fs.mkdirSync(dir, { recursive: true });
+  saveSettings({ dataDir: dir }, { provider: 'openai' });
+  process.env.CAVEDUCK_PROVIDER = 'fake';
+  process.env.CAVEDUCK_ENV_FORCE = '1';
+  const s = runtimeSettings(loadSettings({ dataDir: dir }));
+  assert.equal(s.provider, 'fake');
+  assert.equal(settingSources(s).provider, 'env:CAVEDUCK_PROVIDER');
+  assert.ok(settingNotes(s).some((n) => n.includes('强制覆盖')));
+  delete process.env.CAVEDUCK_PROVIDER;
+  delete process.env.CAVEDUCK_ENV_FORCE;
+});
+
+await check('演示模式（--fake）只是最低层默认值，存过 provider 就不生效', () => {
+  const dir = path.join(tmpRoot, 'settings-demo');
+  fs.mkdirSync(dir, { recursive: true });
+  const fresh = loadSettings({ dataDir: dir, demo: true });
+  assert.equal(fresh.provider, 'fake');
+  assert.equal(settingSources(fresh).provider, 'demo');
+  assert.ok(settingNotes(fresh).length > 0);
+
+  saveSettings({ dataDir: dir, demo: true }, { provider: 'openai', baseUrl: 'https://api.deepseek.com/v1' });
+  const saved = loadSettings({ dataDir: dir, demo: true });
+  assert.equal(saved.provider, 'openai');
+  assert.equal(settingSources(saved).provider, 'file');
+});
+
+await check('自定义请求头：多行文本 / 对象都能吃，名字统一小写', () => {
+  assert.deepEqual(normalizeHeaders('X-Test: 1\nx-other:two\n# 注释行跳过\n'), { 'x-test': '1', 'x-other': 'two' });
+  assert.deepEqual(normalizeHeaders({ 'X-Opencode-Session': 'abc' }), { 'x-opencode-session': 'abc' });
+  assert.deepEqual(normalizeHeaders({}), {});
+  // 空值直接丢，不当成「把这个头设成空串」
+  assert.deepEqual(normalizeHeaders({ a: '', b: '2' }), { b: '2' });
+});
+
+await check('非法请求头被拦下（注入换行 / 覆盖运行时头）', () => {
+  assert.throws(() => normalizeHeaders('没有冒号'), /格式不对/);
+  assert.throws(() => normalizeHeaders({ 'bad name': 'x' }), /名字不合法/);
+  assert.throws(() => normalizeHeaders({ ok: 'a\r\nInjected: 1' }), /只能是 ASCII/);
+  // 全角字符在 fetch 里会抛 ByteString 错，必须在存盘前就拦掉
+  assert.throws(() => normalizeHeaders({ ok: '中文' }), /只能是 ASCII/);
+  assert.throws(() => normalizeHeaders({ host: 'evil' }), /由运行时管理/);
+});
+
+await check('请求头存进文件后能读回，且是整体替换', () => {
+  const dir = path.join(tmpRoot, 'settings-headers');
+  fs.mkdirSync(dir, { recursive: true });
+  saveSettings({ dataDir: dir }, { headers: { 'x-opencode-session': 'caveduck-local' } });
+  assert.deepEqual(loadSettings({ dataDir: dir }).headers, { 'x-opencode-session': 'caveduck-local' });
+  saveSettings({ dataDir: dir }, { headers: {} });
+  assert.deepEqual(loadSettings({ dataDir: dir }).headers, {});
+});
+
+await check('请求头里有鉴权时，apiKey 可以留空', () => {
+  assert.equal(hasHeaderAuth({ authorization: 'Bearer x' }), true);
+  assert.equal(hasHeaderAuth({ 'X-Api-Key': 'k' }), true);
+  assert.equal(hasHeaderAuth({}), false);
+  assert.equal(canAuthenticate({ apiKey: '', headers: { authorization: 'Bearer x' } }), true);
+  assert.equal(canAuthenticate({ apiKey: 'sk-1', headers: {} }), true);
+});
+
+await check('对外的设置带 sources，key 打码', () => {
+  const dir = path.join(tmpRoot, 'settings-public');
+  fs.mkdirSync(dir, { recursive: true });
+  saveSettings({ dataDir: dir }, { provider: 'openai', apiKey: 'sk-1234567890abcd' });
+  const pub = publicSettings(runtimeSettings(loadSettings({ dataDir: dir })));
+  assert.match(pub.apiKey, /^sk-1/);
+  assert.ok(!pub.apiKey.includes('56789'));
+  assert.equal(pub.hasKey, true);
+  assert.equal(pub.sources.provider, 'file');
+  assert.deepEqual(pub.headers, {});
 });
 
 // ---------------------------------------------------------------------------

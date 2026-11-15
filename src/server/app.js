@@ -9,9 +9,10 @@ import path from 'node:path';
 import { CardImportError } from '../core/cardio.js';
 import {
   loadSettings, saveSettings, runtimeSettings, publicSettings,
+  normalizeHeaders, hasHeaderAuth, SettingsError,
 } from '../service/settings.js';
 import { ChatService } from '../service/chat.js';
-import { listProviders } from '../providers/index.js';
+import { listProviders, listModels, GATEWAYS } from '../providers/index.js';
 import { WidgetError } from '../core/sections.js';
 
 const WEB_DIR = path.join(import.meta.dirname, '..', '..', 'web');
@@ -84,8 +85,16 @@ function readBody(req, limit = MAX_BODY) {
 async function readJson(req) {
   const buf = await readBody(req, 8 * 1024 * 1024);
   if (!buf.length) return {};
+  // 只收 application/json：跨站页面能发 text/plain 的「简单请求」而不触发预检，
+  // 挡住它，等于顺手关掉一整类 CSRF。
+  const type = String(req.headers['content-type'] ?? '').toLowerCase();
+  if (!type.includes('application/json')) {
+    throw Object.assign(new Error('请求体必须是 application/json'), { status: 415 });
+  }
   try {
-    return JSON.parse(buf.toString('utf8'));
+    const value = JSON.parse(buf.toString('utf8'));
+    // JSON 的 null / 数组不当对象用，直接当空体，免得下游 patch.provider 抛 TypeError
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
   } catch (err) {
     throw Object.assign(new Error(`JSON 解析失败：${err.message}`), { status: 400 });
   }
@@ -121,6 +130,22 @@ async function streamSse(res, req, source) {
   return undefined;
 }
 
+/** Host 头是否本机回环（IPv4 / localhost / IPv6）。 */
+function isLoopbackHost(hostHeader) {
+  const host = String(hostHeader).replace(/:\d+$/, '').toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+}
+
+/** 两个 baseUrl 是否指向同一个源（协议 + 主机 + 端口）。空地址按「同一个」处理。 */
+function sameOrigin(a, b) {
+  if (!a || !b) return true;
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return String(a).replace(/\/+$/, '') === String(b).replace(/\/+$/, '');
+  }
+}
+
 /** 统一的「安全地把 URL 路径映射到目录内文件」。 */
 function safeJoin(root, urlPath) {
   const rel = decodeURIComponent(urlPath).replace(/^\/+/, '');
@@ -135,9 +160,9 @@ function safeJoin(root, urlPath) {
  *          chatService?: import('../service/chat.js').ChatService,
  *          webDir?: string}} opts
  */
-export function createServer({ library, chatService, webDir = WEB_DIR } = {}) {
+export function createServer({ library, chatService, demo = false, webDir = WEB_DIR } = {}) {
   if (!library) throw new Error('createServer 需要 library');
-  const chats = chatService ?? new ChatService({ library });
+  const chats = chatService ?? new ChatService({ library, demo });
   const dataDir = library.dataDir || path.join(import.meta.dirname, '..', '..', 'data');
 
   const server = http.createServer(async (req, res) => {
@@ -146,6 +171,13 @@ export function createServer({ library, chatService, webDir = WEB_DIR } = {}) {
     const method = req.method ?? 'GET';
 
     try {
+      // Host 白名单：挡住 DNS rebinding —— 恶意页面把自己的域名解析到 127.0.0.1 后，
+      // 浏览器仍会带 Host: evil.example，这里直接拒掉。
+      const hostHeader = String(req.headers.host ?? '');
+      if (hostHeader && !isLoopbackHost(hostHeader)) {
+        return sendError(res, 403, `只接受 127.0.0.1 / localhost 访问（收到 Host: ${hostHeader}）`);
+      }
+
       // ---------------------------------------------------------------- api
       if (pathname === '/api/health' && method === 'GET') {
         return sendJson(res, 200, { ok: true, cards: library.list().length, node: process.version });
@@ -248,18 +280,75 @@ export function createServer({ library, chatService, webDir = WEB_DIR } = {}) {
       }
 
       // ---------------------------------------------------------- settings
+      // 取值优先级：默认值 < 演示模式 < 设置文件 < 环境变量（只填空缺）。
+      // sources 一并返回，界面才能显示「这个值是谁给的」，避免被悄悄覆盖还不知道。
+      const settingsPayload = (s) => ({
+        ...publicSettings(s),
+        providers: listProviders(),
+        gateways: GATEWAYS,
+        demoMode: demo,
+      });
+
       if (pathname === '/api/settings' && method === 'GET') {
-        const s = runtimeSettings(loadSettings({ dataDir }));
-        const pub = publicSettings(s);
-        return sendJson(res, 200, { ...pub, providers: listProviders() });
+        return sendJson(res, 200, settingsPayload(runtimeSettings(loadSettings({ dataDir, demo }))));
       }
 
       if (pathname === '/api/settings' && method === 'PUT') {
         const patch = await readJson(req);
         // 前端把打码后的 key 原样回传时不要覆盖真实 key
         if (typeof patch.apiKey === 'string' && patch.apiKey.includes('••')) delete patch.apiKey;
-        const saved = saveSettings({ dataDir }, patch);
-        return sendJson(res, 200, publicSettings(runtimeSettings(saved)));
+        const saved = saveSettings({ dataDir, demo }, patch);
+        return sendJson(res, 200, { ...settingsPayload(runtimeSettings(saved)), saved: true });
+      }
+
+      // 拉模型列表：先把「草稿值」算成一份有效设置，再去问网关。
+      // 保存之前也能点「拉取」，失败能立刻看到到底是地址错、key 错还是缺请求头。
+      if (pathname === '/api/models' && (method === 'POST' || method === 'GET')) {
+        const body = method === 'POST' ? await readJson(req) : {};
+        const stored = runtimeSettings(loadSettings({ dataDir, demo }));
+        const provider = String(body.provider ?? stored.provider ?? 'openai');
+        const providerDef = listProviders().find((p) => p.id === provider);
+        if (!providerDef) {
+          return sendError(res, 400, `未知 provider：${provider}（支持：${listProviders().map((p) => p.id).join(' / ')}）`);
+        }
+        const draftBase = String(body.baseUrl ?? '').trim();
+        const baseUrl = draftBase || stored.baseUrl || providerDef.defaultBaseUrl || '';
+        // 关键：只把「存在本机的凭据」用到同一个地址上。
+        // body.baseUrl 是一次性草稿，不落盘、设置页也看不出变化 ——
+        // 放任它搭配已存 key，等于给任意网页一个「把 key 寄到我服务器」的接口。
+        const sameTarget = !draftBase || sameOrigin(draftBase, stored.baseUrl);
+        const draftKey = typeof body.apiKey === 'string' && body.apiKey.trim() && !body.apiKey.includes('••')
+          ? body.apiKey.trim()
+          : '';
+        const apiKey = draftKey || (sameTarget ? (stored.apiKey || '') : '');
+        let headers;
+        try {
+          headers = body.headers !== undefined
+            ? normalizeHeaders(body.headers)
+            : (sameTarget ? (stored.headers ?? {}) : {});
+        } catch (err) {
+          return sendError(res, 400, err.message);
+        }
+        if (!apiKey && !hasHeaderAuth(headers)) {
+          return sendError(res, 400, draftBase && !sameTarget
+            ? '换了地址又没带 key：为了不把已存的 key 发给别的主机，请在这个请求里填一次 key（保存后就一直用它）。'
+            : '还没有可用的凭据：填 API key，或在自定义请求头里写 Authorization。');
+        }
+        try {
+          const out = await listModels(provider, { baseUrl, apiKey, headers });
+          return sendJson(res, 200, {
+            ...out,
+            provider,
+            baseUrl,
+            usedStoredKey: !draftKey && sameTarget && !!stored.apiKey,
+            withheldStoredKey: !draftKey && !sameTarget && !!stored.apiKey,
+            auth: draftKey ? 'draft-key' : stored.apiKey && sameTarget ? 'stored-key' : hasHeaderAuth(headers) ? 'headers' : 'none',
+          });
+        } catch (err) {
+          return sendError(res, err instanceof SettingsError ? 400 : 502, `拉取失败：${err?.message ?? err}`, {
+            provider, baseUrl,
+          });
+        }
       }
 
       // ------------------------------------------------------------- chats
@@ -413,8 +502,8 @@ export function createServer({ library, chatService, webDir = WEB_DIR } = {}) {
 }
 
 /** 起服务。port=0 时由系统分配（测试用）。 */
-export function start({ port = 8787, host = '127.0.0.1', library, chatService, webDir } = {}) {
-  const server = createServer({ library, chatService, webDir });
+export function start({ port = 8787, host = '127.0.0.1', library, chatService, demo = false, webDir } = {}) {
+  const server = createServer({ library, chatService, demo, webDir });
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => {

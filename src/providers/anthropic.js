@@ -5,6 +5,7 @@
 //   2. 角色只有 user / assistant，模型侧叫 assistant（和 OpenAI 一致），但要显式删掉空消息。
 // 事件契约与 openai.js 完全一致：delta / reasoning / usage / done。
 import { ProviderError } from './openai.js';
+import { buildHeaders, hasAuthHeader } from './auth.js';
 
 const DEFAULT_BASE = 'https://api.anthropic.com/v1';
 const API_VERSION = '2023-06-01';
@@ -75,7 +76,7 @@ export async function* streamChat(opts) {
     timeoutMs = 180_000,
   } = opts ?? {};
 
-  if (!apiKey) throw new ProviderError('缺少 API key（Anthropic 用 x-api-key）');
+  if (!apiKey && !hasAuthHeader(headers)) throw new ProviderError('缺少 API key（Anthropic 用 x-api-key）');
   const { system, messages: msgs } = toAnthropicMessages(messages);
   if (!msgs.length) throw new ProviderError('messages 不能为空');
 
@@ -97,13 +98,12 @@ export async function* streamChat(opts) {
   try {
     res = await fetchImpl(url, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'text/event-stream',
-        'x-api-key': apiKey,
-        'anthropic-version': API_VERSION,
-        ...headers,
-      },
+      headers: buildHeaders({
+        provider: 'anthropic',
+        apiKey,
+        custom: headers,
+        base: { 'content-type': 'application/json', accept: 'text/event-stream', 'anthropic-version': API_VERSION },
+      }),
       body: JSON.stringify(body),
       signal: composite,
     });
@@ -159,7 +159,7 @@ export async function complete(opts) {
     fetchImpl = globalThis.fetch,
     timeoutMs = 120_000,
   } = opts ?? {};
-  if (!apiKey) throw new ProviderError('缺少 API key');
+  if (!apiKey && !hasAuthHeader(headers)) throw new ProviderError('缺少 API key');
 
   const { system, messages: msgs } = toAnthropicMessages(messages);
   const url = `${String(baseUrl).replace(/\/+$/, '')}/messages`;
@@ -168,12 +168,12 @@ export async function complete(opts) {
 
   const res = await fetchImpl(url, {
     method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': API_VERSION,
-      ...headers,
-    },
+    headers: buildHeaders({
+      provider: 'anthropic',
+      apiKey,
+      custom: headers,
+      base: { 'content-type': 'application/json', accept: 'application/json', 'anthropic-version': API_VERSION },
+    }),
     body: JSON.stringify({
       model, max_tokens: maxTokens, messages: msgs, temperature, ...(system ? { system } : {}), ...extra,
     }),

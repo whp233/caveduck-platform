@@ -1,9 +1,20 @@
-// 全局设置：一个 JSON 文件，外加环境变量覆盖。
+// 全局设置：一个 JSON 文件，外加环境变量补空缺。
 //
 // 为什么不用数据库表：设置是「人改的东西」，不是业务数据；放文件里能直接手改、能备份、
 // 也天然被 .gitignore 挡住（里面有 api key）。
+//
+// 取值优先级（这一点曾经踩过坑，写死在这里）：
+//
+//   默认值  <  演示模式（--fake）  <  设置文件  <  环境变量（只填空缺）
+//
+// 关键规则：**用户存进文件的值永远赢过环境变量**。早期版本让环境变量无条件覆盖文件，
+// 结果 `npm run start:fake` 留下的 CAVEDUCK_PROVIDER=fake 会把界面上刚保存的 openai
+// 悄悄压回去 —— 表现就是「明明填了 key，回话的还是本地假模型」。
+// 需要环境变量强行压过文件时，显式给 CAVEDUCK_ENV_FORCE=1。
 import fs from 'node:fs';
 import path from 'node:path';
+
+import { PROVIDERS } from '../providers/index.js';
 
 export const DEFAULT_SETTINGS = {
   provider: 'openai',
@@ -18,6 +29,8 @@ export const DEFAULT_SETTINGS = {
   retrieval: true,
   retrievalLimit: 3,
   stateProtocol: '',
+  // 自定义请求头：给 OpenCode / OpenRouter 一类需要额外头的网关用
+  headers: {},
   // 记忆压缩（M4）
   memory: true,
   memoryThreshold: 24,      // 未压缩条数达到该值自动压缩
@@ -30,13 +43,81 @@ const ENV_KEYS = {
   baseUrl: ['CAVEDUCK_BASE_URL'],
   model: ['CAVEDUCK_MODEL'],
   provider: ['CAVEDUCK_PROVIDER'],
+  headers: ['CAVEDUCK_HEADERS'],
 };
+
+// 记在返回对象上（不可枚举，JSON.stringify / 展开都不会带上）
+const META = Symbol('caveduck.settings.meta');
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
+export class SettingsError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'SettingsError';
+    this.status = 400;
+  }
+}
+
+// ---- 请求头 ---------------------------------------------------------------
+// RFC 9110 的 token 字符集；值只留可见 ASCII + 制表位。
+// 为什么不放行 U+0100+：fetch 的 Headers 只接受 ByteString，全角字符会让请求在
+// 「拼 header」这一步抛 TypeError —— 配置先存进文件、发消息时才炸，排查成本很高。
+const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
+const HEADER_VALUE_RE = /^[\t\x20-\x7e]*$/;
+const MAX_HEADERS = 40;
+const MAX_VALUE_LEN = 2048;
+// 这几个由运行时自己算，覆盖了会直接把请求写坏
+const FORBIDDEN_HEADERS = new Set(['host', 'content-length', 'connection', 'transfer-encoding', 'upgrade', 'expect']);
+
+/** 把 "Key: Value" 多行文本或对象统一成 { key: value }。名字统一小写。 */
+export function normalizeHeaders(input) {
+  if (input == null) return {};
+  if (typeof input === 'string') {
+    const out = {};
+    for (const rawLine of input.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const i = line.indexOf(':');
+      if (i <= 0) throw new SettingsError(`请求头格式不对（要 Key: Value）：${line.slice(0, 60)}`);
+      out[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+    }
+    return normalizeHeaders(out);
+  }
+  if (typeof input !== 'object' || Array.isArray(input)) throw new SettingsError('请求头要是一个对象或 "Key: Value" 文本');
+
+  const out = {};
+  for (const [rawKey, rawVal] of Object.entries(input)) {
+    const key = String(rawKey ?? '').trim().toLowerCase();
+    const value = String(rawVal ?? '').trim();
+    if (!key) continue;
+    if (!value) continue;
+    if (!HEADER_NAME_RE.test(key)) throw new SettingsError(`请求头名字不合法：${rawKey}`);
+    if (FORBIDDEN_HEADERS.has(key)) throw new SettingsError(`请求头 ${key} 由运行时管理，不能自定义`);
+    if (!HEADER_VALUE_RE.test(value)) {
+      throw new SettingsError(`请求头 ${key} 的值只能是 ASCII（中文/全角字符会让 fetch 直接报错）`);
+    }
+    if (value.length > MAX_VALUE_LEN) throw new SettingsError(`请求头 ${key} 的值太长`);
+    if (Object.keys(out).length >= MAX_HEADERS) throw new SettingsError(`请求头最多 ${MAX_HEADERS} 个`);
+    out[key] = value;
+  }
+  return out;
+}
+
+/** 请求头是否已经带上了鉴权（此时 apiKey 可以留空）。 */
+export function hasHeaderAuth(headers = {}) {
+  return Object.keys(headers).some((k) => ['authorization', 'x-api-key', 'x-goog-api-key', 'api-key'].includes(k.toLowerCase()));
+}
+
+// ---- 读写 -----------------------------------------------------------------
 function coerce(patch = {}) {
   const out = {};
-  if (patch.provider !== undefined) out.provider = String(patch.provider);
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return out;
+  if (patch.provider !== undefined) {
+    const id = String(patch.provider).trim();
+    if (id && !PROVIDERS[id]) throw new SettingsError(`未知 provider：${id}（支持：${Object.keys(PROVIDERS).join(' / ')}）`);
+    out.provider = id;
+  }
   if (patch.baseUrl !== undefined) out.baseUrl = String(patch.baseUrl).trim();
   if (patch.model !== undefined) out.model = String(patch.model).trim();
   if (patch.apiKey !== undefined) out.apiKey = String(patch.apiKey).trim();
@@ -48,6 +129,7 @@ function coerce(patch = {}) {
   if (patch.retrieval !== undefined) out.retrieval = !!patch.retrieval;
   if (patch.retrievalLimit !== undefined) out.retrievalLimit = Math.round(clamp(Number(patch.retrievalLimit) || 0, 0, 20));
   if (patch.stateProtocol !== undefined) out.stateProtocol = String(patch.stateProtocol);
+  if (patch.headers !== undefined) out.headers = normalizeHeaders(patch.headers);
   if (patch.memory !== undefined) out.memory = !!patch.memory;
   if (patch.memoryThreshold !== undefined) out.memoryThreshold = Math.round(clamp(Number(patch.memoryThreshold) || 0, 6, 500));
   if (patch.memoryKeepRecent !== undefined) out.memoryKeepRecent = Math.round(clamp(Number(patch.memoryKeepRecent) || 0, 2, 40));
@@ -55,38 +137,152 @@ function coerce(patch = {}) {
   return out;
 }
 
+function attachMeta(values, meta) {
+  Object.defineProperty(values, META, { value: meta, enumerable: false, configurable: true, writable: true });
+  return values;
+}
+
+export function settingSources(s) {
+  return { ...(s?.[META]?.sources ?? {}) };
+}
+export function settingNotes(s) {
+  return [...(s?.[META]?.notes ?? [])];
+}
+export function settingExplicit(s) {
+  return new Set(s?.[META]?.explicit ?? []);
+}
+
 export function settingsPath(dataDir) {
   return path.join(dataDir, 'settings.json');
 }
 
-export function loadSettings({ dataDir }) {
+/**
+ * 读设置。
+ * @param {{dataDir:string, demo?:boolean}} opts demo=true 等于「这台机器上什么 key 都没配时，
+ *        默认用内置假模型」，但文件里存过的值照样赢。
+ */
+export function loadSettings({ dataDir, demo = false } = {}) {
   const file = settingsPath(dataDir);
-  let stored = {};
+  let raw = {};
   try {
-    stored = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch { /* 没配过就用默认值 */ }
-  return { ...DEFAULT_SETTINGS, ...coerce(stored) };
+    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch { /* 没配过 / 坏文件都按「没写过」处理 */ }
+  const stored = coerce(raw);
+  const explicit = new Set(Object.keys(stored));
+
+  const sources = {};
+  const values = { ...DEFAULT_SETTINGS };
+  for (const k of Object.keys(DEFAULT_SETTINGS)) sources[k] = 'default';
+
+  if (demo && !explicit.has('provider')) {
+    values.provider = 'fake';
+    values.model = 'fake-echo';
+    sources.provider = 'demo';
+    sources.model = 'demo';
+  }
+
+  for (const [k, v] of Object.entries(stored)) {
+    values[k] = v;
+    sources[k] = 'file';
+  }
+  // 文件里存了空请求头 = 显式清空，别让它退回默认值
+  if (explicit.has('headers')) values.headers = stored.headers ?? {};
+
+  return attachMeta(values, { sources, explicit, notes: demo && !explicit.has('provider')
+    ? ['演示模式（--fake）：这台机器上没存过 provider，先用内置假模型跑界面。']
+    : [] });
 }
 
-export function saveSettings({ dataDir }, patch = {}) {
-  const next = { ...loadSettings({ dataDir }), ...coerce(patch) };
+export function saveSettings({ dataDir, demo = false }, patch = {}) {
+  // 注意：基底**不带** demo 层。演示模式只影响「读」，一旦把 fake 写进文件，
+  // 下次正常启动就永远走假模型，而且界面上看不出是演示模式留下的。
+  const cur = loadSettings({ dataDir, demo: false });
+  const coerced = coerce(patch);
+  const next = { ...cur, ...coerced };
+  const sources = { ...settingSources(cur) };
+  const explicit = settingExplicit(cur);
+  for (const k of Object.keys(coerced)) {
+    sources[k] = 'file';
+    explicit.add(k);                              // 存过就算显式，之后环境变量压不动它
+  }
+
+  // 稀疏落盘：只写「本来就有的 + 这次改的」。把满屏默认值也写进文件，
+  // 会让「没配过 provider 所以走演示模式」这类判断永久失效。
+  const persisted = {};
+  for (const [k, v] of Object.entries(next)) {
+    if (explicit.has(k) || k in coerced) persisted[k] = v;
+  }
+
   fs.mkdirSync(dataDir, { recursive: true });
   const tmp = `${settingsPath(dataDir)}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+  fs.writeFileSync(tmp, JSON.stringify(persisted, null, 2), 'utf8');
   fs.renameSync(tmp, settingsPath(dataDir));      // 原子写：断电也不会留下半个文件
-  return next;
+  return attachMeta(next, { sources, explicit, notes: settingNotes(cur) });
 }
 
-/** 环境变量优先于文件（临时换 key / 换模型时不用改文件）。 */
-export function runtimeSettings(loaded) {
-  const out = { ...loaded };
-  for (const [field, keys] of Object.entries(ENV_KEYS)) {
-    for (const k of keys) {
-      const v = process.env[k];
-      if (v) { out[field] = v; break; }
-    }
+/**
+ * 合并一份覆盖项（会话级设置）并保住来源信息。
+ *
+ * 为什么不能用 `{...a, ...b}`：explicit 与 sources 挂在不可枚举的 Symbol 上，
+ * 展开就丢了，`runtimeSettings` 只能退化成「值等于默认值就当没填」——
+ * 于是 provider=openai / model=deepseek-chat 这类正好等于默认值的配置会被环境变量悄悄顶掉。
+ * 这条曾经把「填了 key 还在走假模型」的 bug 从设置页搬到了真正发请求的那条路上。
+ */
+export function mergeSettings(base, overrides = {}) {
+  const coerced = coerce(overrides);
+  const out = { ...base, ...coerced };
+  const sources = { ...settingSources(base) };
+  const explicit = settingExplicit(base);
+  for (const k of Object.keys(coerced)) {
+    sources[k] = 'chat';
+    explicit.add(k);
   }
-  return out;
+  return attachMeta(out, { sources, explicit, notes: settingNotes(base) });
+}
+
+/** 值算不算「用户给过」：显式写过（哪怕是清空）就算，其次看它是否偏离默认值。 */
+function isProvided(loaded, field, explicit) {
+  if (explicit.has(field)) return true;
+  const v = loaded[field];
+  if (v === undefined || v === null) return false;
+  if (typeof v === 'string' && v.trim() === '') return false;
+  if (Array.isArray(v) && v.length === 0) return false;
+  if (typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0) return false;
+  return v !== DEFAULT_SETTINGS[field];
+}
+
+/**
+ * 环境变量补空缺（不覆盖设置文件里存过的值）。
+ * @param {object} loaded loadSettings() 的返回值
+ * @param {{env?:object}} [opts]
+ */
+export function runtimeSettings(loaded, { env = process.env } = {}) {
+  const out = { ...loaded };
+  const sources = settingSources(loaded);
+  const explicit = settingExplicit(loaded);
+  const force = /^(1|true|yes)$/i.test(String(env.CAVEDUCK_ENV_FORCE ?? ''));
+  const notes = settingNotes(loaded);
+
+  for (const [field, keys] of Object.entries(ENV_KEYS)) {
+    if (!force && isProvided(loaded, field, explicit)) continue;
+    const hit = keys.find((k) => env[k] !== undefined && env[k] !== '');
+    if (!hit) continue;
+    const value = env[hit];
+    if (field === 'headers') {
+      try {
+        out.headers = normalizeHeaders(JSON.parse(value));
+        sources.headers = `env:${hit}`;
+      } catch {
+        notes.push(`环境变量 ${hit} 不是合法的请求头 JSON，已忽略。`);
+      }
+      continue;
+    }
+    out[field] = value;
+    sources[field] = `env:${hit}`;
+    if (force && explicit.has(field)) notes.push(`${field} 被 ${hit} 强制覆盖（CAVEDUCK_ENV_FORCE=1）。`);
+  }
+
+  return attachMeta(out, { sources, explicit, notes });
 }
 
 /** 给前端看的版本：key 打码，只暴露「有没有」。 */
@@ -96,9 +292,25 @@ export function publicSettings(s) {
     ...s,
     apiKey: key ? `${key.slice(0, 4)}••••${key.slice(-4)}` : '',
     hasKey: !!key,
+    headers: s.headers ?? {},
+    sources: settingSources(s),
+    notes: settingNotes(s),
   };
 }
 
 export function hasKey(s) {
   return !!(s.apiKey && String(s.apiKey).trim());
+}
+
+/** 「能不能发请求」：有 key，或者请求头里已经带了鉴权。 */
+export function canAuthenticate(s) {
+  return hasKey(s) || hasHeaderAuth(normalizeHeadersSafe(s.headers));
+}
+
+export function normalizeHeadersSafe(input) {
+  try {
+    return normalizeHeaders(input);
+  } catch {
+    return {};
+  }
 }
