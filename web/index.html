@@ -9,159 +9,322 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <a class="skip-link" href="#view-list">跳到卡库</a>
-  <header class="topbar">
-    <div class="brand">
-      <span class="logo">caveduck</span>
-      <span class="sub">本地角色扮演</span>
-    </div>
-    <div class="tools">
-      <input id="search" type="search" placeholder="搜索名字 / 昵称" autocomplete="off" aria-label="搜索角色">
-      <button id="theme-toggle" class="btn small" type="button" title="切换主题（自动 / 亮 / 暗）" aria-label="切换主题">自动</button>
-      <button id="import-btn" class="btn primary" type="button">导入卡</button>
-      <input id="file" type="file" multiple accept=".png,.charx,.json,image/png,application/json" hidden aria-label="选择角色卡文件">
-    </div>
-  </header>
+  <a class="skip-link" href="#stage">跳到内容</a>
 
-  <!-- 卡库 -->
-  <main id="view-list" tabindex="-1">
-    <section id="empty" class="empty" hidden>
-      <h1>卡库还是空的</h1>
-      <p>把 SillyTavern 的 PNG 角色卡、.charx 卡包或 card.json 拖到这个窗口，或者点右上角「导入卡」。</p>
-      <p class="dim">数据落在 <code>data/platform.db</code>，头像在 <code>data/assets/</code>。</p>
-    </section>
-    <div id="grid" class="grid"></div>
-  </main>
-
-  <!-- 卡编辑器（M5） -->
-  <section id="view-editor" class="editor" hidden>
-    <header class="chat-top">
-      <button id="editor-back" class="btn small" type="button">← 返回</button>
-      <div class="chat-title">
-        <div id="editor-title">编辑角色</div>
-        <div id="editor-sub" class="dim"></div>
+  <div class="app">
+    <!-- ══════════════════════════════ 左栏：角色索引 ══════════════════════════ -->
+    <aside id="rail" class="rail" aria-label="角色索引">
+      <div class="rail-head">
+        <a class="brand" href="#/">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-text">caveduck</span>
+        </a>
+        <button id="rail-close" class="icon-btn rail-close" type="button" aria-label="收起侧栏">×</button>
       </div>
-      <div class="chat-actions">
-        <span id="editor-dirty" class="tag" hidden>未保存</span>
-        <button id="editor-save" class="btn primary" type="button">保存</button>
-      </div>
-    </header>
-    <div class="editor-body">
-      <nav id="editor-nav" class="editor-nav" aria-label="编辑分区"></nav>
-      <div id="editor-pane" class="editor-pane"></div>
-    </div>
-  </section>
 
-  <!-- 对话 -->
-  <section id="view-chat" class="chat" hidden>
-    <header class="chat-top">
-      <button id="back" class="btn small" type="button">← 卡库</button>
-      <div id="chat-avatar" class="chat-avatar" aria-hidden="true"></div>
-      <div class="chat-title">
-        <div id="chat-character">…</div>
-        <div id="chat-meta" class="dim"></div>
-      </div>
-      <div class="chat-actions">
-        <button id="open-memory" class="btn small" type="button">记忆</button>
-        <button id="new-chat" class="btn small" type="button">新会话</button>
-        <button id="open-settings" class="btn small" type="button">模型</button>
-      </div>
-    </header>
+      <label class="search">
+        <svg class="search-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="6" /><path d="M13.5 13.5 17 17" /></svg>
+        <input id="search" type="search" placeholder="搜索角色" autocomplete="off" aria-label="搜索角色">
+      </label>
 
-    <details id="widget-panel" class="widget-panel" hidden>
-      <summary><span id="widget-summary">状态栏</span></summary>
-      <div id="widget" class="widget"></div>
-    </details>
+      <nav id="rail-list" class="rail-list" aria-label="角色列表"></nav>
 
-    <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions"></div>
-
-    <div class="composer">
-      <textarea id="input" rows="1" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）" aria-label="消息内容"></textarea>
-      <div class="composer-actions">
-        <button id="send" class="btn primary" type="button">发送</button>
-        <button id="stop" class="btn danger" type="button" hidden>停止</button>
+      <div class="rail-foot">
+        <button id="import-btn" class="btn block" type="button">
+          <svg viewBox="0 0 20 20" aria-hidden="true" class="i"><path d="M10 4v12M4 10h12" /></svg>
+          导入角色卡
+        </button>
+        <div class="rail-foot-row">
+          <button id="open-settings" class="btn ghost small" type="button">模型</button>
+          <span class="rail-dot" aria-hidden="true"></span>
+          <button id="theme-toggle" class="btn ghost small" type="button" title="切换主题" aria-label="切换主题">自动</button>
+        </div>
+        <input id="file" type="file" multiple accept=".png,.charx,.json,image/png,application/json" hidden aria-label="选择角色卡文件">
       </div>
-    </div>
+    </aside>
 
-    <details id="prompt-panel" class="prompt-panel">
-      <summary>本轮提示词预算 <button id="prompt-inspect" class="btn small" type="button">看全文</button></summary>
-      <pre id="prompt-report">还没发送。</pre>
-    </details>
-  </section>
+    <div id="scrim" class="scrim" hidden></div>
 
-  <!-- 设置 -->
-  <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-title">
-    <form method="dialog" id="settings-form">
-      <h3 id="settings-title">模型设置</h3>
-      <label>接口 <select name="provider" id="settings-provider"></select></label>
-      <label>Base URL <input name="baseUrl" placeholder="https://api.deepseek.com/v1"></label>
-      <label>模型 <input name="model" placeholder="deepseek-chat"></label>
-      <label>API Key <input name="apiKey" type="password" placeholder="sk-…"></label>
-      <div class="grid2">
-        <label>温度 <input name="temperature" type="number" step="0.1" min="0" max="2"></label>
-        <label>单轮上限 <input name="maxTokens" type="number" min="64" max="8192"></label>
+    <!-- ══════════════════════════════ 主舞台 ══════════════════════════════ -->
+    <main id="stage" class="stage" tabindex="-1">
+      <header class="mobilebar">
+        <button id="rail-open" class="icon-btn" type="button" aria-label="打开角色索引">
+          <svg viewBox="0 0 20 20" aria-hidden="true" class="i"><path d="M3 6h14M3 10h14M3 14h14" /></svg>
+        </button>
+        <span class="mobilebar-title" id="mobilebar-title">caveduck</span>
+        <button id="mobile-settings" class="icon-btn" type="button" aria-label="模型设置">
+          <svg viewBox="0 0 20 20" aria-hidden="true" class="i"><circle cx="10" cy="10" r="2.6" /><path d="M10 3v2M10 15v2M3 10h2M15 10h2M5 5l1.4 1.4M13.6 13.6 15 15M15 5l-1.4 1.4M6.4 13.6 5 15" /></svg>
+        </button>
+      </header>
+
+      <!-- ─────────────────────────── 卡库（书架） ─────────────────────────── -->
+      <section id="view-home" class="view" aria-label="卡库">
+        <header class="page-head">
+          <div>
+            <p class="eyebrow">卡库</p>
+            <h1 class="page-title" id="home-title">全部角色</h1>
+            <p class="page-sub" id="home-sub">正在读取…</p>
+          </div>
+        </header>
+
+        <section id="recent" class="recent" hidden aria-label="最近的会话">
+          <h2 class="section-title">接着上次</h2>
+          <div id="recent-list" class="recent-list"></div>
+        </section>
+
+        <div id="empty" class="empty" hidden>
+          <div class="empty-drop">
+            <p class="empty-title">把角色卡拖到这里</p>
+            <p class="dim">PNG 角色卡、.charx 卡包、card.json 都认。<br>V2 / V3 会自动升级到 V3。</p>
+            <button class="btn" type="button" id="empty-import">选文件…</button>
+          </div>
+          <p class="dim tiny">数据在 <code>data/platform.db</code>，立绘在 <code>data/assets/</code>。</p>
+        </div>
+
+        <div id="grid" class="shelf"></div>
+      </section>
+
+      <!-- ─────────────────────────── 角色详情 ─────────────────────────── -->
+      <section id="view-card" class="view" aria-label="角色详情" hidden>
+        <header class="card-hero">
+          <div id="card-portrait" class="portrait"></div>
+          <div class="hero-text">
+            <p class="eyebrow" id="card-eyebrow">角色卡</p>
+            <h1 id="card-name" class="display">…</h1>
+            <div id="card-tags" class="chips"></div>
+            <p id="card-excerpt" class="lede"></p>
+            <div id="card-actions" class="hero-actions"></div>
+          </div>
+        </header>
+
+        <div id="card-notices"></div>
+
+        <div class="card-body">
+          <section class="panel">
+            <div class="panel-head">
+              <h2>会话</h2>
+              <button id="card-new-chat" class="btn small" type="button">开新会话</button>
+            </div>
+            <div id="card-sessions" class="session-list"></div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head"><h2>档案</h2><span id="card-stats" class="dim small"></span></div>
+            <dl id="card-sections" class="stats"></dl>
+          </section>
+        </div>
+      </section>
+
+      <!-- ─────────────────────────── 对话 ─────────────────────────── -->
+      <section id="view-chat" class="view chat" aria-label="对话" hidden>
+        <header class="chat-top">
+          <button id="back" class="icon-btn" type="button" aria-label="返回卡库">
+            <svg viewBox="0 0 20 20" aria-hidden="true" class="i"><path d="M12 5l-5 5 5 5" /></svg>
+          </button>
+          <div id="chat-avatar" class="avatar" aria-hidden="true"></div>
+          <div class="chat-title">
+            <h1 id="chat-character">…</h1>
+            <p id="chat-meta" class="dim tiny"></p>
+          </div>
+          <div class="chat-actions">
+            <button id="open-memory" class="btn ghost small" type="button">记忆</button>
+            <button id="new-chat" class="btn ghost small" type="button">新会话</button>
+            <button id="open-settings-chat" class="btn ghost small" type="button">模型</button>
+          </div>
+        </header>
+
+        <details id="widget-panel" class="widget-panel" hidden>
+          <summary class="widget-summary"><span id="widget-summary">状态栏</span></summary>
+          <div id="widget" class="widget"></div>
+        </details>
+
+        <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions"></div>
+
+        <div class="composer-dock">
+          <details id="prompt-panel" class="prompt-panel">
+            <summary>
+              <span>提示词预算</span>
+              <span id="prompt-pill" class="pill" hidden>—</span>
+              <button id="prompt-inspect" class="btn ghost tiny" type="button">看全文</button>
+            </summary>
+            <div id="prompt-bar" class="budget-bar" aria-hidden="true"></div>
+            <pre id="prompt-report">还没发送。</pre>
+          </details>
+
+          <div class="composer">
+            <textarea id="input" rows="1" placeholder="说点什么…" aria-label="消息内容" title="Enter 发送，Shift + Enter 换行"></textarea>
+            <span class="composer-hint">Enter 发送 · Shift + Enter 换行</span>
+            <div class="composer-actions">
+              <button id="send" class="send-btn" type="button" aria-label="发送">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16 16 10 4 4l2 6 2-2" /></svg>
+              </button>
+              <button id="stop" class="send-btn stop" type="button" aria-label="停止生成" hidden>
+                <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="6" y="6" width="8" height="8" rx="1.5" /></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ─────────────────────────── 卡编辑器 ─────────────────────────── -->
+      <section id="view-editor" class="view editor" aria-label="编辑角色" hidden>
+        <header class="chat-top">
+          <button id="editor-back" class="icon-btn" type="button" aria-label="返回卡库">
+            <svg viewBox="0 0 20 20" aria-hidden="true" class="i"><path d="M12 5l-5 5 5 5" /></svg>
+          </button>
+          <div class="chat-title">
+            <h1 id="editor-title">编辑角色</h1>
+            <p id="editor-sub" class="dim tiny"></p>
+          </div>
+          <div class="chat-actions">
+            <span id="editor-dirty" class="pill warn" hidden>未保存</span>
+            <button id="editor-save" class="btn small primary" type="button">保存</button>
+          </div>
+        </header>
+        <div class="editor-body">
+          <nav id="editor-nav" class="editor-nav" aria-label="编辑分区"></nav>
+          <div id="editor-pane" class="editor-pane"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ══════════════════════════════ 设置 ══════════════════════════════ -->
+  <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-title" class="sheet">
+    <form method="dialog" id="settings-form" class="sheet-form">
+      <header class="sheet-head">
+        <div>
+          <p class="eyebrow">连接</p>
+          <h2 id="settings-title">模型设置</h2>
+        </div>
+        <button class="icon-btn" type="button" id="settings-close" aria-label="关闭">×</button>
+      </header>
+
+      <div class="sheet-scroll">
+        <p id="settings-notes" class="notice" hidden></p>
+
+      <fieldset class="group">
+        <legend>快速配置</legend>
+        <div id="gateway-chips" class="chips wrap"></div>
+        <p class="hint">点一下把接口、地址和请求头一起填好，再填 key 即可。</p>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>接口</legend>
+        <label class="field">
+          <span>协议 <em id="src-provider" class="src"></em></span>
+          <select name="provider" id="settings-provider"></select>
+        </label>
+        <label class="field">
+          <span>Base URL <em id="src-baseUrl" class="src"></em></span>
+          <input name="baseUrl" spellcheck="false" placeholder="https://api.deepseek.com/v1">
+        </label>
+        <label class="field">
+          <span>模型 <em id="src-model" class="src"></em></span>
+          <div class="field-row">
+            <input name="model" list="model-options" spellcheck="false" placeholder="deepseek-chat" autocomplete="off">
+            <button id="model-fetch" class="btn small" type="button">拉取列表</button>
+          </div>
+          <datalist id="model-options"></datalist>
+          <span id="model-hint" class="hint">模型名手打容易错，点「拉取列表」从网关取。</span>
+        </label>
+        <label class="field">
+          <span>API Key <em id="src-apiKey" class="src"></em></span>
+          <div class="field-row">
+            <input name="apiKey" type="password" spellcheck="false" autocomplete="off" placeholder="sk-…">
+            <button id="key-clear" class="btn small danger-ghost" type="button">清除</button>
+          </div>
+        </label>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>自定义请求头</legend>
+        <label class="field">
+          <span>一行一个 <code>Key: Value</code> <em id="src-headers" class="src"></em></span>
+          <textarea name="headers" rows="3" spellcheck="false" class="mono" placeholder="x-opencode-session: caveduck-local"></textarea>
+          <span class="hint">有的网关要额外头才能路由：OpenCode Go 必须带 <code>x-opencode-session</code>（随便一串稳定字符）。这里写了 <code>Authorization</code> 时，上面的 key 可以留空。</span>
+        </label>
+        <div id="header-presets" class="chips wrap"></div>
+      </fieldset>
+
+      <fieldset class="group grid2">
+        <legend>生成参数</legend>
+        <label class="field">
+          <span>温度 <output id="out-temp">1.0</output></span>
+          <input name="temperature" type="range" min="0" max="2" step="0.1">
+        </label>
+        <label class="field">
+          <span>单轮上限 <output id="out-maxTokens">900</output></span>
+          <input name="maxTokens" type="range" min="128" max="8192" step="64">
+          <span class="hint">推理模型（deepseek-flash / reasoner 等）的思考也算在这里，建议 2000 以上。</span>
+        </label>
+        <label class="field">
+          <span>上下文预算 <input name="budget" type="number" min="1000" max="200000" step="500"></span>
+        </label>
+        <label class="field">
+          <span>历史条数 <input name="historyLimit" type="number" min="2" max="200" step="2"></span>
+        </label>
+      </fieldset>
       </div>
-      <div class="grid2">
-        <label>上下文预算 <input name="budget" type="number" min="1000" max="200000"></label>
-        <label>历史条数 <input name="historyLimit" type="number" min="2" max="200"></label>
+
+      <div class="sheet-foot">
+        <p id="settings-hint" class="dim tiny"></p>
+        <div class="row">
+          <button value="cancel" class="btn" formnovalidate>取消</button>
+          <button value="save" class="btn primary" id="settings-save">保存</button>
+        </div>
       </div>
-      <p class="dim" id="settings-hint"></p>
-      <menu>
-        <button value="cancel" class="btn" formnovalidate>取消</button>
-        <button value="save" class="btn primary" id="settings-save">保存</button>
-      </menu>
     </form>
   </dialog>
 
-  <!-- 记忆面板（M4） -->
-  <dialog id="memory-dialog" closedby="any" aria-labelledby="memory-title">
-    <h3 id="memory-title">记忆</h3>
-    <div id="memory-stats" class="dim"></div>
-    <div id="memory-summary" class="mem-summary"></div>
-    <div class="row mem-actions">
-      <button id="memory-compact" class="btn small primary" type="button">立即压缩</button>
-      <button id="memory-refresh" class="btn small" type="button">刷新</button>
-    </div>
-    <div id="memory-list" class="mem-list"></div>
-    <div class="mem-add">
-      <div class="grid2">
-        <label>类型
-          <select id="memory-kind">
-            <option value="locked_note">锁定笔记（永不压缩）</option>
-            <option value="key_moment">关键节点</option>
-            <option value="fact">事实</option>
-            <option value="character_state">角色状态</option>
-          </select>
-        </label>
-        <label class="mem-check"><input type="checkbox" id="memory-pinned"> 钉住</label>
+  <!-- ══════════════════════════════ 记忆 ══════════════════════════════ -->
+  <dialog id="memory-dialog" closedby="any" aria-labelledby="memory-title" class="sheet narrow">
+    <div class="sheet-body">
+      <header class="sheet-head">
+        <div><p class="eyebrow">长期记忆</p><h2 id="memory-title">记忆</h2></div>
+        <button class="icon-btn" type="button" id="memory-close" aria-label="关闭">×</button>
+      </header>
+      <p id="memory-stats" class="dim small"></p>
+      <div id="memory-summary" class="mem-summary"></div>
+      <div class="row">
+        <button id="memory-compact" class="btn small primary" type="button">立即压缩</button>
+        <button id="memory-refresh" class="btn small" type="button">刷新</button>
       </div>
-      <textarea id="memory-content" rows="2" placeholder="加一条要一直记住的内容…"></textarea>
-      <button id="memory-add" class="btn small" type="button">添加</button>
+      <div id="memory-list" class="mem-list"></div>
+      <div class="mem-add">
+        <div class="grid2">
+          <label class="field">
+            <span>类型</span>
+            <select id="memory-kind">
+              <option value="locked_note">锁定笔记（永不压缩）</option>
+              <option value="key_moment">关键节点</option>
+              <option value="fact">事实</option>
+              <option value="character_state">角色状态</option>
+            </select>
+          </label>
+          <label class="field check"><input type="checkbox" id="memory-pinned"> <span>钉住</span></label>
+        </div>
+        <textarea id="memory-content" rows="2" placeholder="加一条要一直记住的内容…"></textarea>
+        <button id="memory-add" class="btn small" type="button">添加</button>
+      </div>
+      <div class="sheet-foot"><span></span><div class="row"><button id="memory-close2" class="btn" type="button">关闭</button></div></div>
     </div>
-    <menu>
-      <button id="memory-close" class="btn" type="button">关闭</button>
-    </menu>
   </dialog>
 
-  <!-- 提示词全文检查器 -->
-  <dialog id="prompt-dialog" closedby="any" aria-labelledby="prompt-title">
-    <h3 id="prompt-title">发给模型的全文</h3>
-    <div id="prompt-meta" class="dim"></div>
-    <pre id="prompt-full" class="prompt-full"></pre>
-    <menu>
-      <button id="prompt-close" class="btn" type="button">关闭</button>
-    </menu>
+  <!-- ══════════════════════════════ 提示词全文 ══════════════════════════════ -->
+  <dialog id="prompt-dialog" closedby="any" aria-labelledby="prompt-title" class="sheet wide">
+    <div class="sheet-body">
+      <header class="sheet-head">
+        <div><p class="eyebrow">检查器</p><h2 id="prompt-title">发给模型的全文</h2></div>
+        <button class="icon-btn" type="button" id="prompt-close" aria-label="关闭">×</button>
+      </header>
+      <p id="prompt-meta" class="dim small"></p>
+      <pre id="prompt-full" class="prompt-full"></pre>
+    </div>
   </dialog>
-
-  <aside id="drawer" class="drawer" hidden>
-    <button id="close" class="close" type="button" aria-label="关闭">×</button>
-    <div id="drawer-body"></div>
-  </aside>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <script type="module" src="/app.js"></script>
 </body>
 </html>
-
-

@@ -1,8 +1,14 @@
-// 前端：卡库（列表 + 详情抽屉 + 拖拽导入）+ 对话（SSE 流式）。原生 ES 模块，无构建。
+// 前端：卡库（书架 + 角色页）+ 对话（SSE 流式）+ 卡编辑器 + 设置。原生 ES 模块，无构建。
 //
-// 两个视图靠 hash 路由：#/ 卡库，#/chat/<id> 对话。
+// 路由（hash）：
+//   #/                卡库书架
+//   #/c/<id>          角色页（详情 / 会话列表 / 档案 / 导出）
+//   #/chat/<id>       对话
+//   #/edit/<id>       卡编辑器
+//
 // 对话的流式走 fetch + ReadableStream 自己解 SSE（EventSource 不支持 POST）。
-const $ = (sel) => document.querySelector(sel);
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 const state = {
   items: [],
@@ -14,17 +20,15 @@ const state = {
   controller: null,
   stickToBottom: true,
   heroCardId: null,      // 卡 → 对话的共享元素过渡用
+  widgetOpen: undefined,
 };
 
+const stage = $('#stage');
 const grid = $('#grid');
-const empty = $('#empty');
-const drawer = $('#drawer');
-const drawerBody = $('#drawer-body');
+const emptyEl = $('#empty');
 const toast = $('#toast');
 const search = $('#search');
 const fileInput = $('#file');
-const viewList = $('#view-list');
-const viewChat = $('#view-chat');
 const messagesEl = $('#messages');
 const inputEl = $('#input');
 
@@ -41,6 +45,7 @@ function say(msg, isErr = false) {
 function el(tag, props = {}, ...kids) {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(props)) {
+    if (v === undefined || v === null || v === false) continue;
     if (k === 'class') node.className = v;
     else if (k === 'text') node.textContent = v;
     else if (k === 'style') node.setAttribute('style', v);
@@ -49,7 +54,7 @@ function el(tag, props = {}, ...kids) {
     else node.setAttribute(k, v);
   }
   for (const kid of kids.flat()) {
-    if (kid == null || kid === false) continue;
+    if (kid === null || kid === undefined || kid === false) continue;
     node.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
   }
   return node;
@@ -117,35 +122,137 @@ function paintWidget(values) {
   };
 }
 
-// ---------------------------------------------------------------- 卡库列表
-function renderGrid() {
+// ---------------------------------------------------------------- 视图切换
+const views = {
+  home: $('#view-home'),
+  card: $('#view-card'),
+  chat: $('#view-chat'),
+  editor: $('#view-editor'),
+};
+
+function showView(name, title) {
+  for (const [k, node] of Object.entries(views)) node.hidden = k !== name;
+  document.body.dataset.view = name;
+  closeRail();
+  if (title) {
+    document.title = title;
+    const bar = $('#mobilebar-title');
+    if (bar) bar.textContent = title;
+  }
+  if (name !== 'chat') stage.scrollTop = 0;
+}
+
+function openRail() {
+  document.body.classList.add('rail-open');
+  const scrim = $('#scrim');
+  if (scrim) scrim.hidden = false;      // [hidden] 是 !important，必须真的摘掉
+}
+
+function closeRail() {
+  document.body.classList.remove('rail-open');
+  const scrim = $('#scrim');
+  if (scrim) scrim.hidden = true;
+}
+
+/**
+ * 视图切换包在 View Transition 里：列表 ↔ 对话是有方向的淡入淡出，
+ * 卡片与头像之间还能变成「同一个元素长大」。关掉动效的用户直接切。
+ *
+ * 注意：传给它的回调必须是**同步的 DOM 切换**。Chrome 在回调前后各拍一次快照，
+ * 回调里等接口会撞上 prepaint 检查（InvalidStateError: Prepaint layout check failed），
+ * 数据加载一律放在过渡之外。
+ */
+function withViewTransition(update) {
+  const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+  const run = () => {
+    try { update(); } catch (err) { console.error(err); }
+  };
+  if (!document.startViewTransition || reduce) { run(); return Promise.resolve(); }
+  try {
+    const t = document.startViewTransition(run);
+    return t.finished.catch(() => {});
+  } catch {
+    run();
+    return Promise.resolve();
+  }
+}
+
+function clearHeroNames() {
+  $$('.shelf-card .cover, .shelf-card > img, #card-portrait img').forEach((n) => { n.style.viewTransitionName = ''; });
+  const avatar = $('#chat-avatar');
+  if (avatar) avatar.style.viewTransitionName = '';
+  state.heroCardId = null;
+}
+
+// ---------------------------------------------------------------- 左栏 + 书架
+function railAvatar(it) {
+  const initial = (it.name || '?').slice(0, 1);
+  const box = el('span', { class: 'ava', 'aria-hidden': 'true' });
+  if (it.avatarUrl) {
+    const img = el('img', { src: it.avatarUrl, alt: '', loading: 'lazy' });
+    img.addEventListener('error', () => { img.remove(); box.textContent = initial; });
+    box.append(img);
+  } else {
+    box.textContent = initial;
+  }
+  return box;
+}
+
+function renderRail() {
+  const box = $('#rail-list');
+  if (!state.items.length) {
+    box.replaceChildren(el('p', {
+      class: 'rail-empty',
+      text: state.q ? '没有匹配的角色' : '还没有角色卡。左下角「导入角色卡」，或者把文件拖进窗口。',
+    }));
+    return;
+  }
+  const activeId = state.openId ?? state.chat?.characterId ?? null;
+  box.replaceChildren(...state.items.map((it) => el('a', {
+    class: 'rail-item',
+    href: `#/c/${encodeURIComponent(it.id)}`,
+    'aria-current': activeId === it.id ? 'true' : 'false',
+  },
+  railAvatar(it),
+  el('span', { class: 'rail-meta' },
+    el('span', { class: 'name', text: it.name }),
+    el('span', { class: 'sub', text: subtitleFor(it) })))));
+}
+
+function subtitleFor(it) {
+  const bits = [];
+  if (it.tags?.length) bits.push(it.tags[0]);
+  if (it.chatCount) bits.push(`${it.chatCount} 会话`);
+  if (!bits.length) bits.push(`${it.summary?.chars ?? 0} 字`);
+  return bits.join(' · ');
+}
+
+function renderShelf() {
   grid.replaceChildren();
-  empty.hidden = state.items.length > 0;
+  const query = state.q.trim();
+  emptyEl.hidden = state.items.length > 0;
+
+  $('#home-title').textContent = query ? `搜索「${query}」` : '全部角色';
+  $('#home-sub').textContent = state.items.length
+    ? `${state.items.length} 张卡 · 本地 SQLite，不上传`
+    : (query ? '没有匹配的角色' : '');
+
   for (const it of state.items) {
     const s = it.summary ?? {};
     const initial = (it.name || '?').slice(0, 1);
-    const thumb = el('div', { class: 'thumb' });
+    const fallback = el('div', { class: 'cover initials', text: initial });
+    let media = fallback;
     if (it.avatarUrl) {
-      const img = el('img', { src: it.avatarUrl, alt: '', loading: 'lazy' });
-      img.addEventListener('error', () => { img.remove(); thumb.textContent = initial; });
-      thumb.append(img);
-    } else {
-      thumb.textContent = initial;
+      media = el('img', { class: 'cover', src: it.avatarUrl, alt: '', loading: 'lazy' });
+      media.addEventListener('error', () => media.replaceWith(fallback));
     }
-
-    grid.append(el('article', {
-      class: 'card',
-      tabindex: '0',
-      dataset: { cardId: it.id },
-      onclick: () => openCard(it.id),
-      onkeydown: (e) => { if (e.key === 'Enter') openCard(it.id); },
-    },
-    thumb,
-    el('div', { class: 'meta' },
-      el('div', { class: 'name', text: it.name }),
-      el('div', { class: 'tags' }, (s.tags ?? []).slice(0, 3).map((t) => el('span', { class: 'tag', text: t }))),
-      el('div', { class: 'stat', text: `${s.chars ?? 0} 字 · ${(s.greetingCount ?? 0) + 1} 个开场白 · ${it.chatCount ?? 0} 会话` })),
-    ));
+    grid.append(el('article', { class: 'shelf-card', dataset: { cardId: it.id } },
+      media,
+      el('h3', {}, el('a', { class: 'card-link', href: `#/c/${encodeURIComponent(it.id)}`, text: it.name })),
+      el('p', { text: s.excerpt || '（没有简介）' }),
+      el('footer', {},
+        el('span', { text: `${s.chars ?? 0} 字` }),
+        el('span', { text: `${it.chatCount ?? 0} 会话` }))));
   }
 }
 
@@ -153,77 +260,156 @@ async function loadList() {
   const qs = state.q ? `?q=${encodeURIComponent(state.q)}` : '';
   const data = await api(`/api/characters${qs}`);
   state.items = data.items ?? [];
-  renderGrid();
+  state.listLoaded = true;
+  renderRail();
+  renderShelf();
 }
 
-// ---------------------------------------------------------------- 详情抽屉
+/** 深链直接进对话/编辑器时，左栏还没数据 —— 补一次，否则侧栏是空的。 */
+async function ensureList() {
+  if (!state.listLoaded) await loadList();
+}
+
+async function showHome() {
+  state.openId = null;
+  state.chatId = null;
+  state.chat = null;
+  showView('home', 'caveduck');
+  await loadList();
+  await renderRecent();
+}
+
+/** 「接着上次」：最近聊过的几个会话，点一下直接回去。空会话不算。 */
+async function renderRecent() {
+  const box = $('#recent');
+  const list = $('#recent-list');
+  const data = await api('/api/chats').catch(() => ({ items: [] }));
+  const items = (data.items ?? [])
+    .filter((c) => (c.messageCount ?? 0) > 0)
+    .sort((a, b) => (b.lastMessageAt ?? b.updatedAt ?? 0) - (a.lastMessageAt ?? a.updatedAt ?? 0))
+    .slice(0, 4);
+  if (!items.length) { box.hidden = true; return; }
+  box.hidden = false;
+  const nameOf = (id) => state.items.find((i) => i.id === id)?.name ?? '角色';
+  list.replaceChildren(...items.map((c) => el('button', {
+    class: 'recent-card',
+    type: 'button',
+    onclick: () => { location.hash = `#/chat/${encodeURIComponent(c.id)}`; },
+  },
+  el('span', { class: 'recent-name', text: nameOf(c.characterId) }),
+  el('span', { class: 'recent-title', text: c.title || '未命名会话' }),
+  el('span', { class: 'recent-meta', text: `${c.messageCount} 条${c.lastMessageAt ? ` · ${fmtDay(c.lastMessageAt)}` : ''}` }))));
+}
+
+// ---------------------------------------------------------------- 角色页
 async function openCard(id) {
   state.openId = id;
-  drawer.hidden = false;
-  drawerBody.replaceChildren(el('p', { class: 'dim', text: '载入中…' }));
+  state.chatId = null;
+  state.chat = null;
+  renderRail();
   try {
-    const [d, chatList] = await Promise.all([
+    const [d, chatList, editorPayload] = await Promise.all([
       api(`/api/characters/${encodeURIComponent(id)}`),
       api(`/api/chats?characterId=${encodeURIComponent(id)}`),
+      api(`/api/characters/${encodeURIComponent(id)}/editor`),
     ]);
-    renderDetail(d, chatList.items ?? []);
+    renderCard(d, chatList.items ?? [], editorPayload);
+    showView('card', d.name);
   } catch (err) {
-    drawerBody.replaceChildren(el('p', { class: 'notice warn', text: err.message }));
+    say(err.message, true);
+    location.hash = '#/';
   }
 }
 
-function renderDetail(d, sessions = []) {
-  const s = d.summary;
-  const sections = Object.entries(s.sections).filter(([, n]) => n > 0);
+function renderCard(d, sessions, editorPayload) {
+  const s = d.summary ?? {};
 
-  const actions = el('div', { class: 'row' },
-    ...['png', 'charx', 'json'].map((fmt) => el('a', {
-      class: 'btn small',
-      href: `/api/characters/${encodeURIComponent(d.id)}/export?format=${fmt}`,
-      download: '',
-      text: `导出 ${fmt.toUpperCase()}`,
-    })),
-    el('button', { class: 'btn small', text: '复制', onclick: () => duplicate(d.id) }),
-    el('button', { class: 'btn small danger', text: '删除', onclick: () => removeCard(d.id, d.name) }),
-  );
-
-  const sessionList = el('div', { class: 'sessions' },
-    sessions.length
-      ? sessions.map((c) => el('button', {
-        class: 'session',
-        onclick: () => { location.hash = `#/chat/${c.id}`; drawer.hidden = true; },
-      },
-      el('span', { class: 'session-title', text: c.title }),
-      el('span', { class: 'dim', text: `${c.messageCount} 条` })))
-      : el('p', { class: 'dim', text: '还没有会话。' }));
-
-  const notices = [];
-  if (d.check?.warnings?.length) {
-    notices.push(el('div', { class: 'notice warn' },
-      '校验提示：', el('br'),
-      d.check.warnings.map((w) => el('div', { text: `· ${w}` }))));
+  // 立绘
+  const portrait = $('#card-portrait');
+  portrait.replaceChildren();
+  if (d.avatarUrl) {
+    const img = el('img', { src: d.avatarUrl, alt: '' });
+    img.addEventListener('error', () => { portrait.textContent = (d.name || '?').slice(0, 1); });
+    portrait.append(img);
+  } else {
+    portrait.textContent = (d.name || '?').slice(0, 1);
   }
 
-  drawerBody.replaceChildren(
-    el('h2', { text: d.name }),
-    el('div', { class: 'id', text: d.id }),
-    el('div', { class: 'tags', style: 'margin-top:10px' },
-      [s.spec, ...(s.tags ?? [])].filter(Boolean).map((t) => el('span', { class: 'tag', text: t }))),
-    el('div', { class: 'excerpt', text: s.excerpt || '（没有 description）' }),
-    el('div', { class: 'row' },
-      el('button', { class: 'btn primary', text: '开始对话', onclick: () => startChat(d.id) }),
-      el('button', { class: 'btn', text: '编辑', onclick: () => { drawer.hidden = true; location.hash = `#/edit/${d.id}`; } }),
-      el('span', { class: 'tag', text: `${s.chars} 字` }),
-      el('span', { class: 'tag', text: `${s.greetingCount + 1} 个开场白` }),
-      el('span', { class: 'tag', text: `${s.bookEntries} 条世界书` }),
-      el('span', { class: 'tag', text: d.avatarUrl ? '有立绘' : '无立绘' })),
-    el('h4', { text: '会话' }),
-    sessionList,
-    actions,
-    ...notices,
-    el('div', { class: 'sections' },
-      sections.map(([k, n]) => el('div', {}, el('span', { text: k }), el('span', { text: `${n} 字` })))),
+  $('#card-eyebrow').textContent = s.spec ? `角色卡 · ${s.spec}` : '角色卡';
+  $('#card-name').textContent = d.name;
+  $('#card-tags').replaceChildren(
+    ...[...(s.tags ?? []), ...(s.creator ? [`by ${s.creator}`] : [])]
+      .slice(0, 8).map((t) => el('span', { class: 'chip', text: t })),
   );
+  $('#card-excerpt').textContent = s.excerpt || '（这张卡没有写 description）';
+
+  const exportLink = (fmt, label) => el('a', {
+    class: 'btn small', href: `/api/characters/${encodeURIComponent(d.id)}/export?format=${fmt}`, download: '', text: label,
+  });
+  $('#card-actions').replaceChildren(
+    el('button', {
+      class: 'btn primary', type: 'button', text: '开始对话', onclick: () => startChat(d.id),
+    }),
+    el('button', {
+      class: 'btn', type: 'button', text: '编辑角色卡', onclick: () => { location.hash = `#/edit/${encodeURIComponent(d.id)}`; },
+    }),
+    el('span', { class: 'spacer' }),
+    exportLink('png', 'PNG'),
+    exportLink('charx', 'CHARX'),
+    exportLink('json', 'JSON'),
+    el('button', {
+      class: 'btn small ghost', type: 'button', text: '复制', onclick: () => duplicate(d.id),
+    }),
+    el('button', {
+      class: 'btn small danger', type: 'button', text: '删除', onclick: () => removeCard(d.id, d.name),
+    }),
+  );
+
+  // 校验提示
+  const notices = $('#card-notices');
+  notices.replaceChildren();
+  if (d.check?.errors?.length) {
+    notices.append(el('div', { class: 'notice', text: `校验错误：\n${d.check.errors.join('\n')}` }));
+  }
+  if (d.check?.warnings?.length) {
+    notices.append(el('div', { class: 'notice warn', text: `校验提示：\n${d.check.warnings.map((w) => `· ${w}`).join('\n')}` }));
+  }
+
+  // 会话
+  $('#card-sessions').replaceChildren(...(sessions.length
+    ? sessions.map((c) => el('button', {
+      class: 'session',
+      type: 'button',
+      onclick: () => { location.hash = `#/chat/${encodeURIComponent(c.id)}`; },
+    },
+    el('span', { class: 't', text: c.title || '未命名会话' }),
+    el('span', { class: 'n', text: `${c.messageCount ?? 0} 条${c.lastMessageAt ? ` · ${fmtDay(c.lastMessageAt)}` : ''}` })))
+    : [el('p', { class: 'dim small', text: '还没有会话，点「开新会话」写第一句。' })]));
+
+  $('#card-new-chat').onclick = () => startChat(d.id);
+
+  // 档案：只列已填的 12 段，全是空的就一句话说清楚（一屏「未填」不好看也没信息）
+  $('#card-stats').textContent = `${s.chars ?? 0} 字 · ${(s.greetingCount ?? 0) + 1} 开场白 · ${s.bookEntries ?? 0} 世界书`;
+  const stats = editorPayload?.stats ?? [];
+  const filled = stats.filter((st) => st.filled);
+  const rows = filled.map((st) => el('div', { style: 'display:contents' },
+    el('dt', { text: st.label }),
+    el('dd', { text: `${st.chars} 字` })));
+  if (!stats.length) {
+    rows.push(el('dt', { class: 'none', text: '这张卡没有 12 段结构（老卡只填了大口袋字段）。' }));
+  } else if (!filled.length) {
+    rows.push(el('dt', { class: 'none', text: '12 段还空着 —— 点「编辑角色卡」填，填了才会进提示词。' }));
+  } else if (filled.length < stats.length) {
+    rows.push(el('dt', { class: 'none', text: `还有 ${stats.length - filled.length} 段未填` }));
+  }
+  $('#card-sections').replaceChildren(...rows);
+}
+
+function fmtDay(ts) {
+  const d = new Date(ts);
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  return sameDay ? fmtTime(ts) : `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
 async function duplicate(id) {
@@ -238,10 +424,8 @@ async function removeCard(id, name) {
   if (!confirm(`删除「${name}」？它的会话和消息会一起删掉。`)) return;
   try {
     await api(`/api/characters/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    drawer.hidden = true;
-    state.openId = null;
-    await loadList();
     say('已删除');
+    location.hash = '#/';
   } catch (err) { say(err.message, true); }
 }
 
@@ -252,12 +436,11 @@ async function startChat(characterId) {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ characterId }),
     });
-    // 让卡片缩略图和对话页头像共享一个 view-transition-name：点进去时是「同一张图长大」
+    // 让角色页立绘和对话页头像共享一个 view-transition-name：点进去时是「同一张图长大」
     state.heroCardId = characterId;
-    const thumb = document.querySelector(`.card[data-card-id="${characterId}"] .thumb`);
+    const thumb = $('#card-portrait img');
     if (thumb) thumb.style.viewTransitionName = 'hero';
-    drawer.hidden = true;
-    location.hash = `#/chat/${chat.id}`;
+    location.hash = `#/chat/${encodeURIComponent(chat.id)}`;
   } catch (err) { say(err.message, true); }
 }
 
@@ -282,263 +465,41 @@ async function importFiles(files) {
   await loadList();
 }
 
-// ---------------------------------------------------------------- 对话视图
-function showList() {
-  state.chatId = null;
-  state.chat = null;
-  viewChat.hidden = true;
-  const ev = $('#view-editor');
-  if (ev) ev.hidden = true;
-  viewList.hidden = false;
-  document.body.classList.remove('in-chat', 'in-editor');
-  document.title = 'caveduck';
-  loadList().catch((err) => say(err.message, true));
-}
-
-// ---------------------------------------------------------------- 卡编辑器（M5）
-const editor = {
-  id: null, payload: null, active: 'basic', dirty: false, draft: null,
-};
-
-function markDirty() {
-  editor.dirty = true;
-  const tag = $('#editor-dirty');
-  if (tag) tag.hidden = false;
-}
-
-async function openEditor(cardId) {
-  const payload = await api(`/api/characters/${encodeURIComponent(cardId)}/editor`);
-  editor.id = cardId;
-  editor.payload = payload;
-  editor.active = 'basic';
-  editor.dirty = false;
-  editor.draft = {
-    sections: structuredClone(payload.sections),
-    fields: { ...payload.fields },
-    widget: {
-      template: payload.widget?.template ?? '',
-      stateVars: [...(payload.widget?.state_vars ?? [])],
-      labels: { ...(payload.widget?.labels ?? {}) },
-      varDoc: { ...(payload.widget?.var_doc ?? {}) },
-    },
-  };
-  viewList.hidden = true;
-  viewChat.hidden = true;
-  $('#view-editor').hidden = false;
-  document.body.classList.add('in-editor');
-  document.body.classList.remove('in-chat');
-  document.title = `编辑 · ${payload.name}`;
-  $('#editor-title').textContent = payload.name || '未命名';
-  renderEditor();
-}
-
-function editorNavItems() {
-  const items = [{ key: 'fields', label: '基础字段', hint: '大口袋' }];
-  for (const def of editor.payload.defs) items.push({ key: def.key, label: def.label });
-  items.push({ key: 'widget', label: '状态栏', hint: 'widget' });
-  return items;
-}
-
-function renderEditor() {
-  const nav = $('#editor-nav');
-  nav.replaceChildren(...editorNavItems().map((item) => el('button', {
-    type: 'button',
-    'aria-current': item.key === editor.active ? 'true' : 'false',
-    onclick: () => { editor.active = item.key; renderEditor(); },
-  },
-  el('span', { text: item.label }),
-  el('span', { class: 'count', text: editorCount(item.key) }))));
-
-  const pane = $('#editor-pane');
-  pane.replaceChildren();
-  if (editor.active === 'fields') renderFieldsPane(pane);
-  else if (editor.active === 'widget') renderWidgetPane(pane);
-  else renderSectionPane(pane, editor.active);
-
-  $('#editor-dirty').hidden = !editor.dirty;
-  $('#editor-sub').textContent = `${editor.payload.stats.filter((s) => s.filled).length}/12 段已填 · 保存后才进提示词`;
-}
-
-function editorCount(key) {
-  if (key === 'fields') {
-    const n = Object.values(editor.draft.fields).join('').length;
-    return n ? `${n}字` : '';
-  }
-  if (key === 'widget') return editor.draft.widget.template ? '已启用' : '未启用';
-  const stat = editor.payload.stats.find((s) => s.key === key);
-  return stat?.filled ? `${stat.chars}字` : '';
-}
-
-function textField(labelText, value, rows, onInput) {
-  const ta = el('textarea', { rows: String(rows ?? 4), class: 'mono' });
-  ta.value = value ?? '';
-  ta.addEventListener('input', () => onInput(ta.value));
-  return el('label', { class: 'field' }, el('span', { text: labelText }), ta);
-}
-
-function renderSectionPane(pane, key) {
-  const def = editor.payload.defs.find((d) => d.key === key);
-  if (!def) return;
-  pane.append(
-    el('h3', { text: def.label }),
-    el('p', { class: 'hint', text: '这些段落会按顺序进「角色」段；留空即不出现。' }),
-    ...def.fields.map((f) => textField(
-      f.hint ? `${f.label} · ${f.hint}` : f.label,
-      editor.draft.sections[key]?.[f.key],
-      f.rows ?? 4,
-      (v) => { editor.draft.sections[key][f.key] = v; markDirty(); },
-    )),
-  );
-}
-
-function renderFieldsPane(pane) {
-  const labels = {
-    description: '设定（description）',
-    personality: '性格（personality）',
-    scenario: '当前场景（scenario）',
-    first_mes: '开场白（first_mes）',
-    mes_example: '示例对话（mes_example）',
-  };
-  pane.append(
-    el('h3', { text: '基础字段' }),
-    el('p', { class: 'hint', text: '这些是 chara_card_v3 的主字段，SillyTavern 直接读它们。' }),
-    ...Object.entries(labels).map(([k, label]) => textField(
-      label, editor.draft.fields[k], k === 'mes_example' ? 6 : 4,
-      (v) => { editor.draft.fields[k] = v; markDirty(); },
-    )),
-  );
-}
-
-function linesOf(list) { return list.join('\n'); }
-function parseLines(text) {
-  return String(text ?? '').split('\n').map((s) => s.trim()).filter(Boolean);
-}
-function parseKv(text) {
-  const out = {};
-  for (const line of parseLines(text)) {
-    const i = line.indexOf('=');
-    if (i <= 0) continue;
-    out[line.slice(0, i).trim()] = line.slice(i + 1).trim();
-  }
-  return out;
-}
-
-function renderWidgetPane(pane) {
-  const w = editor.draft.widget;
-  const template = el('textarea', { rows: '8', class: 'mono' });
-  template.value = w.template ?? '';
-  template.addEventListener('input', () => { w.template = template.value; markDirty(); });
-
-  const vars = el('textarea', { rows: '5', class: 'mono' });
-  vars.value = linesOf(w.stateVars ?? []);
-  vars.addEventListener('input', () => {
-    w.stateVars = parseLines(vars.value).filter((v) => !v.startsWith('txt_'));
-    markDirty();
-  });
-
-  const labels = el('textarea', { rows: '4', class: 'mono' });
-  labels.value = Object.entries(w.labels ?? {}).map(([k, v]) => `${k}=${v}`).join('\n');
-  labels.addEventListener('input', () => { w.labels = parseKv(labels.value); markDirty(); });
-
-  const doc = el('textarea', { rows: '4', class: 'mono' });
-  doc.value = Object.entries(w.varDoc ?? {}).map(([k, v]) => `${k}=${v}`).join('\n');
-  doc.addEventListener('input', () => { w.varDoc = parseKv(doc.value); markDirty(); });
-
-  const output = el('pre', { class: 'mono preview', text: '' });
-  const preview = () => {
-    const merged = { ...(editor.payload.sections ? {} : {}), ...{} };
-    output.textContent = renderWidgetHtml(
-      { template: w.template, labels: w.labels, entryLabels: {} },
-      { TIME: '20:05', DATE: '11月4日', MEMO: '示例备忘录', AFF_A: 42 },
-    ) || '（模板为空：状态栏不启用）';
-  };
-  template.addEventListener('input', preview);
-  labels.addEventListener('input', preview);
-  preview();
-
-  pane.append(
-    el('h3', { text: '状态栏' }),
-    el('p', { class: 'hint', text: '模板是作者 HTML，模型只填变量；{{txt_*}} 用下面的文案，{{VAR}} 用模型给的值。留空模板即关闭状态栏。' }),
-    el('label', { class: 'field' }, el('span', { text: '模板（HTML）' }), template),
-    el('label', { class: 'field' }, el('span', { text: '字段表（一行一个，模型可填）' }), vars),
-    el('label', { class: 'field' }, el('span', { text: '文案（txt_xxx=文字）' }), labels),
-    el('label', { class: 'field' }, el('span', { text: '字段说明（VAR=说明）' }), doc),
-    el('h3', { text: '预览（示例值）' }), output,
-  );
-}
-
-async function saveEditor() {
-  if (!editor.id) return;
-  const id = encodeURIComponent(editor.id);
-  try {
-    if (editor.active === 'fields') {
-      editor.payload = await api(`/api/characters/${id}/fields`, {
-        method: 'PATCH', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ fields: editor.draft.fields }),
-      });
-    } else if (editor.active === 'widget') {
-      editor.payload = await api(`/api/characters/${id}/widget`, {
-        method: 'PATCH', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          widget: {
-            template: editor.draft.widget.template,
-            stateVars: editor.draft.widget.stateVars,
-            labels: editor.draft.widget.labels,
-            varDoc: editor.draft.widget.varDoc,
-          },
-        }),
-      });
-    } else {
-      editor.payload = await api(`/api/characters/${id}/sections`, {
-        method: 'PATCH', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ sections: { [editor.active]: editor.draft.sections[editor.active] } }),
-      });
-    }
-    editor.dirty = false;
-    renderEditor();
-    say('已保存');
-  } catch (err) { say(err.message, true); }
-}
-
+// ---------------------------------------------------------------- 对话
 async function showChat(chatId) {
   state.chatId = chatId;
-  viewList.hidden = true;
-  const ev = $('#view-editor');
-  if (ev) ev.hidden = true;
-  viewChat.hidden = false;
-  document.body.classList.add('in-chat');
-  document.body.classList.remove('in-editor');
+  state.openId = null;
+  showView('chat', '对话');
   messagesEl.replaceChildren(el('p', { class: 'dim', text: '载入中…' }));
   try {
     const chat = await api(`/api/chats/${encodeURIComponent(chatId)}`);
     state.chat = chat;
-    document.title = `${chat.characterName} · caveduck`;
+    state.openId = chat.characterId ?? null;
+    renderRail();
+    showView('chat', chat.characterName || '对话');
     $('#chat-character').textContent = chat.characterName;
     paintAvatar(chat);
     renderMessages(chat.messages ?? []);
     paintWidget(chat.state);
     updateMeta(chat);
     syncSendState();
-    inputEl.focus();
+    if (!window.matchMedia('(max-width: 900px)').matches) inputEl.focus();
   } catch (err) {
-    messagesEl.replaceChildren(el('p', { class: 'notice warn', text: err.message }));
+    messagesEl.replaceChildren(el('p', { class: 'notice', text: err.message }));
   }
 }
 
-/** 对话页头像：有立绘用立绘，没有就用名字首字；参与卡→对话的共享元素过渡。 */
+/** 对话页头像：有立绘用立绘，没有就用名字首字；参与角色页 → 对话的共享元素过渡。 */
 function paintAvatar(chat) {
   const box = $('#chat-avatar');
   if (!box) return;
   box.replaceChildren();
   if (chat?.avatarUrl) {
-    const img = el('img', { src: chat.avatarUrl, alt: '', style: 'inline-size:100%;block-size:100%;object-fit:cover;border-radius:50%' });
-    box.append(img);
+    box.append(el('img', { src: chat.avatarUrl, alt: '' }));
   } else {
     box.textContent = (chat?.characterName || '?').slice(0, 1);
   }
-  if (state.heroCardId && state.heroCardId === chat?.characterId) {
-    box.style.viewTransitionName = 'hero';
-  }
+  if (state.heroCardId && state.heroCardId === chat?.characterId) box.style.viewTransitionName = 'hero';
 }
 
 function updateMeta(chat) {
@@ -549,41 +510,28 @@ function updateMeta(chat) {
   $('#chat-meta').textContent = bits.join(' · ');
 }
 
-function bubble(m, { streaming = false, last = false } = {}) {
+function bubble(m, { last = false } = {}) {
   const role = m.role === 'user' ? 'user' : 'assistant';
-  const body = m.body || m.raw || '';
-  const node = el('div', { class: `msg ${role}${streaming ? ' streaming' : ''}`, dataset: { id: m.id ?? '' } },
-    el('div', { class: 'bubble', text: body || (streaming ? '' : '（空）') }),
-    el('div', { class: 'stamp', text: m.createdAt ? fmtTime(m.createdAt) : (streaming ? '生成中…' : '') }));
+  // 模型爱在结尾堆空行；只在显示时去掉，落库的原文不动
+  const body = String(m.body || m.raw || '').replace(/\s+$/, '');
+  const node = el('div', { class: `msg ${role}`, dataset: { id: m.id ?? '' } },
+    el('div', { class: 'who', text: role === 'assistant' ? (state.chat?.characterName ?? '角色') : '你' }),
+    el('div', { class: 'bubble', text: body || '（空）' }));
 
-  if (!streaming && m.id) {
+  if (m.id) {
     const actions = [];
     if (role === 'assistant') {
-      actions.push(el('button', {
-        class: 'link-btn', type: 'button', text: '重生成',
-        onclick: () => regenerate(m.id),
-      }));
-      if (last) {
-        actions.push(el('button', {
-          class: 'link-btn', type: 'button', text: '续写',
-          onclick: () => continueReply(),
-        }));
-      }
+      actions.push(el('button', { class: 'link-btn', type: 'button', text: '重生成', onclick: () => regenerate(m.id) }));
+      if (last) actions.push(el('button', { class: 'link-btn', type: 'button', text: '续写', onclick: () => continueReply() }));
     } else {
-      actions.push(el('button', {
-        class: 'link-btn', type: 'button', text: '编辑',
-        onclick: () => startEdit(node, m),
-      }));
-      actions.push(el('button', {
-        class: 'link-btn', type: 'button', text: '从这重来',
-        onclick: () => regenerate(m.id, { fromUser: true }),
-      }));
+      actions.push(el('button', { class: 'link-btn', type: 'button', text: '编辑', onclick: () => startEdit(node, m) }));
+      actions.push(el('button', { class: 'link-btn', type: 'button', text: '从这重来', onclick: () => regenerate(m.id, { fromUser: true }) }));
     }
-    actions.push(el('button', {
-      class: 'link-btn', type: 'button', text: '复制',
-      onclick: () => copyText(body),
-    }));
-    node.append(el('div', { class: 'msg-actions' }, actions));
+    actions.push(el('button', { class: 'link-btn', type: 'button', text: '复制', onclick: () => copyText(body) }));
+    // 悬浮操作放在气泡外侧的空白里：绝对定位，不占高度，鼠标经过才出现
+    node.append(el('div', { class: 'msg-foot' },
+      el('span', { class: 'stamp', text: m.createdAt ? fmtTime(m.createdAt) : '' }),
+      ...actions));
   }
   return node;
 }
@@ -599,8 +547,8 @@ function renderMessages(list) {
   messagesEl.replaceChildren();
   if (!list.length) {
     messagesEl.append(el('div', { class: 'chat-hint' },
-      el('p', { text: '这是新会话。' }),
-      el('p', { class: 'dim', text: '开场白、场景和角色设定已经在提示词里了；直接说第一句话，或者先点「模型」配好 API。' })));
+      el('p', { class: 'big', text: '这是新会话。' }),
+      el('p', { text: '开场白、场景和角色设定已经在提示词里了。直接说第一句话就行；还没配模型的话，点右上角「模型」。' })));
   }
   list.forEach((m, i) => messagesEl.append(bubble(m, { last: i === list.length - 1 && m.role === 'assistant' })));
   scrollToBottom(true);
@@ -679,28 +627,54 @@ function streamSend(chatId, content, onEvent) {
   return streamRequest(`/api/chats/${encodeURIComponent(chatId)}/messages`, { content }, onEvent);
 }
 
+/** 挂一个「正在生成」的助手气泡（可带思考块）。返回 { node, bubble }。 */
+function mountAssistantTurn() {
+  const bubble = el('div', { class: 'bubble', text: '' });
+  const node = el('div', { class: 'msg assistant streaming' },
+    el('div', { class: 'who', text: state.chat?.characterName ?? '角色' }),
+    bubble);
+  messagesEl.append(node);
+  return { node, bubble };
+}
+
+/**
+ * 推理模型的思考增量。看不见的等待最难受：deepseek-flash / reasoner 这类模型
+ * 正文开始前可能先想好几秒，把 reasoning 摊开显示，界面才不会像卡死。
+ */
+function appendReasoning(turn, text) {
+  let box = turn.node.querySelector('.thinking');
+  if (!box) {
+    const pre = el('pre');
+    box = el('details', { class: 'thinking', open: '' }, el('summary', { text: '思考中…' }), pre);
+    box._pre = pre;
+    turn.node.insertBefore(box, turn.bubble);
+  }
+  box._pre.textContent += text;
+  box.querySelector('summary').textContent = `思考过程 · ${box._pre.textContent.length} 字`;
+}
+
 /** 重生成 / 从某条用户消息重来。fromUser 时先用仅用户消息的位置当锚点。 */
 async function regenerate(messageId, { fromUser = false } = {}) {
   if (state.streaming || !state.chatId) return;
   setStreaming(true);
   let failed = null;
-  let streamNode = null;
+  let turn = null;
   let text = '';
 
   try {
     await streamRequest(`/api/chats/${encodeURIComponent(state.chatId)}/regenerate`, { messageId }, (type, ev) => {
       if (type === 'rolled-back') {
-        messagesEl.querySelectorAll('.msg[data-id]').forEach((n) => {
+        $$('.msg[data-id]', messagesEl).forEach((n) => {
           if (Number(n.dataset.id) >= ev.removedFrom) n.remove();
         });
+      } else if (type === 'reasoning') {
+        if (!turn) turn = mountAssistantTurn();
+        appendReasoning(turn, ev.text);
+        scrollToBottom();
       } else if (type === 'delta') {
-        if (!streamNode) {
-          const node = el('div', { class: 'msg assistant streaming' }, el('div', { class: 'bubble', text: '' }));
-          streamNode = node.querySelector('.bubble');
-          messagesEl.append(node);
-        }
+        if (!turn) turn = mountAssistantTurn();
         text += ev.text;
-        streamNode.textContent = text;
+        turn.bubble.textContent = text;
         scrollToBottom();
       } else if (type === 'error') {
         failed = ev.message;
@@ -711,7 +685,7 @@ async function regenerate(messageId, { fromUser = false } = {}) {
   } finally {
     state.controller = null;
     setStreaming(false);
-    if (failed) messagesEl.append(el('div', { class: 'notice warn', text: `出错了：${failed}` }));
+    if (failed) messagesEl.append(el('div', { class: 'notice', text: `出错了：${failed}` }));
     await refreshChat();
   }
 }
@@ -719,7 +693,7 @@ async function regenerate(messageId, { fromUser = false } = {}) {
 /** 续写：把增量接在最后一条助手气泡后面。 */
 async function continueReply() {
   if (state.streaming || !state.chatId) return;
-  const nodes = [...messagesEl.querySelectorAll('.msg.assistant')];
+  const nodes = $$('.msg.assistant', messagesEl);
   const target = nodes.at(-1);
   const targetBubble = target?.querySelector('.bubble');
   const baseText = targetBubble?.textContent ?? '';
@@ -744,7 +718,7 @@ async function continueReply() {
     state.controller = null;
     target?.classList.remove('streaming');
     setStreaming(false);
-    if (failed) messagesEl.append(el('div', { class: 'notice warn', text: `出错了：${failed}` }));
+    if (failed) messagesEl.append(el('div', { class: 'notice', text: `出错了：${failed}` }));
     await refreshChat();
   }
 }
@@ -800,18 +774,18 @@ async function send() {
   const content = inputEl.value.trim();
   if (!content || state.streaming || !state.chatId) return;
   inputEl.value = '';
-  inputEl.style.height = '';
+  syncSendState();
   setStreaming(true);
-  messagesEl.querySelectorAll('.chat-hint').forEach((n) => n.remove());
+  $$('.chat-hint', messagesEl).forEach((n) => n.remove());
 
   const placeholder = el('div', { class: 'msg user' },
-    el('div', { class: 'bubble', text: content }),
-    el('div', { class: 'stamp', text: fmtTime(Date.now()) }));
-  messagesEl.append(placeholder, el('div', { class: 'chat-hint', id: 'thinking' }, el('p', { class: 'dim', text: '…' })));
+    el('div', { class: 'who', text: '你' }),
+    el('div', { class: 'bubble', text: content }));
+  const waiting = el('div', { class: 'chat-hint', id: 'thinking' }, el('p', { class: 'dim', text: '…' }));
+  messagesEl.append(placeholder, waiting);
   scrollToBottom(true);
 
-  let streamBubble = null;
-  let streamNode = null;
+  let turn = null;
   let text = '';
   let failed = null;
 
@@ -819,34 +793,24 @@ async function send() {
     await streamSend(state.chatId, content, (type, ev) => {
       if (type === 'user' && ev.message) {
         placeholder.dataset.id = ev.message.id;
-        placeholder.replaceChildren(el('div', { class: 'bubble', text: ev.message.body }));
+        placeholder.append(el('div', { class: 'stamp', text: fmtTime(ev.message.createdAt) }));
       } else if (type === 'prompt') {
         renderPromptReport(ev.report);
         $('#thinking')?.remove();
+      } else if (type === 'reasoning') {
+        if (!turn) { $('#thinking')?.remove(); turn = mountAssistantTurn(); }
+        appendReasoning(turn, ev.text);
+        scrollToBottom();
       } else if (type === 'delta') {
-        if (!streamBubble) {
-          streamBubble = el('div', { class: 'msg assistant streaming' }, el('div', { class: 'bubble', text: '' }));
-          streamNode = streamBubble.querySelector('.bubble');
-          messagesEl.append(streamBubble);
-        }
+        if (!turn) { $('#thinking')?.remove(); turn = mountAssistantTurn(); }
         text += ev.text;
-        streamNode.textContent = text;
+        turn.bubble.textContent = text;
         scrollToBottom();
       } else if (type === 'error') {
         failed = ev.message;
       } else if (type === 'state') {
         paintWidget(ev.state);
-        if (ev.dropped?.length) {
-          console.warn('状态字段被丢弃：', ev.dropped);
-        }
-      } else if (type === 'message') {
-        if (streamBubble && ev.message) {
-          streamBubble.classList.remove('streaming');
-          streamNode.textContent = ev.message.body;
-          streamBubble.append(el('div', { class: 'stamp', text: fmtTime(ev.message.createdAt) }));
-        } else if (ev.message && !streamBubble) {
-          messagesEl.append(bubble(ev.message));
-        }
+        if (ev.dropped?.length) console.warn('状态字段被丢弃：', ev.dropped);
       }
     });
   } catch (err) {
@@ -855,21 +819,37 @@ async function send() {
     state.controller = null;
     $('#thinking')?.remove();
     setStreaming(false);
-    if (failed) {
-      messagesEl.append(el('div', { class: 'notice warn', text: `出错了：${failed}` }));
-    }
+    if (failed) messagesEl.append(el('div', { class: 'notice', text: `出错了：${failed}` }));
     await refreshChat();
     scrollToBottom();
   }
 }
 
+/** 预算条 + 明细：把「哪一段吃了多少 token」画成一条比例尺，比一堆数字直观。 */
 function renderPromptReport(report) {
   if (!report) return;
+  const pill = $('#prompt-pill');
+  if (pill) {
+    pill.hidden = false;
+    pill.textContent = `${report.used} / ${report.budget} tok`;
+  }
+
+  const bar = $('#prompt-bar');
+  if (bar) {
+    const segments = (report.segments ?? []).filter((s) => s.tokens > 0);
+    const total = Math.max(1, segments.reduce((a, s) => a + s.tokens, 0));
+    bar.replaceChildren(...segments.map((s) => el('span', {
+      dataset: { kept: s.kept ? '1' : '0' },
+      style: `flex:${(s.tokens / total).toFixed(4)} 0 0`,
+      title: `${s.key} · ${s.tokens} tok · ${s.reason ?? ''}`,
+    })));
+  }
+
   const lines = [
     `预算 ${report.budget} tok · 估算 ${report.used} · 剩余 ${report.remaining}`,
     `历史 ${report.historyKept}/${report.historyTotal} 条`,
     '',
-    ...report.segments.map((s) => `${s.kept ? '✔' : '✘'} ${s.key.padEnd(14)} ${String(s.tokens).padStart(6)} tok  ${s.reason}`),
+    ...(report.segments ?? []).map((s) => `${s.kept ? '✔' : '✘'} ${String(s.key).padEnd(14)} ${String(s.tokens).padStart(6)} tok  ${s.reason ?? ''}`),
   ];
   if (report.dropped?.length) lines.push('', `因预算被丢：${report.dropped.join(', ')}`);
   $('#prompt-report').textContent = lines.join('\n');
@@ -950,16 +930,12 @@ function renderMemory(panel) {
 
   box.replaceChildren(...items.map((it) => el('div', { class: `mem-item${it.pinned ? ' pinned' : ''}` },
     el('span', { class: 'mem-kind', text: MEMORY_KIND_LABEL[it.kind] ?? it.kind }),
-    el('span', { class: 'mem-text', text: it.content }),
+    el('span', { class: 'mem-text', text: it.content, title: it.content }),
     el('button', {
-      class: 'btn small',
-      text: it.pinned ? '取消钉' : '钉住',
-      onclick: () => toggleMemory(it),
+      class: 'btn tiny', type: 'button', text: it.pinned ? '取消钉' : '钉住', onclick: () => toggleMemory(it),
     }),
     el('button', {
-      class: 'btn small danger',
-      text: '删除',
-      onclick: () => removeMemory(it),
+      class: 'btn tiny danger-ghost', type: 'button', text: '删除', onclick: () => removeMemory(it),
     }))));
 }
 
@@ -1022,97 +998,482 @@ async function removeMemory(item) {
   } catch (err) { say(err.message, true); }
 }
 
+// ---------------------------------------------------------------- 卡编辑器
+const editor = {
+  id: null, payload: null, active: 'basic', dirty: false, draft: null,
+};
+
+function markDirty() {
+  editor.dirty = true;
+  const tag = $('#editor-dirty');
+  if (tag) tag.hidden = false;
+  const save = $('#editor-save');
+  if (save) save.disabled = false;
+}
+
+async function openEditor(cardId) {
+  const payload = await api(`/api/characters/${encodeURIComponent(cardId)}/editor`);
+  editor.id = cardId;
+  editor.payload = payload;
+  editor.active = 'basic';
+  editor.dirty = false;
+  editor.draft = {
+    sections: structuredClone(payload.sections),
+    fields: { ...payload.fields },
+    widget: {
+      template: payload.widget?.template ?? '',
+      stateVars: [...(payload.widget?.state_vars ?? [])],
+      labels: { ...(payload.widget?.labels ?? {}) },
+      varDoc: { ...(payload.widget?.var_doc ?? {}) },
+    },
+  };
+  state.openId = cardId;
+  renderRail();
+  showView('editor', `编辑 · ${payload.name}`);
+  $('#editor-title').textContent = payload.name || '未命名';
+  renderEditor();
+}
+
+function editorNavItems() {
+  const items = [{ key: 'fields', label: '基础字段', hint: '大口袋' }];
+  for (const def of editor.payload.defs) items.push({ key: def.key, label: def.label });
+  items.push({ key: 'widget', label: '状态栏', hint: 'widget' });
+  return items;
+}
+
+function renderEditor() {
+  const nav = $('#editor-nav');
+  nav.replaceChildren(...editorNavItems().map((item) => el('button', {
+    type: 'button',
+    'aria-current': item.key === editor.active ? 'true' : 'false',
+    onclick: () => { editor.active = item.key; renderEditor(); },
+  },
+  el('span', { text: item.label }),
+  el('span', { class: 'count', text: editorCount(item.key) }))));
+
+  const pane = $('#editor-pane');
+  pane.replaceChildren();
+  if (editor.active === 'fields') renderFieldsPane(pane);
+  else if (editor.active === 'widget') renderWidgetPane(pane);
+  else renderSectionPane(pane, editor.active);
+
+  $('#editor-dirty').hidden = !editor.dirty;
+  $('#editor-save').disabled = !editor.dirty;
+  $('#editor-sub').textContent = `${editor.payload.stats.filter((s) => s.filled).length}/12 段已填 · 保存后才进提示词`;
+}
+
+function editorCount(key) {
+  if (key === 'fields') {
+    const n = Object.values(editor.draft.fields).join('').length;
+    return n ? `${n}字` : '';
+  }
+  if (key === 'widget') return editor.draft.widget.template ? '已启用' : '未启用';
+  const stat = editor.payload.stats.find((s) => s.key === key);
+  return stat?.filled ? `${stat.chars}字` : '';
+}
+
+function textField(labelText, value, rows, onInput) {
+  const ta = el('textarea', { rows: String(rows ?? 4), class: 'mono' });
+  ta.value = value ?? '';
+  ta.addEventListener('input', () => onInput(ta.value));
+  return el('label', { class: 'field' }, el('span', { text: labelText }), ta);
+}
+
+/** 短字段（年龄/性别/身高）只给一行，别让三个空盒子占满屏幕。 */
+const SHORT_FIELDS = new Set(['age', 'gender', 'height']);
+
+function renderSectionPane(pane, key) {
+  const def = editor.payload.defs.find((d) => d.key === key);
+  if (!def) return;
+  pane.append(
+    el('h3', { text: def.label }),
+    el('p', { class: 'hint', text: '这些段落会按顺序进「角色」段；留空即不出现。' }),
+    ...def.fields.map((f) => textField(
+      f.hint ? `${f.label} · ${f.hint}` : f.label,
+      editor.draft.sections[key]?.[f.key],
+      f.rows ?? (SHORT_FIELDS.has(f.key) ? 1 : 4),
+      (v) => { editor.draft.sections[key][f.key] = v; markDirty(); },
+    )),
+  );
+}
+
+function renderFieldsPane(pane) {
+  const labels = {
+    description: '设定（description）',
+    personality: '性格（personality）',
+    scenario: '当前场景（scenario）',
+    first_mes: '开场白（first_mes）',
+    mes_example: '示例对话（mes_example）',
+  };
+  pane.append(
+    el('h3', { text: '基础字段' }),
+    el('p', { class: 'hint', text: '这些是 chara_card_v3 的主字段，SillyTavern 直接读它们。' }),
+    ...Object.entries(labels).map(([k, label]) => textField(
+      label, editor.draft.fields[k], k === 'mes_example' ? 6 : 4,
+      (v) => { editor.draft.fields[k] = v; markDirty(); },
+    )),
+  );
+}
+
+function linesOf(list) { return list.join('\n'); }
+function parseLines(text) {
+  return String(text ?? '').split('\n').map((s) => s.trim()).filter(Boolean);
+}
+function parseKv(text) {
+  const out = {};
+  for (const line of parseLines(text)) {
+    const i = line.indexOf('=');
+    if (i <= 0) continue;
+    out[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
+  return out;
+}
+
+function renderWidgetPane(pane) {
+  const w = editor.draft.widget;
+  const template = el('textarea', { rows: '8', class: 'mono' });
+  template.value = w.template ?? '';
+  template.addEventListener('input', () => { w.template = template.value; markDirty(); });
+
+  const vars = el('textarea', { rows: '5', class: 'mono' });
+  vars.value = linesOf(w.stateVars ?? []);
+  vars.addEventListener('input', () => {
+    w.stateVars = parseLines(vars.value).filter((v) => !v.startsWith('txt_'));
+    markDirty();
+  });
+
+  const labels = el('textarea', { rows: '4', class: 'mono' });
+  labels.value = Object.entries(w.labels ?? {}).map(([k, v]) => `${k}=${v}`).join('\n');
+  labels.addEventListener('input', () => { w.labels = parseKv(labels.value); markDirty(); });
+
+  const doc = el('textarea', { rows: '4', class: 'mono' });
+  doc.value = Object.entries(w.varDoc ?? {}).map(([k, v]) => `${k}=${v}`).join('\n');
+  doc.addEventListener('input', () => { w.varDoc = parseKv(doc.value); markDirty(); });
+
+  const output = el('pre', { class: 'mono preview', text: '' });
+  const preview = () => {
+    output.textContent = renderWidgetHtml(
+      { template: w.template, labels: w.labels, entryLabels: {} },
+      { TIME: '20:05', DATE: '11月4日', MEMO: '示例备忘录', AFF_A: 42 },
+    ) || '（模板为空：状态栏不启用）';
+  };
+  template.addEventListener('input', preview);
+  labels.addEventListener('input', preview);
+  preview();
+
+  pane.append(
+    el('h3', { text: '状态栏' }),
+    el('p', { class: 'hint', text: '模板是作者 HTML，模型只填变量；{{txt_*}} 用下面的文案，{{VAR}} 用模型给的值。留空模板即关闭状态栏。' }),
+    el('label', { class: 'field' }, el('span', { text: '模板（HTML）' }), template),
+    el('label', { class: 'field' }, el('span', { text: '字段表（一行一个，模型可填）' }), vars),
+    el('label', { class: 'field' }, el('span', { text: '文案（txt_xxx=文字）' }), labels),
+    el('label', { class: 'field' }, el('span', { text: '字段说明（VAR=说明）' }), doc),
+    el('h3', { text: '预览（示例值）' }), output,
+  );
+}
+
+async function saveEditor() {
+  if (!editor.id) return;
+  const id = encodeURIComponent(editor.id);
+  try {
+    if (editor.active === 'fields') {
+      editor.payload = await api(`/api/characters/${id}/fields`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ fields: editor.draft.fields }),
+      });
+    } else if (editor.active === 'widget') {
+      editor.payload = await api(`/api/characters/${id}/widget`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          widget: {
+            template: editor.draft.widget.template,
+            stateVars: editor.draft.widget.stateVars,
+            labels: editor.draft.widget.labels,
+            varDoc: editor.draft.widget.varDoc,
+          },
+        }),
+      });
+    } else {
+      editor.payload = await api(`/api/characters/${id}/sections`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sections: { [editor.active]: editor.draft.sections[editor.active] } }),
+      });
+    }
+    editor.dirty = false;
+    renderEditor();
+    say('已保存');
+  } catch (err) { say(err.message, true); }
+}
+
 // ---------------------------------------------------------------- 设置
 let providerCatalog = [];
+let gatewayCatalog = [];
+let settingsMeta = { hasKey: false, maskedKey: '', clearingKey: false, sources: {} };
+
+function formatHeaders(obj) {
+  return Object.entries(obj ?? {}).map(([k, v]) => `${k}: ${v}`).join('\n');
+}
+
+/** 把 "Key: Value" 多行文本解析成对象。服务端还会再校验一次。 */
+function parseHeaderText(text) {
+  const out = {};
+  for (const raw of String(text ?? '').split('\n')) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const i = line.indexOf(':');
+    if (i <= 0) throw new Error(`请求头格式不对（要 Key: Value）：${line.slice(0, 40)}`);
+    out[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
+  return out;
+}
+
+/** 值是从哪来的：文件/默认/演示/被环境变量覆盖，直接写在字段标签上。 */
+function markSource(field, source) {
+  const node = $(`#src-${field}`);
+  if (!node) return;
+  node.removeAttribute('data-from');
+  node.hidden = false;
+  const label = !source || source === 'file' ? ''
+    : source.startsWith('env:') ? `${source.slice(4)} 覆盖`
+      : source === 'demo' ? '演示'
+        : source === 'default' ? '默认'
+          : '';
+  node.textContent = label;
+  node.hidden = !label;
+  if (source?.startsWith('env:')) node.dataset.from = 'env';
+  else if (source === 'demo') node.dataset.from = 'demo';
+}
+
+const HEADER_PRESETS = [
+  { label: 'OpenCode Go', lines: ['x-opencode-session: caveduck-local'] },
+  { label: 'OpenRouter 统计头', lines: ['x-title: caveduck', 'http-referer: http://127.0.0.1:8787'] },
+  { label: 'Anthropic 版本', lines: ['anthropic-version: 2023-06-01'] },
+];
+
+function renderGatewayChips() {
+  const box = $('#gateway-chips');
+  box.replaceChildren(...gatewayCatalog.map((g) => el('button', {
+    class: 'chip', type: 'button', text: g.label, title: g.note || '',
+    onclick: () => applyGateway(g),
+  })));
+}
+
+function renderHeaderPresets() {
+  const box = $('#header-presets');
+  box.replaceChildren(...HEADER_PRESETS.map((p) => el('button', {
+    class: 'chip', type: 'button', text: p.label,
+    onclick: () => {
+      const ta = $('#settings-form').elements.headers;
+      const cur = new Set(parseLines(ta.value));
+      for (const line of p.lines) cur.add(line);
+      ta.value = [...cur].join('\n');
+    },
+  })));
+}
+
+function syncOutputs() {
+  const f = $('#settings-form');
+  $('#out-temp').textContent = Number(f.elements.temperature.value).toFixed(1);
+  $('#out-maxTokens').textContent = f.elements.maxTokens.value;
+}
 
 async function openSettings() {
   try {
     const s = await api('/api/settings');
     const f = $('#settings-form');
-    for (const key of ['baseUrl', 'model', 'temperature', 'maxTokens', 'budget', 'historyLimit']) {
-      if (f.elements[key]) f.elements[key].value = s[key] ?? '';
-    }
     providerCatalog = s.providers ?? [];
+    gatewayCatalog = s.gateways ?? [];
+    settingsMeta = { hasKey: !!s.hasKey, maskedKey: s.apiKey ?? '', clearingKey: false, sources: s.sources ?? {} };
+
     const sel = f.elements.provider;
     sel.replaceChildren(...providerCatalog.map((p) => el('option', { value: p.id, text: p.label })));
     sel.value = s.provider ?? 'openai';
-    applyProviderDefaults(sel.value, { keepValues: true });
 
+    f.elements.baseUrl.value = s.baseUrl ?? '';
+    f.elements.model.value = s.model ?? '';
+    f.elements.headers.value = formatHeaders(s.headers);
+    f.elements.temperature.value = s.temperature ?? 1;
+    f.elements.maxTokens.value = s.maxTokens ?? 900;
+    f.elements.budget.value = s.budget ?? 12000;
+    f.elements.historyLimit.value = s.historyLimit ?? 24;
     f.elements.apiKey.value = '';
     f.elements.apiKey.placeholder = s.hasKey ? `${s.apiKey}（已保存，留空不改）` : 'sk-…';
-    $('#settings-hint').textContent = s.hasKey ? '已配置 key。' : '还没配 key：填一个才能发消息。';
+
+    for (const [field, source] of Object.entries(s.sources ?? {})) markSource(field, source);
+
+    const notes = $('#settings-notes');
+    const list = [...(s.notes ?? [])];
+    if (s.demoMode) list.push('当前实例是用 --fake 起的（演示模式）。它只影响「没存过配置」的情况，你保存的值仍然优先。');
+    notes.hidden = list.length === 0;
+    notes.textContent = list.join('\n');
+
+    renderGatewayChips();
+    renderHeaderPresets();
+    syncOutputs();
+    $('#model-hint').textContent = '模型名手打容易错，点「拉取列表」从网关取。';
+    $('#model-hint').classList.remove('err');
+    $('#settings-hint').textContent = s.hasKey
+      ? '已配置 key。'
+      : '还没配 key：填一个，或者在自定义请求头里写 Authorization。';
     $('#settings-dialog').showModal();
   } catch (err) { say(err.message, true); }
 }
 
-/** 切 provider 时把「还是默认值」的 Base URL / 模型换成该家的默认值。 */
-function applyProviderDefaults(id, { keepValues = false } = {}) {
+/** 一键网关：把协议、地址、模型、请求头一起填好。 */
+function applyGateway(g) {
+  const f = $('#settings-form');
+  f.elements.provider.value = g.provider;
+  f.elements.baseUrl.value = g.baseUrl || '';
+  f.elements.model.value = g.model || '';
+  f.elements.headers.value = formatHeaders(g.headers);
+  for (const field of ['provider', 'baseUrl', 'model', 'headers']) markSource(field, 'draft');
+  $('#model-hint').textContent = g.note || '';
+  $('#model-hint').classList.remove('err');
+}
+
+/** 切协议时，只把「还是默认值 / 空」的地址与模型换成该家的默认值。 */
+function applyProviderDefaults(id) {
   const f = $('#settings-form');
   const next = providerCatalog.find((x) => x.id === id);
   if (!next) return;
   const defaults = new Set(providerCatalog.flatMap((p) => [p.defaultBaseUrl, p.defaultModel]).filter(Boolean));
   const baseEl = f.elements.baseUrl;
   const modelEl = f.elements.model;
-
-  const baseVal = keepValues ? 'keep' : baseEl.value.trim();
-  if (!keepValues && (!baseVal || defaults.has(baseVal))) baseEl.value = next.defaultBaseUrl || '';
-  const modelVal = keepValues ? 'keep' : modelEl.value.trim();
-  if (!keepValues && (!modelVal || defaults.has(modelVal))) modelEl.value = next.defaultModel || '';
-
+  if (!baseEl.value.trim() || defaults.has(baseEl.value.trim())) baseEl.value = next.defaultBaseUrl || '';
+  if (!modelEl.value.trim() || defaults.has(modelEl.value.trim())) modelEl.value = next.defaultModel || '';
   baseEl.placeholder = next.defaultBaseUrl || '';
   modelEl.placeholder = next.defaultModel || '';
   $('#settings-hint').textContent = next.needsKey
-    ? '这家需要 API key。'
-    : '本地假模型：不用 key，用来验证界面。';
+    ? '这家需要 API key（或者请求头里带鉴权）。'
+    : '内置假模型：不联网，用来验证界面。';
+}
+
+/** 用「还没保存的草稿值」去问网关要模型列表，保存前就能试通不通。 */
+async function fetchModels() {
+  const f = $('#settings-form');
+  const btn = $('#model-fetch');
+  const hint = $('#model-hint');
+  hint.classList.remove('err');
+  btn.disabled = true;
+  btn.textContent = '拉取中…';
+  try {
+    const body = {
+      provider: f.elements.provider.value,
+      baseUrl: f.elements.baseUrl.value.trim(),
+    };
+    const key = f.elements.apiKey.value.trim();
+    if (key) body.apiKey = key;
+    try { body.headers = parseHeaderText(f.elements.headers.value); } catch { /* 让服务端报错 */ }
+
+    const out = await api('/api/models', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    const list = $('#model-options');
+    list.replaceChildren(...(out.items ?? []).map((m) => el('option', { value: m.id, label: m.label })));
+    const names = (out.items ?? []).map((m) => m.id);
+    if (!f.elements.model.value.trim() && names.length) f.elements.model.value = names[0];
+    hint.textContent = names.length
+      ? `拿到 ${names.length} 个模型：${names.slice(0, 4).join('、')}${names.length > 4 ? ' …' : ''}（点模型框可选）`
+      : '网关回了空列表。';
+  } catch (err) {
+    hint.textContent = err.message;
+    hint.classList.add('err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '拉取列表';
+  }
 }
 
 async function saveSettings() {
   const f = $('#settings-form');
-  const patch = { provider: f.elements.provider.value };
-  for (const key of ['baseUrl', 'model', 'temperature', 'maxTokens', 'budget', 'historyLimit']) {
-    const v = f.elements[key].value;
-    if (v !== '') patch[key] = key === 'baseUrl' || key === 'model' ? v : Number(v);
+  const num = (name) => Number(f.elements[name].value);
+  const patch = {
+    baseUrl: f.elements.baseUrl.value.trim(),
+    temperature: num('temperature'),
+    maxTokens: num('maxTokens'),
+    budget: num('budget'),
+    historyLimit: num('historyLimit'),
+  };
+
+  // 演示模式（--fake）带来的值不能顺手存进文件：否则下次正常启动还是假模型。
+  // 用户真的选了别的，才把这一项写出去。
+  const fromDemo = (field, value, demoValue) => settingsMeta.sources?.[field] === 'demo'
+    && value === demoValue;
+  if (!fromDemo('provider', f.elements.provider.value, 'fake')) {
+    patch.provider = f.elements.provider.value;
   }
+  if (!fromDemo('model', f.elements.model.value.trim(), 'fake-echo')) {
+    patch.model = f.elements.model.value.trim();
+  }
+
+  try {
+    patch.headers = parseHeaderText(f.elements.headers.value);
+  } catch (err) { say(err.message, true); return; }
+
   const key = f.elements.apiKey.value.trim();
   if (key) patch.apiKey = key;
+  else if (settingsMeta.clearingKey) patch.apiKey = '';
+
   try {
-    await api('/api/settings', {
+    const saved = await api('/api/settings', {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(patch),
     });
     $('#settings-dialog').close();
     say('已保存');
+    if (saved?.notes?.length) setTimeout(() => say(saved.notes[0], true), 400);
+    if (state.chatId) updateMeta(state.chat ?? {});
   } catch (err) { say(err.message, true); }
 }
 
 // ---------------------------------------------------------------- 事件
 $('#import-btn').addEventListener('click', () => fileInput.click());
+$('#empty-import')?.addEventListener('click', () => fileInput.click());
 fileInput.addEventListener('change', () => { importFiles(fileInput.files); fileInput.value = ''; });
-$('#close').addEventListener('click', () => { drawer.hidden = true; state.openId = null; });
 $('#back').addEventListener('click', () => { location.hash = '#/'; });
 $('#send').addEventListener('click', send);
 $('#stop').addEventListener('click', () => state.controller?.abort());
-$('#prompt-inspect')?.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); openPromptInspector(); });
-$('#prompt-close')?.addEventListener('click', () => $('#prompt-dialog').close());
+$('#prompt-inspect').addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); openPromptInspector(); });
+$('#prompt-close').addEventListener('click', () => $('#prompt-dialog').close());
 $('#open-settings').addEventListener('click', openSettings);
-$('#settings-provider')?.addEventListener('change', (e) => applyProviderDefaults(e.target.value));
+$('#open-settings-chat').addEventListener('click', openSettings);
+$('#mobile-settings').addEventListener('click', openSettings);
+$('#settings-close').addEventListener('click', () => $('#settings-dialog').close());
+$('#settings-provider').addEventListener('change', (e) => applyProviderDefaults(e.target.value));
 $('#open-memory').addEventListener('click', openMemory);
 $('#memory-close').addEventListener('click', () => $('#memory-dialog').close());
+$('#memory-close2').addEventListener('click', () => $('#memory-dialog').close());
 $('#memory-refresh').addEventListener('click', refreshMemory);
 $('#memory-compact').addEventListener('click', compactMemory);
 $('#memory-add').addEventListener('click', addMemoryItem);
-$('#new-chat').addEventListener('click', () => {
-  if (state.chat) startChat(state.chat.characterId);
-});
+$('#new-chat').addEventListener('click', () => { if (state.chat) startChat(state.chat.characterId); });
 $('#settings-save').addEventListener('click', (e) => { e.preventDefault(); saveSettings(); });
+$('#model-fetch').addEventListener('click', fetchModels);
+$('#key-clear').addEventListener('click', () => {
+  const f = $('#settings-form');
+  f.elements.apiKey.value = '';
+  settingsMeta.clearingKey = true;
+  f.elements.apiKey.placeholder = '保存后清除已存 key';
+  say('保存后生效');
+});
+$('#settings-form').elements.temperature.addEventListener('input', syncOutputs);
+$('#settings-form').elements.maxTokens.addEventListener('input', syncOutputs);
+
+// 左栏（移动端）
+$('#rail-open').addEventListener('click', openRail);
+$('#rail-close').addEventListener('click', closeRail);
+$('#scrim').addEventListener('click', closeRail);
 
 inputEl.addEventListener('input', () => {
   syncSendState();
   // field-sizing: content 已能自适应高度；只在老浏览器里用 JS 兜底
   if (!window.CSS?.supports?.('field-sizing', 'content')) {
     inputEl.style.height = 'auto';
-    inputEl.style.height = `${Math.min(inputEl.scrollHeight, 220)}px`;
+    inputEl.style.height = `${Math.min(inputEl.scrollHeight, 200)}px`;
   }
 });
 inputEl.addEventListener('keydown', (e) => {
@@ -1148,39 +1509,38 @@ window.addEventListener('drop', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && !drawer.hidden) { drawer.hidden = true; state.openId = null; }
+  if (e.key === 'Escape') {
+    if (document.body.classList.contains('rail-open')) closeRail();
+  }
 });
 
 // ---------------------------------------------------------------- 路由
-/**
- * 视图切换包在 View Transition 里：列表 ↔ 对话是有方向的淡入淡出，
- * 卡片与头像之间还能变成「同一个元素长大」。
- * 关掉动效的用户直接切，不做过渡。
- */
-function withViewTransition(update) {
-  const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
-  if (!document.startViewTransition || reduce) {
-    return Promise.resolve(update());
-  }
-  const t = document.startViewTransition(update);
-  return t.finished.catch(() => {}).then(() => undefined);
-}
-
-function clearHeroNames() {
-  document.querySelectorAll('.card .thumb').forEach((n) => { n.style.viewTransitionName = ''; });
-  const avatar = document.querySelector('#chat-avatar');
-  if (avatar) avatar.style.viewTransitionName = '';
-  state.heroCardId = null;
-}
-
 async function route() {
-  const chat = /^#\/chat\/(.+)$/.exec(location.hash);
-  const edit = /^#\/edit\/(.+)$/.exec(location.hash);
-  await withViewTransition(async () => {
-    if (edit) await openEditor(decodeURIComponent(edit[1]));
-    else if (chat) await showChat(decodeURIComponent(chat[1]));
-    else await showList();
+  const hash = location.hash;
+  const card = /^#\/c\/(.+)$/.exec(hash);
+  const chat = /^#\/chat\/(.+)$/.exec(hash);
+  const edit = /^#\/edit\/(.+)$/.exec(hash);
+
+  // 先只切外壳（同步，给 View Transition 一个干净的快照），再加载数据
+  withViewTransition(() => {
+    if (edit) showView('editor', '编辑');
+    else if (chat) showView('chat', '对话');
+    else if (card) showView('card', '角色');
+    else showView('home', 'caveduck');
   });
+
+  if (edit) {
+    await ensureList();
+    await openEditor(decodeURIComponent(edit[1]));
+  } else if (chat) {
+    await ensureList();
+    await showChat(decodeURIComponent(chat[1]));
+  } else if (card) {
+    await ensureList();
+    await openCard(decodeURIComponent(card[1]));
+  } else {
+    await showHome();
+  }
   clearHeroNames();
 }
 
@@ -1188,11 +1548,11 @@ window.addEventListener('hashchange', () => { route().catch((err) => say(err.mes
 route().catch((err) => say(err.message, true));
 
 // 编辑器按钮
-$('#editor-back')?.addEventListener('click', () => {
+$('#editor-back').addEventListener('click', () => {
   if (editor.dirty && !confirm('有改动没保存，确定离开？')) return;
-  location.hash = '#/';
+  location.hash = editor.id ? `#/c/${encodeURIComponent(editor.id)}` : '#/';
 });
-$('#editor-save')?.addEventListener('click', saveEditor);
+$('#editor-save').addEventListener('click', saveEditor);
 
 // ---------------------------------------------------------------- 主题
 // auto 跟随系统；light / dark 手动钉住。写在 <html style="color-scheme"> 上，
@@ -1200,7 +1560,7 @@ $('#editor-save')?.addEventListener('click', saveEditor);
 const THEME_KEY = 'caveduck-theme';
 const THEME_LABEL = { auto: '自动', light: '亮', dark: '暗' };
 
-function applyTheme(mode) {
+function applyTheme(mode, { persist = true } = {}) {
   const m = ['auto', 'light', 'dark'].includes(mode) ? mode : 'auto';
   document.documentElement.style.colorScheme = m === 'auto' ? 'light dark' : m;
   const btn = $('#theme-toggle');
@@ -1208,13 +1568,19 @@ function applyTheme(mode) {
     btn.textContent = THEME_LABEL[m];
     btn.setAttribute('aria-label', `主题：${THEME_LABEL[m]}（点击切换）`);
   }
-  try { localStorage.setItem(THEME_KEY, m); } catch { /* 隐私模式 */ }
+  if (persist) { try { localStorage.setItem(THEME_KEY, m); } catch { /* 隐私模式 */ } }
 }
 
-$('#theme-toggle')?.addEventListener('click', () => {
+$('#theme-toggle').addEventListener('click', () => {
   const cur = document.documentElement.style.colorScheme;
   const next = cur === 'light dark' || cur === '' ? 'light' : cur === 'light' ? 'dark' : 'auto';
   withViewTransition(() => applyTheme(next));
 });
 
-try { applyTheme(localStorage.getItem(THEME_KEY) || 'auto'); } catch { applyTheme('auto'); }
+// ?theme=dark 只影响这一次渲染，不写 localStorage —— 截图与回归脚本用
+const themeParam = new URLSearchParams(location.search).get('theme');
+if (themeParam) {
+  applyTheme(themeParam, { persist: false });
+} else {
+  try { applyTheme(localStorage.getItem(THEME_KEY) || 'auto'); } catch { applyTheme('auto'); }
+}
