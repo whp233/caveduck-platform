@@ -53,7 +53,11 @@ function removeAvatar(dataDir, relPath) {
 
 export class Library {
   constructor({ store, dataDir = DEFAULT_DATA_DIR } = {}) {
-    this.store = store ?? openStore();
+    // 数据库跟着 dataDir 走：只改 CAVEDUCK_DATA 就该是一个完全隔离的实例。
+    // 早期版本这里写的是 openStore()，它用的是模块级的 DEFAULT_DB_PATH ——
+    // 结果是「换了个卡库目录，却还在读写真实数据库」，跑测试时非常危险。
+    // CAVEDUCK_DB 仍然最高优先（想显式指一个库文件时用它）。
+    this.store = store ?? openStore({ file: process.env.CAVEDUCK_DB || path.join(dataDir, 'platform.db') });
     this.dataDir = dataDir;
     this.assetsDir = path.join(dataDir, 'assets');
     fs.mkdirSync(this.assetsDir, { recursive: true });

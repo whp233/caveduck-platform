@@ -1070,45 +1070,8 @@ body.dragging::after {
 }
 
 @media (max-width: 560px) {
-  
-/* 「接着上次」：最近会话的快捷入口，比在卡库里翻会话快 */
-.recent { padding: 0 var(--pad-page) 8px; }
-.section-title {
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  color: var(--ink-2);
-  margin-block-end: 10px;
-}
-.recent-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-  gap: 10px;
-}
-.recent-card {
-  display: grid;
-  gap: 3px;
-  text-align: start;
-  padding: 11px 13px;
-  border-radius: var(--r-md);
-  background: var(--surface);
-  border: 1px solid var(--line);
-  transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease);
-  min-width: 0;
-}
-.recent-card:hover { border-color: var(--brass); background: var(--brass-wash); }
-.recent-name {
-  font-size: var(--fs-micro); color: var(--ink-3);
-  letter-spacing: .04em;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.recent-title {
-  font-size: var(--fs-sm); font-weight: 500;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.recent-meta { font-size: var(--fs-micro); color: var(--ink-3); font-variant-numeric: tabular-nums; }
-.shelf { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+  .shelf { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
   .chat-top { padding-inline: 12px; gap: 8px; }
-  .chat-actions #open-memory { display: none; }
   .messages { padding-inline: 14px; }
   .composer-dock { padding-inline: 12px; }
   .grid2 { grid-template-columns: 1fr; }

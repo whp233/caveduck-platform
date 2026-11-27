@@ -25,3 +25,6 @@ config.local.json
 .env.*
 data/settings.json
 data/settings.json.tmp
+
+# 调研原始抓取缓存（保留在本地磁盘，汇总结论在 research/*.md 与 research/tools/）
+research/eden_raw/
