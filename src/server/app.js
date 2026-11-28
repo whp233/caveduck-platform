@@ -366,6 +366,13 @@ export function createServer({ library, chatService, deriveService, puller: cust
         const out = library.deleteExpression(cid, emo);
         return out ? sendJson(res, 200, { expressions: out }) : sendError(res, 404, '角色不存在');
       }
+      const sceneDelMatch = /^\/api\/characters\/([^/]+)\/scene-media\/([^/]+)$/.exec(pathname);
+      if (sceneDelMatch && method === 'DELETE') {
+        const cid = decodeURIComponent(sceneDelMatch[1]);
+        const tag = decodeURIComponent(sceneDelMatch[2]);
+        const out = library.deleteSceneMedia(cid, tag);
+        return out ? sendJson(res, 200, { sceneMedia: out }) : sendError(res, 404, '角色不存在');
+      }
 
       const apiMatch = /^\/api\/characters\/([^/]+)(\/[a-z-]+)?$/.exec(pathname);
       if (apiMatch) {
@@ -438,24 +445,34 @@ export function createServer({ library, chatService, deriveService, puller: cust
           const out = library.listExpressions(id);
           return out ? sendJson(res, 200, { expressions: out }) : sendError(res, 404, '角色不存在');
         }
-        if (sub === '/expressions' && method === 'POST') {
+        if ((sub === '/expressions' || sub === '/scene-media') && method === 'POST') {
           const ct = String(req.headers['content-type'] ?? '').toLowerCase();
-          let emotion = url.searchParams.get('emotion') || '';
+          let keyVal = url.searchParams.get(sub === '/expressions' ? 'emotion' : 'tag') || '';
+          let caption = url.searchParams.get('caption') || '';
           let ext = 'png';
           let buf;
           if (ct.includes('application/json')) {
             const body = await readJson(req);
-            emotion = body.emotion || emotion;
+            keyVal = (sub === '/expressions' ? body.emotion : (body.tag ?? body.caption)) || keyVal;
+            caption = body.caption || caption;
             const m = /^data:image\/([^;]+);base64,(.+)$/i.exec(String(body.dataUrl || ''));
             if (!m) return sendError(res, 400, '需要有效的 data:image/...;base64 数据');
             ext = m[1].toLowerCase().replace('jpeg', 'jpg');
             buf = Buffer.from(m[2], 'base64');
           } else {
             buf = await readBody(req);
-            ext = ct.includes('webp') ? 'webp' : ct.includes('jpeg') ? 'jpg' : 'png';
+            ext = ct.includes('webp') ? 'webp' : ct.includes('jpeg') ? 'jpg' : ct.includes('gif') ? 'gif' : 'png';
           }
-          const out = library.setExpression(id, emotion, { data: buf, ext });
-          return out ? sendJson(res, 200, { expressions: out }) : sendError(res, 404, '角色不存在');
+          if (sub === '/expressions') {
+            const out = library.setExpression(id, keyVal, { data: buf, ext });
+            return out ? sendJson(res, 200, { expressions: out }) : sendError(res, 404, '角色不存在');
+          }
+          const out = library.addSceneMedia(id, { tag: keyVal, caption, data: buf, ext });
+          return out ? sendJson(res, 200, { sceneMedia: out }) : sendError(res, 404, '角色不存在');
+        }
+        if (sub === '/scene-media' && method === 'GET') {
+          const out = library.listSceneMedia(id);
+          return out ? sendJson(res, 200, { sceneMedia: out }) : sendError(res, 404, '角色不存在');
         }
         if (sub === '/voice' && method === 'PATCH') {
           const body = await readJson(req);

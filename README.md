@@ -1,6 +1,6 @@
 # caveduck-platform
 
-类 Caveduck / EdenChat / DZMM 的本地 AI 角色扮演平台。**M0–M15 全部跑通**：数据层（Migration v5）/ 卡系统 / 9–10 段动态提示词管线 / 状态栏 / 分层与向量记忆 / 14 项卡编辑器（含表情差分与音色）/ 群聊 4 模式与导演层 / ST 预设包与快捷回复 / 多模态附图、`/imagine` 生图、内联翻译、独立 TTS / 通用 URL 导入 / 工具调用 + MCP（Client & Server）+ `.tpg` VM 插件沙箱。
+类 Caveduck / EdenChat / DZMM 的本地 AI 角色扮演平台。**M0–M16 全部跑通**：数据层（Migration v5）/ 卡系统 / 9–10 段动态提示词管线 / 状态栏 / 分层与向量记忆 / 14 项卡编辑器（含表情差分、情境多图 CG 库与音色）/ 群聊 4 模式、导演层与故事助推器 / ST 预设包与快捷回复 / 多模态附图、`/imagine` 生图、多图情境回复、Caveduck 动态封面与富媒体本地化、内联翻译、独立 TTS / 通用 URL 导入 / 工具调用 + MCP（Client & Server）+ `.tpg` VM 插件沙箱。
 当前版本 **0.15.0**。
 
 ```
@@ -20,15 +20,15 @@ docs/13-tavo-parity.md  Tavo 功能对标：31 条已证实能力 + 缺口矩阵
 docs/14-m11-m13-report.md M11–M13 报告：向量/决策真机数据 / Caveduck 抓卡 / P0 补齐
 docs/notes/m7-review.md 红队审查：3 个致命 + 8 个严重 + 7 个存疑，带探针脚本输出
 docs/shots/ui2-*.png    界面截图（亮暗 × 首页/角色页/对话/设置/编辑器/记忆/提示词/移动端）
-src/core/               crc32 / png / charx / card / cardio / tokens / prompt / state / memory / vector / macros / regex / conditionExpr / text / retry / promptPresets / director / group / expressions / universalImport
+src/core/               crc32 / png / charx / card / cardio / tokens / prompt / state / memory / vector / macros / regex / conditionExpr / text / retry / promptPresets / director / group / expressions / mediaAssets / universalImport
 src/providers/          openai / anthropic / gemini / fake / embeddings / decisions / auth / models / gateways
 src/service/            library / chat / settings / memory / derive / puller / platformAuth / vector / decision / logImport / chatIO / backup / director / image / translate / tts / tools / mcp / plugins
 src/store/              db(迁移v5) / characters / chats / messages / memories / search(FTS) / embeddings / extras
 src/server/app.js       node:http 路由 + API + SSE + 本地 /mcp + 静态文件
 src/cli/import.js       命令行：导入 / 在线拉取(--pull) / 提卡(--derive) / 列表 / 导出 / 删除
 tools/shot.mjs          零依赖无头截图 + 控制台回归（npm run shot）
-web/                    五视图界面（含 #/chats 全局会话筛选 / 群聊栏 / 扩展中心弹窗）
-tests/                  m0 42 · m1 71 · m2 58 · m3 38 · m4 43 · m5 28 · m6 19 · providers 14 · m7 38 · m8 15 · m9 13 · m10 5 · m11 44 · m12 11 · m13 24 · m14 17 · m15 11 = 491
+web/                    五视图界面（含 #/chats 全局会话筛选 / 群聊栏 / 扩展中心弹窗 / 动态视频封面与内嵌多图渲染）
+tests/                  m0 42 · m1 71 · m2 58 · m3 38 · m4 43 · m5 28 · m6 19 · providers 14 · m7 38 · m8 15 · m9 13 · m10 5 · m11 44 · m12 11 · m13 24 · m14 17 · m15 13 · m16 14 = 507
 ```
 
 ## 跑起来
@@ -38,7 +38,7 @@ tests/                  m0 42 · m1 71 · m2 58 · m3 38 · m4 43 · m5 28 · m6
 ```bash
 npm run start:fake     # 不用 key，先把界面跑通 → http://127.0.0.1:8787（占用时自动顺延 8788+）
 npm start              # 真模型（先在界面「模型」里填 Base URL / 模型 / key；支持 --port 8788）
-npm test               # 491 项验收（M0–M15）
+npm test               # 507 项验收（M0–M16）
 ```
 
 第一次用：点左下角 **「模型」**（手机上是右上角齿轮）填 Base URL（如 `https://api.deepseek.com/v1`）、模型名、API key。保存即生效，存在 `data/settings.json`。
@@ -100,7 +100,7 @@ node src/cli/import.js --derive session.json --save
 | GET/POST | `/api/models` | 拉网关的模型列表；`POST` 可带未保存的草稿 `provider/baseUrl/apiKey/headers` |
 | GET/POST | `/api/chats?characterId=&q=&pinned=&isGroup=` | 会话列表与筛选 / 新建（支持单聊、群聊 `memberIds`、`greetingIndex`、`personalId`） |
 | GET/PATCH/DELETE | `/api/chats/:id` | 会话详情 / 改标题置顶、切 `groupMode` / 切换 `personalId` 与偏好 / 删除 |
-| PATCH | `/api/chats/:id/settings` | 三旋钮 / `lorebookPosition` / `promptPresetId` / 导演层开关与节奏 / 工具开关 |
+| PATCH | `/api/chats/:id/settings` | 偏好旋钮（正反馈 / 防代演 / 接力 / `storyBooster` / `multiImageReply`）/ `lorebookPosition` / `promptPresetId` / 导演层 / 工具开关 |
 | POST/PATCH/DELETE | `/api/chats/:id/members`、`/members/:characterId` | 群聊成员拉入、静音切换、移出（至少保留 1 人） |
 | POST | `/api/chats/:id/turn` | **SSE**：群聊 `/turn` 让下一位（或指定成员）不新增玩家消息直接接话 |
 | POST | `/api/chats/:id/imagine`、`/api/images/generate` | 对话内 `/imagine` 插画生成并可选注入助手附图 |
@@ -110,7 +110,7 @@ node src/cli/import.js --derive session.json --save
 | GET/POST/PATCH/DELETE | `/api/prompt-presets*`、`/api/quick-replies*` | ST Preset 导入（`prompts[]`/`prompt_order[]`）与预设切换、快捷回复库 |
 | GET/POST/PUT/DELETE | `/api/tools`、`/api/variables`、`/api/mcp/servers*`、`POST /mcp` | 内置工具、会话/全局变量、外部 MCP Server（HTTP/Stdio）与本地 MCP 服务 |
 | GET/POST/PATCH/DELETE | `/api/plugins*` | `.tpg` 压缩包或纯 JS 钩子插件导入、试运行（`node:vm` 沙箱）、启用与卸载 |
-| GET/POST/DELETE | `/api/characters/:id/expressions`、`/voice` | 表情差分立绘列表/上传/删除与角色独立音色绑定 |
+| GET/POST/DELETE | `/api/characters/:id/expressions`、`/scene-media`、`/voice` | 表情差分立绘、情境多图 CG 库与角色独立音色绑定 |
 | POST/PATCH | `/api/chats/:id/messages/:mid/variant` | 生成平行分支变体 / 切换当前选中分支 |
 | POST | `/api/chats/:id/messages` | **SSE**：`{content}` → user / prompt / reasoning / delta / usage / state / message / error / done |
 | POST | `/api/chats/:id/prompt?text=1` | 只组装不发送；带全文分段（检查器） |
@@ -308,8 +308,8 @@ state_vars    模型每轮只能填这些字段
 ## 群聊 / 扩展中心 / 多模态与沙箱（M15）
 
 - **预设包与快捷回复**：导入 SillyTavern `.json` Preset，内置「默认·小说直写」，可在会话「偏好」按聊切换；扩展中心管理快捷回复，`#quick-replies-bar` 与 `/命令` 触发。
-- **群聊与导演层**：左栏「建群聊」创建 2+ 人群聊，对话顶部展示 `#group-bar`（`natural`/`all`/`manual`/`smart` 4 模式、静音开关、「下位接话」`POST /turn`）；可选开启导演层，生成结构化节拍引导剧情节奏（`hold`/`balanced`/`push`）。
-- **多模态 / 表情差分 / 生图 / 翻译 / TTS**：输入框「附图」/粘贴图片直传三家多模态模型（或自动转述），支持 `/imagine` 生图、CHARX 表情差分自动拆解、消息「翻译」与角色绑定音色朗读。
+- **群聊、导演层与故事助推器**：左栏「建群聊」创建 2+ 人群聊，对话顶部展示 `#group-bar`（`natural`/`all`/`manual`/`smart` 4 模式、静音开关、「下位接话」`POST /turn`）；偏好里支持一键 **故事助推器（`storyBooster`）** 或 `/booster` 零延迟防止卡顿停滞，也可开启 **导演层** 生成结构化节拍（`hold`/`balanced`/`push`）。
+- **多模态 / 表情差分 / 多图情境回复 / 生图 / 翻译 / TTS**：输入框「附图」/粘贴图片直传三家多模态模型；支持 Caveduck 动态封面与富媒体本地化（`src/core/mediaAssets.js`）、CHARX 表情差分与 `scenes/` 拆解；在会话偏好开启 **「包含多张图像的回复（`multiImageReply`）」** 后，助手回复可在多个段落下方内嵌渲染多张情境图或循环 MP4；支持 `/imagine` 生图、消息「翻译」与角色绑定音色朗读。
 - **通用 URL 导入 / 工具 / MCP / `.tpg` 沙箱**：`puller` 支持 Chub / JanitorAI / 直链 PNG·CHARX·JSON（遇到 Cloudflare/CAPTCHA 直接透传阻断），内置工具 + MCP + `node:vm` 沙箱运行 Tavo `.tpg` 插件（如 `choice-deck`）。
 
 ## 已完成与规划

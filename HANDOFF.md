@@ -1,13 +1,13 @@
-# 交接 · M15 全量对齐（预设/快捷回复/群聊/导演/多模态/生图/TTS/翻译/通用URL/MCP/.tpg/tavern-home加固）
+# 交接 · M15–M16 收口（Tavo 全量对齐 + 故事助推器 + Caveduck 富媒体本地化与多图回复）
 
 ## 状态
 
-M0–M14 ✅ · **M15 收口 ✅**（含 Group 1–4 全部 Tavo 对齐能力、`tavern-home` 工程加固移植、`choice-deck-1.0.0.tpg` 兼容验证及无头 Edge 全链路回归）
+M0–M14 ✅ · **M15–M16 收口 ✅**（含 Group 1–4 全部 Tavo 对齐能力、`tavern-home` 加固移植、Caveduck 多图/视频/富文本本地化、故事助推器 `storyBooster` 与多图情境回复 `multiImageReply`）
 
 仍故意未做：`web/style.css` 外部自定义主题 CSS 注入（保留 OKLCH/单黄铜固定 token，支持自动/亮/暗三档）；千条以上长历史虚拟滚动（已有分页向上加载）。
 
 ```
-npm test            → 491 项全绿（M0–M15 + providers：42 + 71 + 58 + 38 + 43 + 28 + 19 + 14 + 38 + 15 + 13 + 5 + 44 + 11 + 24 + 17 + 11）
+npm test            → 507 项全绿（M0–M16 + providers：42 + 71 + 58 + 38 + 43 + 28 + 19 + 14 + 38 + 15 + 13 + 5 + 44 + 11 + 24 + 17 + 13 + 14）
 npm run start:fake  → 演示模式（默认 8787，占用时自动顺延 8788..8798，支持 --port）
 npm start           → 真模型（已导入 OpenCode Go，默认 glm-5.3，支持单会话切 muse-spark-1.3-contributor）
 node src/cli/import.js --pull <url|platform:id> --with-logs
@@ -37,6 +37,11 @@ npm run shot -- --url http://127.0.0.1:8788/ --out docs/shots/x.png
 - **通用 URL 卡站导入**：`src/core/universalImport.js` + `src/service/puller.js` 在不破坏裸 UUID 报错的前提下识别 Chub API、JanitorAI/网页 `__NEXT_DATA__` 与 OpenGraph 元数据、直接 `.png`/`.charx`/`.json` 链接，遇到 Cloudflare/CAPTCHA 时原样透传阻断状态而不做任何绕过。
 - **工具调用与 MCP**：`src/service/tools.js` + `src/service/mcp.js` 为三家模型提供统一 function calling 循环（含骰子/记忆/世界书/状态/变量/受控公网 `web_fetch`/可选 Tavily 搜索，最多 4 轮），支持外部 HTTP JSON-RPC / Stdio MCP Server，并暴露本地 MCP Server（`POST /mcp`）。
 - **`.tpg` 插件沙箱**：`src/service/plugins.js` 基于 `node:vm` 隔离运行脚本（500ms 超时、无 `fs`/`process`/`require`），实测通过原生包 [choice-deck-1.0.0.tpg](file:///C:/Users/whp18/dev/choice-deck-1.0.0.tpg) 导入、`zh-CN` 本地化解析及前端 `#choice-deck-bar` 选项渲染。
+
+### 5. M16 Caveduck 富媒体本地化 · 故事助推器 · 多图情境回复
+- **Caveduck 富媒体本地化（`src/core/mediaAssets.js` / `puller.js` / `library.js` / `tests/m16.mjs`）**：抓取 Caveduck 公开卡时完整抽取封面 4 形态（MP4/WebP/GIF）、`details.expressions[]`（含 `imageNameInternal` 语义描述与视频/海报）以及正文 HTML 内嵌图与 `source_html`，按计划并发下载至 `data/assets/chars/<id>/` 并改写 HTML 本地链接；CHARX 导出/导入对称打包 `assets/expressions/` 与 `assets/scenes/`。
+- **故事助推器（`storyBooster`）**：对齐 Caveduck「使用故事助推器」布尔开关（`src/core/knobs.js`、`#pref-story-booster`、`/booster` 指令），不额外请求规划模型、零延迟直接往写作规则与 `post_history` 注入破局推进指令；默认 `false` 不污染基线。
+- **包含多张图像的回复（`multiImageReply`）**：`src/core/expressions.js` + `/api/characters/:id/scene-media` + 编辑器「情境多图 / CG 库」；自动汇总角色专属情境图、Caveduck `media.expressions` 语义描述与情绪差分图，在开启时允许模型按段落输出多枚 `[img:tag]`（并支持关键词启发式补充）于气泡段落下方内嵌渲染图片或静音循环 MP4。
 
 ## 这一轮之前（Batch 1+2 + M14）
 

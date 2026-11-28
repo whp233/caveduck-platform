@@ -118,7 +118,7 @@
             <p class="eyebrow" id="card-eyebrow">角色卡</p>
             <h1 id="card-name" class="display">…</h1>
             <div id="card-tags" class="chips"></div>
-            <p id="card-excerpt" class="lede"></p>
+            <div id="card-excerpt" class="lede"></div>
             <div id="card-greetings" class="greeting-picker" hidden></div>
             <div id="card-actions" class="hero-actions"></div>
           </div>
@@ -972,6 +972,10 @@
             </label>
           </div>
           <label class="field check"><input type="checkbox" id="pref-tools-enabled"> <span>允许本会话调用内置工具 / MCP / 插件工具</span></label>
+          <div class="grid2" style="align-items:center">
+            <label class="field check"><input type="checkbox" id="pref-story-booster"> <span>使用故事助推器（零延迟防剧情停滞）</span></label>
+            <label class="field check"><input type="checkbox" id="pref-multi-image"> <span>包含多张图像的回复（随情境插图）</span></label>
+          </div>
           <label class="field">
             <span>正反馈倾向（Positive Bias）</span>
             <select id="pref-positive-bias">

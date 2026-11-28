@@ -94,10 +94,10 @@ Tavo 是 Bitbear 做的**本地优先 AI 角色扮演前端**：Android / iOS Ap
 | 应用内备份 / 恢复 | ✅ 已有 | `src/service/backup.js`（M14/M15，schema v5）：支持界面一键打包 `.zip` 备份与在线原子恢复（含 v5 新表与立绘/可选设置） |
 | 世界书条目向量化 | ✅ 已有 | `src/service/vector.js`（M14，schema v4）：非恒常世界书条目语义索引与召回 + `POST /api/vector/prune` 清理旧模型 |
 | 工具调用 / MCP / 插件 / JS 沙箱 | ✅ 已有 | `src/service/tools.js` + `src/service/mcp.js`（HTTP/Stdio + 本地 `POST /mcp`）+ `src/service/plugins.js`（`node:vm` 沙箱与真实 `choice-deck-1.0.0.tpg` 兼容验证） |
-| 表情图 / 立绘切换 | ✅ 已有 | `src/core/expressions.js` + `src/service/library.js`（M15）：CHARX 自动解包 `expressions/`、编辑器管理页与 `[mood:...]` 角标切换 |
+| 表情图 / 立绘切换与多图回复 | ✅ 已有 | `src/core/expressions.js` + `src/core/mediaAssets.js` + `src/service/library.js`（M15/M16）：CHARX `expressions/` 与 `scenes/` 拆解、Caveduck `media.expressions` 语义描述与本地化、`[mood:...]` 角标与 `multiImageReply` 段落内嵌多图展示 |
 | `tavern-home` 加固移植（加分项） | ✅ 已有 | `src/core/regex.js` ReDoS 护栏、`src/core/conditionExpr.js` 零 eval 求值器、`src/core/text.js` 流式 `<thinking>` 分流、`src/providers/openai.js` `[DONE]` 后尾包容错与截断标记、`src/core/retry.js` 瞬态退避重试 |
 
-测试口径：`package.json` 已串联 `m0`–`m15` + `providers`，`npm test` 共 **491 项**（42 + 71 + 58 + 38 + 43 + 28 + 19 + 14 + 38 + 15 + 13 + 5 + 44 + 11 + 24 + 17 + 11），全绿。
+测试口径：`package.json` 已串联 `m0`–`m16` + `providers`，`npm test` 共 **507 项**（42 + 71 + 58 + 38 + 43 + 28 + 19 + 14 + 38 + 15 + 13 + 5 + 44 + 11 + 24 + 17 + 13 + 14），全绿。
 
 ## 4. 缺口矩阵
 

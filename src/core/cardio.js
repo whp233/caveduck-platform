@@ -151,10 +151,11 @@ export function filenameFor(card, ext) {
 /**
  * 导出。
  * @param {object} card
- * @param {{format?:'png'|'charx'|'json', avatar?:Buffer|null, spec?:'v3'|'v2'}} opts
+ * @param {{format?:'png'|'charx'|'json', avatar?:Buffer|null, spec?:'v3'|'v2',
+ *          extraAssets?:Array<{name:string,data:Buffer,ext?:string,emotion?:string}>}} opts
  * @returns {{ data:Buffer, mime:string, ext:string, filename:string, dropped:string[] }}
  */
-export function exportBuffer(card, { format = 'png', avatar = null, spec = 'v3' } = {}) {
+export function exportBuffer(card, { format = 'png', avatar = null, spec = 'v3', extraAssets = [] } = {}) {
   if (!FORMATS.includes(format)) throw new Error(`导出格式只能是 ${FORMATS.join(' / ')}`);
   const v3 = normalizeCard(card).card;
   const dropped = [];
@@ -188,6 +189,23 @@ export function exportBuffer(card, { format = 'png', avatar = null, spec = 'v3' 
     assets.push({ name: 'assets/icon/main.png', data: avatar, compress: false });
     if (!cardAssets.some((a) => a?.type === 'icon')) {
       cardAssets.unshift({ type: 'icon', name: 'main', uri: 'embeded://assets/icon/main.png', ext });
+    }
+  }
+  // 表情差分 / 情境图：包内放 assets/expressions/<emotion>.<ext> 或 assets/scenes/<tag>.<ext>，并登记 embeded:// 引用
+  for (const item of extraAssets) {
+    if (!item?.name || !item?.data) continue;
+    const assetType = item.type === 'scene' ? 'scene' : 'emotion';
+    const tag = String(item.tag ?? item.emotion ?? path.basename(item.name).replace(/\.[^.]+$/, '')).trim();
+    const ext = String(item.ext ?? path.extname(item.name).slice(1) ?? 'png').toLowerCase() || 'png';
+    assets.push({ name: item.name, data: Buffer.isBuffer(item.data) ? item.data : Buffer.from(item.data), compress: false });
+    if (tag && !cardAssets.some((a) => a?.type === assetType && a?.name === tag)) {
+      cardAssets.push({
+        type: assetType,
+        name: tag,
+        ...(item.desc ? { desc: String(item.desc) } : {}),
+        uri: `embeded://${item.name}`,
+        ext,
+      });
     }
   }
   const packedCard = { ...v3, data: { ...v3.data, assets: cardAssets } };

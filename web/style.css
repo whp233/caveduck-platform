@@ -574,7 +574,8 @@ body.dragging::after {
   font-size: 64px; font-weight: 600; color: var(--ink-3);
   border: 1px solid var(--line);
 }
-.portrait img { inline-size: 100%; block-size: 100%; object-fit: cover; }
+.portrait img,
+.portrait video { inline-size: 100%; block-size: 100%; object-fit: cover; }
 .hero-text { display: grid; gap: 12px; align-content: start; padding-top: 6px; }
 .hero-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
 .hero-actions .spacer { flex: 1; }
@@ -1118,6 +1119,25 @@ body.dragging::after {
   background: var(--surface-2);
   border: 1px solid var(--line);
 }
+video.rich-cover { block-size: 112px; inline-size: 84px; object-fit: cover; }
+
+/* 原站富文本正文：保留其内联样式，但限制高度并让媒体自适应列宽 */
+#card-excerpt.rich-html {
+  max-block-size: 560px;
+  overflow: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+#card-excerpt.rich-html img,
+#card-excerpt.rich-html video {
+  max-inline-size: 100%;
+  block-size: auto;
+  border-radius: 6px;
+}
+#card-excerpt.rich-html p { margin: 0 0 .7em; }
+#card-excerpt.rich-html :is(h1, h2, h3) { line-height: 1.35; }
 .rich-box {
   padding: 10px 12px;
   background: var(--surface-2);
@@ -1362,7 +1382,36 @@ body.dragging::after {
   border: 1px solid var(--line); border-radius: var(--r-sm); padding: 8px;
   background: var(--surface); display: flex; flex-direction: column; gap: 6px; align-items: center;
 }
-.expr-card img { width: 100%; height: 110px; object-fit: cover; border-radius: 6px; }
+.expr-card img,
+.expr-card video { width: 100%; height: 110px; object-fit: cover; border-radius: 6px; }
+.msg-scene-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 240px));
+  gap: 8px;
+  margin-top: 8px;
+}
+.msg-scene-fig {
+  margin: 10px 0;
+  max-width: 340px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  overflow: hidden;
+  background: var(--surface);
+}
+.msg-scene-gallery .msg-scene-fig { margin: 0; max-width: none; }
+.msg-scene-fig img,
+.msg-scene-fig video {
+  display: block;
+  width: 100%;
+  max-height: 240px;
+  object-fit: cover;
+}
+.msg-scene-fig figcaption {
+  padding: 4px 8px;
+  font-size: var(--fs-micro);
+  color: var(--ink-3);
+  border-top: 1px solid var(--line);
+}
 .mem-item.flex {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
 }

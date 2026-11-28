@@ -25,7 +25,10 @@ import { matchLorebook, LOREBOOK_DEFAULTS } from '../core/lorebook.js';
 import { buildKnobDirectives, normalizeKnobs, KNOB_CATALOG } from '../core/knobs.js';
 import { resolveBuiltinPreset } from '../core/promptPresets.js';
 import { buildGroupSelectMessages, parseGroupSelection, selectGroupSpeakers } from '../core/group.js';
-import { extractExpressionMap, extractMood, buildExpressionDirective } from '../core/expressions.js';
+import {
+  extractExpressionMap, extractMood, buildExpressionDirective,
+  extractSceneMediaList, buildSceneImagesDirective, extractSceneImages,
+} from '../core/expressions.js';
 import { classifyError, decideRetry } from '../core/retry.js';
 import { scrubLoneSurrogates } from '../core/text.js';
 import {
@@ -292,6 +295,7 @@ export class ChatService {
       characterName: character?.name ?? '',
       avatarUrl: character?.avatar_path ? `/assets/${character.avatar_path.split('/').pop()}` : null,
       expressions: character ? extractExpressionMap(character.card) : {},
+      sceneMedia: character ? extractSceneMediaList(character.card) : [],
       voice: character?.card?.data?.extensions?.caveduck?.voice ?? null,
       isGroup: !!chat.is_group,
       groupMode: chat.group_mode ?? 'natural',
@@ -651,12 +655,14 @@ export class ChatService {
 
     const exprMap = extractExpressionMap(character.card);
     const exprDirective = skipStateProtocol ? '' : buildExpressionDirective(exprMap);
+    const sceneMedia = extractSceneMediaList(character.card, { includeExpressionsFallback: true });
+    const sceneDirective = skipStateProtocol ? '' : buildSceneImagesDirective(sceneMedia, { enabled: !!knobDir.knobs.multiImageReply });
     const stateProtocolBase = skipStateProtocol
       ? ''
       : (String(settings.stateProtocol ?? '').trim()
         ? settings.stateProtocol
         : buildStateProtocol(spec, state));
-    const stateProtocol = [stateProtocolBase, knobDir.postHistoryAppend, exprDirective].filter(Boolean).join('\n\n');
+    const stateProtocol = [stateProtocolBase, knobDir.postHistoryAppend, exprDirective, sceneDirective].filter(Boolean).join('\n\n');
 
     const presetRules = preset?.writingRules !== undefined && preset.writingRules !== ''
       ? preset.writingRules
@@ -706,6 +712,8 @@ export class ChatService {
       chat, character, personal, world, settings, prompt, retrieval: hits,
       lorebookHits: lore.hits, knobs: knobDir.knobs, spec, state,
       expressions: exprMap,
+      sceneMedia,
+      multiImageReply: !!knobDir.knobs.multiImageReply,
       preset: preset ? { id: preset.id, name: preset.name } : null,
       retrievalNote: retrievalNote || (settings.retrieval ? 'fts' : 'off'),
       regexRules,
@@ -986,6 +994,8 @@ export class ChatService {
         characterId: sp.characterId,
         speakerName: chat.is_group ? sp.name : (spChar?.name ?? ''),
         expressions: prepared.expressions,
+        sceneMedia: prepared.sceneMedia,
+        multiImageReply: prepared.multiImageReply,
         directorPlan: dirPlan,
         prompt: prepared.prompt,
         settings: prepared.settings,
@@ -1034,6 +1044,8 @@ export class ChatService {
       characterId: chosen.characterId,
       speakerName: chat.is_group ? chosen.name : (ch?.name ?? ''),
       expressions: prepared.expressions,
+      sceneMedia: prepared.sceneMedia,
+      multiImageReply: prepared.multiImageReply,
       prompt: prepared.prompt,
       settings: prepared.settings,
       spec: prepared.spec,
@@ -1091,7 +1103,7 @@ export class ChatService {
     this._afterRollback(chatId);
 
     const retrieval = await this.planRetrieval(chatId, inputMsg.body);
-    const { settings, prompt, spec, state } = this.prepare(chatId, inputMsg.body, {
+    const prepared = this.prepare(chatId, inputMsg.body, {
       historyBefore: inputMsg.id,
       retrievalHits: retrieval.hits,
       retrievalNote: retrieval.note,
@@ -1099,8 +1111,18 @@ export class ChatService {
     });
 
     yield { type: 'rolled-back', removedFrom };
-    yield { type: 'prompt', report: prompt.report, retrieval: retrievalInfo(retrieval) };
-    yield* this._streamAssistant({ chatId, prompt, settings, spec, prevState: state, signal });
+    yield { type: 'prompt', report: prepared.prompt.report, retrieval: retrievalInfo(retrieval) };
+    yield* this._streamAssistant({
+      chatId,
+      expressions: prepared.expressions,
+      sceneMedia: prepared.sceneMedia,
+      multiImageReply: prepared.multiImageReply,
+      prompt: prepared.prompt,
+      settings: prepared.settings,
+      spec: prepared.spec,
+      prevState: prepared.state,
+      signal,
+    });
   }
 
   /**
@@ -1115,14 +1137,23 @@ export class ChatService {
       throw Object.assign(new Error('最后一条不是助手回复，没法续写'), { status: 400 });
     }
 
-    const { settings, prompt, spec, state } = this.prepare(chatId, '', {
+    const prepared = this.prepare(chatId, '', {
       allowEmptyInput: true,
       skipStateProtocol: true,
     });
 
-    yield { type: 'prompt', report: prompt.report };
+    yield { type: 'prompt', report: prepared.prompt.report };
     yield* this._streamAssistant({
-      chatId, prompt, settings, spec, prevState: state, signal, appendTo: last,
+      chatId,
+      expressions: prepared.expressions,
+      sceneMedia: prepared.sceneMedia,
+      multiImageReply: false,
+      prompt: prepared.prompt,
+      settings: prepared.settings,
+      spec: prepared.spec,
+      prevState: prepared.state,
+      signal,
+      appendTo: last,
     });
   }
 
@@ -1207,17 +1238,20 @@ export class ChatService {
         }];
 
     const { state: baseState } = this._replayState(chatId, { beforeId: target.id });
-    const { settings, prompt, spec } = this.prepare(chatId, inputMsg.body, {
+    const prepared = this.prepare(chatId, inputMsg.body, {
       historyBefore: inputMsg.id,
       stateOverride: baseState,
     });
 
-    yield { type: 'prompt', report: prompt.report };
+    yield { type: 'prompt', report: prepared.prompt.report };
     yield* this._streamAssistant({
       chatId,
-      prompt,
-      settings,
-      spec,
+      expressions: prepared.expressions,
+      sceneMedia: prepared.sceneMedia,
+      multiImageReply: prepared.multiImageReply,
+      prompt: prepared.prompt,
+      settings: prepared.settings,
+      spec: prepared.spec,
       prevState: baseState,
       signal,
       replaceTarget: { target, existingVariants },
@@ -1271,7 +1305,8 @@ export class ChatService {
 
   /** 一轮生成的公共后半段：瞬时重试 + 工具调用循环 + 流式输出 + 表情/状态提取 + 落库。 */
   async *_streamAssistant({
-    chatId, characterId = null, speakerName = '', expressions = null, directorPlan = null,
+    chatId, characterId = null, speakerName = '', expressions = null, sceneMedia = null,
+    multiImageReply = false, directorPlan = null,
     prompt, settings, spec, prevState, signal, appendTo = null, replaceTarget = null,
   }) {
     const startedAt = Date.now();
@@ -1435,6 +1470,15 @@ export class ChatService {
       yield { type: 'mood', mood: exprResult.mood, url: exprResult.url, characterId };
     }
 
+    const sceneResult = extractSceneImages(body, sceneMedia ?? [], {
+      maxImages: 4,
+      allowHeuristic: !!multiImageReply,
+    });
+    if (sceneResult.body !== body) body = sceneResult.body;
+    if (sceneResult.images.length) {
+      yield { type: 'scene_images', images: sceneResult.images, characterId };
+    }
+
     const estTotal = prompt?.report?.estimatedTokens || 0;
     const actualPrompt = Number(usage?.prompt_tokens ?? usage?.input_tokens ?? 0);
     const segmentBreakdown = (actualPrompt > 0 && estTotal > 0 && Array.isArray(prompt?.report?.segments))
@@ -1454,6 +1498,7 @@ export class ChatService {
       ...(reasoning.trim() ? { reasoning: reasoning.trim() } : {}),
       ...(spec ? { stateFound, stateExtracted } : {}),
       ...(exprResult.mood ? { mood: exprResult.mood } : {}),
+      ...(sceneResult.images.length ? { sceneImages: sceneResult.images } : {}),
       ...(directorPlan ? { director: directorPlan } : {}),
       ...(toolTrace.length ? { toolCalls: toolTrace } : {}),
       ...(failure && !aborted ? { error: failure.message } : {}),
@@ -1491,13 +1536,23 @@ export class ChatService {
     } else if (appendTo) {
       const combinedBody = `${appendTo.body ?? ''}${body}`;
       const combinedRaw = `${appendTo.raw ?? appendTo.body ?? ''}${raw.trim()}`;
+      const prevImgs = Array.isArray(appendTo.meta?.sceneImages) ? appendTo.meta.sceneImages : [];
+      const mergedImgs = [...prevImgs];
+      for (const img of sceneResult.images) {
+        if (!mergedImgs.some((x) => x.url === img.url)) mergedImgs.push(img);
+      }
       assistant = messages.updateMessage(this.db, appendTo.id, {
         body: combinedBody,
         raw: combinedRaw || null,
         ...(stateInfo && Object.keys(stateInfo.applied).length
           ? { statePatch: { ...(appendTo.state_patch ?? {}), ...stateInfo.applied } }
           : {}),
-        meta: { ...(appendTo.meta ?? {}), ...meta, continued: true },
+        meta: {
+          ...(appendTo.meta ?? {}),
+          ...meta,
+          ...(mergedImgs.length ? { sceneImages: mergedImgs.slice(0, 6) } : {}),
+          continued: true,
+        },
       });
     } else if (body || (stateInfo && Object.keys(stateInfo.applied).length)) {
       assistant = messages.appendMessage(this.db, {

@@ -19,6 +19,7 @@ import { writeCharacterBook } from './lorebook.js';
 import { splitState } from './state.js';
 import { extractJsonObject, isPlainObject } from './json.js';
 import { DEFAULT_WIDGET_TEMPLATE } from './presets.js';
+import { extractCaveduckMedia } from './mediaAssets.js';
 
 export const SOURCE_FORMATS = /** @type {const} */ ([
   'caveduck-debug', 'caveduck-public', 'eden-work', 'eden-chat',
@@ -298,11 +299,12 @@ function parseCaveduckPublic(raw, { name = '' } = {}) {
   const picked = loc || details;
 
   const charName = String(name || picked.char_name || details.char_name || raw.name || '未命名角色').trim();
-  const shortDesc = htmlToText(picked.short_description ?? picked.short_desc ?? details.short_description ?? details.short_desc ?? '');
-  const userDescText = htmlToText(picked.user_desc ?? details.user_desc ?? '');
-  const longDescText = htmlToText(picked.desc ?? picked.long_desc ?? picked.long_description ?? details.desc ?? details.long_desc ?? details.long_description ?? '');
+  // 译文对象经常给空字符串而不是缺字段，必须用 || 逐字段回退，?? 会把空串当成有效值
+  const shortDesc = htmlToText(picked.short_description || picked.short_desc || details.short_description || details.short_desc || '');
+  const userDescText = htmlToText(picked.user_desc || details.user_desc || '');
+  const longDescText = htmlToText(picked.desc || picked.long_desc || picked.long_description || details.desc || details.long_desc || details.long_description || '');
   const descText = [userDescText, longDescText && longDescText !== userDescText ? longDescText : ''].filter(Boolean).join('\n\n');
-  const commentHtml = String(picked.creator_comment ?? details.creator_comment ?? '');
+  const commentHtml = String(picked.creator_comment || details.creator_comment || '');
   const commentText = htmlToText(commentHtml);
 
   const prologuesRaw = Array.isArray(raw.prologues)
@@ -317,19 +319,29 @@ function parseCaveduckPublic(raw, { name = '' } = {}) {
     const { data: pLoc } = pickLocaleMap(pl?.details_translated, locale ? [locale, 'zh-hans', 'en'] : undefined);
     const pPicked = pLoc || pd;
     if (!firstScenario) {
-      firstScenario = htmlToText(pPicked.short_description ?? pd.short_description ?? '');
+      firstScenario = htmlToText(pPicked.short_description || pd.short_description || '');
     }
-    const content = String(pPicked.first_chat_content ?? pd.first_chat_content ?? pPicked.structured_content ?? '').trim();
+    const content = String(pPicked.first_chat_content || pd.first_chat_content || pPicked.structured_content || '').trim();
     if (content) greetings.push(content);
     if (!widget) widget = buildWidgetFromCaveduckPrologue(pl);
   }
 
   const tags = Array.isArray(raw.tags) ? raw.tags.map(String).filter(Boolean) : [];
-  const avatarUrl = String(raw.image || raw.image_media?.url || raw.icon || '').trim();
+  // 头像优先 poster（静态 webp，比 GIF 轻且不动），没有才退回静态图。
+  // 原写法 raw.image_media?.url 是错的：image_media 里只有 files[]，没有 url。
+  const media = extractCaveduckMedia(raw);
+  const avatarUrl = String(media.cover?.poster?.url || media.cover?.static?.url || '').trim();
   const warnings = [];
   if (raw.world_scenario_uuid) {
     warnings.push(`原卡关联了独立世界场景 UUID：${raw.world_scenario_uuid}（Caveduck 公开接口不含世界正文，可用个人 debug 会话补拉）`);
   }
+
+  // 正文 HTML 原样留一份：详情页渲染时复刻原站图文排版（入库时内嵌图会换成本地路径）
+  const rawUserDesc = picked.user_desc || details.user_desc || '';
+  const rawLongDesc = picked.desc || picked.long_desc || picked.long_description || details.desc || details.long_desc || details.long_description || '';
+  const sourceHtml = {};
+  if (typeof rawUserDesc === 'string' && /<[a-z][^>]*>/i.test(rawUserDesc)) sourceHtml.user_desc = rawUserDesc;
+  if (typeof rawLongDesc === 'string' && /<[a-z][^>]*>/i.test(rawLongDesc)) sourceHtml.desc = rawLongDesc;
 
   return {
     sourceFormat: 'caveduck-public',
@@ -345,6 +357,8 @@ function parseCaveduckPublic(raw, { name = '' } = {}) {
         has_dice: !!raw.has_dice,
         num_expressions: Number(raw.num_expressions ?? 0) || 0,
         source: raw.uuid ? `https://caveduck.io/characters/${raw.uuid}` : '',
+        media,
+        ...(Object.keys(sourceHtml).length ? { source_html: sourceHtml } : {}),
       },
     },
     sections: {

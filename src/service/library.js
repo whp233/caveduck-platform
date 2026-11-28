@@ -19,7 +19,10 @@ import {
 } from '../core/sections.js';
 import { writeCharacterBook } from '../core/lorebook.js';
 import { listPresets, applyPreset as applyCardPreset } from '../core/presets.js';
-import { extractExpressionMap, normalizeEmotionName } from '../core/expressions.js';
+import {
+  extractExpressionMap, normalizeEmotionName,
+  extractSceneMediaList, normalizeSceneTag,
+} from '../core/expressions.js';
 import { unpackCharx } from '../core/charx.js';
 
 export const DEFAULT_DATA_DIR = path.join(import.meta.dirname, '..', '..', 'data');
@@ -131,6 +134,9 @@ export class Library {
       card: character.card,
       check,
       expressions: extractExpressionMap(character.card),
+      sceneMedia: extractSceneMediaList(character.card),
+      media: character.card?.data?.extensions?.caveduck?.media ?? null,
+      sourceHtml: character.card?.data?.extensions?.caveduck?.source_html ?? null,
       voice: character.card?.data?.extensions?.caveduck?.voice ?? null,
     };
   }
@@ -159,25 +165,41 @@ export class Library {
     const avatarPath = result.avatar ? writeAvatar(this.dataDir, id, result.avatar) : null;
     const card = result.card;
 
-    // 从 .charx 解出情绪/表情差分资产落盘，登记成可直连 URL
+    // 从 .charx 解出情绪/表情差分与情境多图资产落盘，登记成可直连 URL
     if (result.format === 'charx') {
       try {
         const pack = unpackCharx(buf);
         const exprAssets = [];
+        const sceneAssets = [];
         for (const [assetName, data] of pack.files) {
-          const hit = /(?:^|\/)(?:expressions?|emotions?)\/([^/]+)\.(png|jpe?g|webp|gif|avif)$/i.exec(assetName);
-          if (!hit) continue;
-          const emo = normalizeEmotionName(hit[1]);
-          if (!emo) continue;
-          const ext = hit[2].toLowerCase().replace('jpeg', 'jpg');
-          const rel = this.saveAsset(`expressions/${id}`, emo, { data, ext });
-          exprAssets.push({ type: 'emotion', name: emo, uri: `/assets/${rel.replace(/^assets\//, '')}`, ext });
+          const exprHit = /(?:^|\/)(?:expressions?|emotions?)\/([^/]+)\.(png|jpe?g|webp|gif|avif)$/i.exec(assetName);
+          if (exprHit) {
+            const emo = normalizeEmotionName(exprHit[1]);
+            if (!emo) continue;
+            const ext = exprHit[2].toLowerCase().replace('jpeg', 'jpg');
+            const rel = this.saveAsset(`expressions/${id}`, emo, { data, ext });
+            exprAssets.push({ type: 'emotion', name: emo, uri: `/assets/${rel.replace(/^assets\//, '')}`, ext });
+            continue;
+          }
+          const sceneHit = /(?:^|\/)(?:scenes?|media|gallery|cg)\/([^/]+)\.(png|jpe?g|webp|gif|avif)$/i.exec(assetName);
+          if (sceneHit) {
+            const tag = normalizeSceneTag(sceneHit[1]);
+            if (!tag) continue;
+            const ext = sceneHit[2].toLowerCase().replace('jpeg', 'jpg');
+            const rel = this.saveAsset(`scenes/${id}`, tag, { data, ext });
+            sceneAssets.push({ type: 'scene', name: tag, desc: sceneHit[1], uri: `/assets/${rel.replace(/^assets\//, '')}`, ext });
+          }
         }
-        if (exprAssets.length) {
-          const rest = (card.data.assets ?? []).filter((a) => !['emotion', 'expression', 'x_expression', 'sprite'].includes(String(a?.type ?? '').toLowerCase()));
-          card.data.assets = [...rest, ...exprAssets];
+        if (exprAssets.length || sceneAssets.length) {
+          const rest = (card.data.assets ?? []).filter((a) => {
+            const t = String(a?.type ?? '').toLowerCase();
+            if (exprAssets.length && ['emotion', 'expression', 'x_expression', 'sprite'].includes(t)) return false;
+            if (sceneAssets.length && ['scene', 'media', 'gallery', 'cg'].includes(t)) return false;
+            return true;
+          });
+          card.data.assets = [...rest, ...exprAssets, ...sceneAssets];
         }
-      } catch { /* 表情拆解不影响主卡入库 */ }
+      } catch { /* 表情/情境图拆解不影响主卡入库 */ }
     }
 
     const name2 = name || cardName(card, '未命名');
@@ -211,7 +233,19 @@ export class Library {
     return rel;
   }
 
-  /** 读取/上传/删除角色表情差分图 + 音色绑定。 */
+  _mutateCard(id, fn) {
+    const row = chars.getCharacter(this.store.db, id);
+    if (!row) return null;
+    const card = structuredClone(row.card);
+    card.data = card.data ?? {};
+    card.data.extensions = card.data.extensions ?? {};
+    card.data.extensions.caveduck = card.data.extensions.caveduck ?? {};
+    fn(card, row);
+    chars.updateCharacter(this.store.db, id, { card });
+    return card;
+  }
+
+  /** 读取/上传/删除角色表情差分图、情境多图库 + 音色绑定。 */
   listExpressions(id) {
     const row = chars.getCharacter(this.store.db, id);
     if (!row) return null;
@@ -219,58 +253,86 @@ export class Library {
   }
 
   setExpression(id, emotion, { data, ext = 'png' } = {}) {
-    const row = chars.getCharacter(this.store.db, id);
-    if (!row) return null;
     const emo = normalizeEmotionName(emotion);
     if (!emo) throw Object.assign(new Error('请指定有效的情绪标签（如 happy / sad / shy）'), { status: 400 });
-    const rel = this.saveAsset(`expressions/${id}`, emo, { data, ext });
-    const url = `/assets/${rel.replace(/^assets\//, '')}`;
-    const card = structuredClone(row.card);
-    card.data = card.data ?? {};
-    const assets = Array.isArray(card.data.assets) ? card.data.assets.filter((a) => !(String(a?.type ?? '').toLowerCase() === 'emotion' && normalizeEmotionName(a?.name) === emo)) : [];
-    assets.push({ type: 'emotion', name: emo, uri: url, ext });
-    card.data.assets = assets;
-    card.data.extensions = card.data.extensions ?? {};
-    card.data.extensions.caveduck = card.data.extensions.caveduck ?? {};
-    card.data.extensions.caveduck.expressions = {
-      ...(card.data.extensions.caveduck.expressions ?? {}),
-      [emo]: url,
-    };
-    chars.updateCharacter(this.store.db, id, { card });
-    return this.listExpressions(id);
+    const card = this._mutateCard(id, (c) => {
+      const rel = this.saveAsset(`expressions/${id}`, emo, { data, ext });
+      const url = `/assets/${rel.replace(/^assets\//, '')}`;
+      const assets = Array.isArray(c.data.assets)
+        ? c.data.assets.filter((a) => !(String(a?.type ?? '').toLowerCase() === 'emotion' && normalizeEmotionName(a?.name) === emo))
+        : [];
+      assets.push({ type: 'emotion', name: emo, uri: url, ext });
+      c.data.assets = assets;
+      c.data.extensions.caveduck.expressions = {
+        ...(c.data.extensions.caveduck.expressions ?? {}),
+        [emo]: url,
+      };
+    });
+    return card ? extractExpressionMap(card) : null;
   }
 
   deleteExpression(id, emotion) {
+    const emo = normalizeEmotionName(emotion);
+    const card = this._mutateCard(id, (c) => {
+      if (Array.isArray(c.data.assets)) {
+        c.data.assets = c.data.assets.filter((a) => !(String(a?.type ?? '').toLowerCase() === 'emotion' && normalizeEmotionName(a?.name) === emo));
+      }
+      if (c.data.extensions.caveduck.expressions) delete c.data.extensions.caveduck.expressions[emo];
+    });
+    return card ? extractExpressionMap(card) : null;
+  }
+
+  listSceneMedia(id) {
     const row = chars.getCharacter(this.store.db, id);
     if (!row) return null;
-    const emo = normalizeEmotionName(emotion);
-    const card = structuredClone(row.card);
-    if (Array.isArray(card.data?.assets)) {
-      card.data.assets = card.data.assets.filter((a) => !(String(a?.type ?? '').toLowerCase() === 'emotion' && normalizeEmotionName(a?.name) === emo));
-    }
-    if (card.data?.extensions?.caveduck?.expressions) {
-      delete card.data.extensions.caveduck.expressions[emo];
-    }
-    chars.updateCharacter(this.store.db, id, { card });
-    return this.listExpressions(id);
+    return extractSceneMediaList(row.card);
+  }
+
+  addSceneMedia(id, { tag = '', caption = '', data, ext = 'png' } = {}) {
+    const cleanTag = normalizeSceneTag(tag || caption);
+    if (!cleanTag) throw Object.assign(new Error('请指定有效的情境图标签（如 clocktower / rain_alley）'), { status: 400 });
+    const desc = String(caption || tag || cleanTag).trim();
+    const card = this._mutateCard(id, (c) => {
+      const rel = this.saveAsset(`scenes/${id}`, cleanTag, { data, ext });
+      const url = `/assets/${rel.replace(/^assets\//, '')}`;
+      const assets = Array.isArray(c.data.assets)
+        ? c.data.assets.filter((a) => !(String(a?.type ?? '').toLowerCase() === 'scene' && normalizeSceneTag(a?.name) === cleanTag))
+        : [];
+      assets.push({ type: 'scene', name: cleanTag, desc, uri: url, ext });
+      c.data.assets = assets;
+      const prev = Array.isArray(c.data.extensions.caveduck.sceneMedia) ? c.data.extensions.caveduck.sceneMedia : [];
+      c.data.extensions.caveduck.sceneMedia = [
+        ...prev.filter((m) => normalizeSceneTag(m?.tag ?? m?.name) !== cleanTag),
+        { tag: cleanTag, caption: desc, url },
+      ];
+    });
+    return card ? extractSceneMediaList(card) : null;
+  }
+
+  deleteSceneMedia(id, tag) {
+    const cleanTag = normalizeSceneTag(tag);
+    const card = this._mutateCard(id, (c) => {
+      if (Array.isArray(c.data.assets)) {
+        c.data.assets = c.data.assets.filter((a) => !(String(a?.type ?? '').toLowerCase() === 'scene' && normalizeSceneTag(a?.name) === cleanTag));
+      }
+      if (Array.isArray(c.data.extensions.caveduck.sceneMedia)) {
+        c.data.extensions.caveduck.sceneMedia = c.data.extensions.caveduck.sceneMedia.filter((m) => normalizeSceneTag(m?.tag ?? m?.name) !== cleanTag);
+      }
+    });
+    return card ? extractSceneMediaList(card) : null;
   }
 
   updateVoice(id, voice = {}) {
-    const row = chars.getCharacter(this.store.db, id);
-    if (!row) return null;
-    const card = structuredClone(row.card);
-    card.data = card.data ?? {};
-    card.data.extensions = card.data.extensions ?? {};
-    card.data.extensions.caveduck = card.data.extensions.caveduck ?? {};
-    card.data.extensions.caveduck.voice = {
-      provider: String(voice.provider ?? '').trim(),
-      voice: String(voice.voice ?? '').trim(),
-      speed: Number.isFinite(Number(voice.speed)) ? Number(voice.speed) : 1.0,
-      pitch: Number.isFinite(Number(voice.pitch)) ? Number(voice.pitch) : 1.0,
-      lang: String(voice.lang ?? '').trim(),
-    };
-    chars.updateCharacter(this.store.db, id, { card });
-    return this.editor(id);
+    const card = this._mutateCard(id, (c) => {
+      c.data.extensions.caveduck.voice = {
+        provider: String(voice.provider ?? '').trim(),
+        voice: String(voice.voice ?? '').trim(),
+        speed: Number.isFinite(Number(voice.speed)) ? Number(voice.speed) : 1.0,
+        pitch: Number.isFinite(Number(voice.pitch)) ? Number(voice.pitch) : 1.0,
+        lang: String(voice.lang ?? '').trim(),
+      };
+    });
+    return card ? this.editor(id) : null;
   }
 
   importFile(file, opts = {}) {
@@ -309,6 +371,7 @@ export class Library {
       book: card?.data?.character_book ? JSON.parse(JSON.stringify(card.data.character_book)) : null,
       alternateGreetings: Array.isArray(card?.data?.alternate_greetings) ? [...card.data.alternate_greetings] : [],
       expressions: extractExpressionMap(card),
+      sceneMedia: extractSceneMediaList(card),
       voice: card?.data?.extensions?.caveduck?.voice ?? {},
       presets: listPresets(),
       worlds: chars.listWorlds(this.store.db).map((w) => ({
@@ -471,9 +534,42 @@ export class Library {
     const row = chars.getCharacter(this.store.db, id);
     if (!row) return null;
     const avatar = row.avatar_path ? this.readAvatar(row.avatar_path) : null;
-    const out = exportBuffer(row.card, { format, spec, avatar });
+
+    // CHARX 能带多文件：把本地表情差分与情境多图原样打回 assets/expressions/<key> 与 assets/scenes/<tag>，
+    // 与 importBytes 的解析路径对称，导出再导入不丢立绘/配图。
+    const extraAssets = [];
+    if (format === 'charx') {
+      for (const [emotion, uri] of Object.entries(extractExpressionMap(row.card))) {
+        const rel = this.localAssetRel(uri);
+        if (!rel) continue;
+        const data = this.readAvatar(rel);
+        if (!data) continue;
+        const ext = path.extname(rel).slice(1).toLowerCase() || 'png';
+        extraAssets.push({ type: 'emotion', name: `assets/expressions/${emotion}.${ext}`, data, ext, emotion });
+      }
+      for (const s of extractSceneMediaList(row.card)) {
+        const rel = this.localAssetRel(s.url);
+        if (!rel) continue;
+        const data = this.readAvatar(rel);
+        if (!data) continue;
+        const ext = path.extname(rel).slice(1).toLowerCase() || 'png';
+        extraAssets.push({ type: 'scene', name: `assets/scenes/${s.tag}.${ext}`, data, ext, tag: s.tag, desc: s.caption });
+      }
+    }
+
+    const out = exportBuffer(row.card, { format, spec, avatar, extraAssets });
     const filename = out.filename || filenameFor(row.card, out.ext);
     return { ...out, filename };
+  }
+
+  /** /assets/a/b.png 或 assets/a/b.png → data 目录内的相对路径；越界/非本地返回 null。 */
+  localAssetRel(uri = '') {
+    const s = String(uri ?? '').trim();
+    const rel = s.startsWith(ASSET_URL_PREFIX) ? `assets/${s.slice(ASSET_URL_PREFIX.length)}` : s.startsWith('assets/') ? s : '';
+    if (!rel) return null;
+    const abs = path.resolve(this.dataDir, rel);
+    if (!abs.startsWith(path.resolve(this.dataDir) + path.sep)) return null;
+    return rel;
   }
 
   readAvatar(relPath) {

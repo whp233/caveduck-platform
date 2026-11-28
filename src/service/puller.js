@@ -8,6 +8,7 @@ import { DeriveService } from './derive.js';
 import { htmlToText } from '../core/derive.js';
 import { classifyUniversalUrl, chubApiUrl, parseUniversalResponse } from '../core/universalImport.js';
 import { normalizePlatform, resolvePlatformAuth } from './platformAuth.js';
+import { extFromMime, mediaDownloadPlan, mediaLocalName, applyMediaDownloads, rewriteHtmlImageUrls, sniffMediaExt, extractCaveduckMedia } from '../core/mediaAssets.js';
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
@@ -105,9 +106,11 @@ async function fetchAvatar(url, { fetchImpl = fetch } = {}) {
     const res = await fetchImpl(url, { headers: { 'user-agent': BROWSER_UA } });
     if (!res.ok) return null;
     const ct = String(res.headers?.get?.('content-type') ?? '').toLowerCase();
+    if (ct.startsWith('video/')) return null;   // mp4 不能当头像，别把视频字节存成图片
     const arr = new Uint8Array(await res.arrayBuffer());
     if (arr.length < 32) return null;
-    const ext = ct.includes('webp') ? 'webp' : ct.includes('jpeg') || ct.includes('jpg') ? 'jpg' : 'png';
+    const ext = extFromMime(ct, url) || 'png';
+    if (!['png', 'jpg', 'webp', 'gif', 'avif'].includes(ext)) return null;
     return { data: Buffer.from(arr), ext };
   } catch {
     return null;
@@ -270,6 +273,103 @@ export class PlatformPuller {
     this.intervalMs = intervalMs;
   }
 
+  /**
+   * 把卡里登记的 Caveduck 媒体清单（extensions.caveduck.media）搬进本地：
+   * 封面多形态（GIF / MP4 / WebP 海报 / 缩略）、表情差分、正文 HTML 内嵌图。
+   * 单个文件失败只记账不中断；全部失败也返回计数，由调用方写 warning。
+   */
+  async _materializeCaveduckMedia(character, {
+    includeVideo = true,
+    maxExpressions = 40,
+    maxInline = 20,
+    maxBytes = 12 * 1024 * 1024,
+    concurrency = 4,
+  } = {}) {
+    const card = character?.card;
+    const media = card?.data?.extensions?.caveduck?.media;
+    if (!character?.id || !media) return null;
+
+    const plan = mediaDownloadPlan(media, { includeVideo, maxExpressions, maxInline });
+    if (!plan.length) return null;
+
+    const done = [];
+    const failed = [];
+    const queue = [...plan];
+    // 同一 URL 常被多个槽位引用（Caveduck 的 main image 就等于封面），只下载一次
+    const inflight = new Map();
+
+    const download = async (item) => {
+      const res = await this.fetch(item.url, {
+        headers: { 'user-agent': BROWSER_UA, referer: 'https://caveduck.io/' },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const len = Number(res.headers?.get?.('content-length') ?? 0);
+      if (len && len > maxBytes) throw new Error(`超过 ${maxBytes} 字节上限`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > maxBytes) throw new Error(`超过 ${maxBytes} 字节上限`);
+      const ct = String(res.headers?.get?.('content-type') ?? '').split(';')[0].trim();
+      const ext = extFromMime(ct, item.url) || item.ext || sniffMediaExt(buf) || 'bin';
+      const rel = this.library.saveAsset(`chars/${character.id}`, mediaLocalName(item), { data: buf, ext });
+      return {
+        localUrl: `/assets/${rel.replace(/^assets\//, '')}`,
+        ext,
+        mimetype: ct || item.mimetype || '',
+        bytes: buf.length,
+      };
+    };
+
+    const runOne = async (item) => {
+      if (!/^https?:\/\//i.test(item.url)) return;
+      let task = inflight.get(item.url);
+      if (!task) {
+        task = download(item);
+        inflight.set(item.url, task);
+      }
+      try {
+        const rec = await task;
+        done.push({
+          slot: item.slot,
+          kind: item.kind,
+          key: item.key,
+          index: item.index,
+          url: item.url,
+          ...rec,
+        });
+      } catch (err) {
+        failed.push({ url: item.url, error: err?.message ?? String(err) });
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.max(1, concurrency) }, async () => {
+      while (queue.length) await runOne(queue.shift());
+    }));
+
+    if (!done.length) return { downloaded: 0, failed: failed.length, expressions: 0, failures: failed };
+
+    const applied = applyMediaDownloads(media, done);
+
+    // mergeCard 是浅合并 data：先克隆整张卡再改 caveduck，否则会把 widget/voice 等邻居挤掉
+    const nextCard = structuredClone(card);
+    nextCard.data = nextCard.data ?? {};
+    nextCard.data.extensions = nextCard.data.extensions ?? {};
+    const cd = nextCard.data.extensions.caveduck = nextCard.data.extensions.caveduck ?? {};
+    cd.media = applied.media;
+    cd.expressions = { ...(cd.expressions ?? {}), ...applied.expressions };
+    if (cd.source_html && Object.keys(applied.inlineMap).length) {
+      for (const key of Object.keys(cd.source_html)) {
+        cd.source_html[key] = rewriteHtmlImageUrls(cd.source_html[key], applied.inlineMap);
+      }
+    }
+    this.library.update(character.id, { card: nextCard });
+
+    return {
+      downloaded: done.length,
+      failed: failed.length,
+      expressions: Object.keys(applied.expressions).length,
+      failures: failed,
+    };
+  }
+
   async _pullCaveduckCharacter(uuid, { lang = 'zh-CN' } = {}) {
     const r = await fetchJson(`https://caveduck.io/api/character/${encodeURIComponent(uuid)}`, {
       headers: { 'accept-language': `${lang},en;q=0.8` },
@@ -278,7 +378,12 @@ export class PlatformPuller {
     if (!r.ok || !r.data || typeof r.data !== 'object') {
       throw new PullError(`拉取 Caveduck 角色失败（HTTP ${r.status}）`, { status: r.status === 404 ? 404 : 502, platform: 'caveduck' });
     }
-    return { sourceFormat: 'caveduck-public', payload: r.data, avatarUrl: r.data.image || r.data.image_media?.url || '' };
+    return {
+      sourceFormat: 'caveduck-public',
+      payload: r.data,
+      // 头像用 poster 静态图；没有才退回原 image（可能是 1MB 的 GIF）
+      avatarUrl: extractCaveduckMedia(r.data).cover?.poster?.url || r.data.image || '',
+    };
   }
 
   async _pullCaveduckSession(sid, { cookie = '', lang = 'zh-CN' } = {}) {
@@ -929,8 +1034,26 @@ export class PlatformPuller {
       avatar,
     });
 
+    // 已入库的 Caveduck 卡：把封面多形态 / 表情差分 / 正文内嵌图搬进本地 assets。
+    // 下载失败不影响开聊，只记进 warnings。
+    let mediaSummary = null;
+    if (opts.save && parsedTarget.platform === 'caveduck' && derived.character && opts.includeMedia !== false) {
+      try {
+        mediaSummary = await this._materializeCaveduckMedia(derived.character, opts);
+        if (mediaSummary) {
+          derived.character = this.library.get(derived.character.id) ?? derived.character;
+          if (mediaSummary.failed) {
+            derived.warnings = [...(derived.warnings ?? []), `媒体下载：成功 ${mediaSummary.downloaded} 个，失败 ${mediaSummary.failed} 个`];
+          }
+        }
+      } catch (err) {
+        derived.warnings = [...(derived.warnings ?? []), `媒体下载失败：${err?.message ?? err}`];
+      }
+    }
+
     return {
       ...derived,
+      ...(mediaSummary ? { mediaSummary } : {}),
       platform: parsedTarget.platform,
       targetKind: parsedTarget.kind,
       targetId: parsedTarget.id,

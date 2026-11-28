@@ -22,7 +22,10 @@ import { createLiteralThinkingSplitter, isPlaceholderKey } from '../src/core/tex
 import { classifyError, decideRetry } from '../src/core/retry.js';
 import { parsePromptPreset } from '../src/core/promptPresets.js';
 import { selectGroupSpeakers } from '../src/core/group.js';
-import { extractMood } from '../src/core/expressions.js';
+import {
+  extractMood, extractSceneMediaList, buildSceneImagesDirective, extractSceneImages,
+} from '../src/core/expressions.js';
+import { buildKnobDirectives, normalizeKnobs } from '../src/core/knobs.js';
 import { prepareTtsText } from '../src/service/tts.js';
 import { streamChat as openaiStream, toOpenAiApiMessages } from '../src/providers/openai.js';
 import { toAnthropicMessages } from '../src/providers/anthropic.js';
@@ -443,6 +446,44 @@ await check('HTTP 端到端：presets / quick-replies / uploads / translate / im
     })).json();
     assert.ok(imRes.image.url.startsWith('/assets/generated/'));
 
+    // 4b) 故事助推器 + 情境多图上传/列表/删除 + SSE 多图情境回复（含段落内嵌定位）
+    const sm1 = await (await fetch(`${base}/api/characters/${c1.id}/scene-media`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tag: 'rain_alley', caption: '雨夜旧巷的青石板', dataUrl: `data:image/png;base64,${TINY_PNG.toString('base64')}` }),
+    })).json();
+    assert.equal(sm1.sceneMedia.length, 1);
+    const sm2 = await (await fetch(`${base}/api/characters/${c1.id}/scene-media?tag=clocktower&caption=${encodeURIComponent('雾港钟楼内部齿轮')}`, {
+      method: 'POST',
+      headers: { 'content-type': 'image/png' },
+      body: TINY_PNG,
+    })).json();
+    assert.equal(sm2.sceneMedia.length, 2);
+
+    const multiChat = chatSvc.createChat({
+      characterId: c1.id,
+      settings: { storyBooster: true, multiImageReply: true },
+    });
+    assert.equal(multiChat.knobs.storyBooster, true);
+    assert.equal(multiChat.knobs.multiImageReply, true);
+
+    const multiRes = await fetch(`${base}/api/chats/${multiChat.id}/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content: '推门走进雨夜里的钟楼。' }),
+    });
+    const multiSse = await multiRes.text();
+    assert.ok(multiSse.includes('event: scene_images'));
+    const multiAfter = chatSvc.detail(multiChat.id);
+    const multiLast = multiAfter.messages.at(-1);
+    assert.equal(multiLast.meta.sceneImages.length, 2);
+    assert.equal(multiLast.meta.sceneImages[0].afterParagraph, 0);
+    assert.equal(multiLast.meta.sceneImages[1].afterParagraph, 1);
+    assert.ok(!multiLast.body.includes('[img:'));
+
+    const delSm = await (await fetch(`${base}/api/characters/${c1.id}/scene-media/rain_alley`, { method: 'DELETE' })).json();
+    assert.equal(delSm.sceneMedia.length, 1);
+
     // 5) v5 完整备份导出 + 清空表 + 在线恢复
     const bakZip = await (await fetch(`${base}/api/backup?secrets=1`)).arrayBuffer();
     const bakBuf = Buffer.from(bakZip);
@@ -459,6 +500,77 @@ await check('HTTP 端到端：presets / quick-replies / uploads / translate / im
     await new Promise((r) => srv.server.close(r));
     await new Promise((r) => mockMcp.close(r));
   }
+});
+
+section('5 故事助推器（storyBooster）与多图情境回复（multiImageReply）');
+
+await check('storyBooster 零改动基线 + 开启时注入破局指令（含 camelCase/snake_case 校验）', () => {
+  const off = buildKnobDirectives({});
+  assert.equal(off.knobs.storyBooster, false);
+  assert.equal(off.knobs.multiImageReply, false);
+  assert.equal(off.rulesAppend, '');
+  assert.equal(off.postHistoryAppend, '');
+
+  const on = buildKnobDirectives(normalizeKnobs({ story_booster: 'on', multi_image_reply: 1 }));
+  assert.equal(on.knobs.storyBooster, true);
+  assert.equal(on.knobs.multiImageReply, true);
+  assert.ok(on.rulesAppend.includes('故事助推器'));
+  assert.ok(on.postHistoryAppend.includes('剧情助推'));
+});
+
+await check('extractSceneMediaList 读取场景资产与 Caveduck media.expressions 语义描述 + CHARX 往返', () => {
+  const richCard = blankCard('多图测试');
+  richCard.data.extensions = {
+    caveduck: {
+      media: {
+        expressions: [
+          {
+            key: 'snow-smile',
+            label: '雪中微笑',
+            internal: 'smiling girl standing under snowfall',
+            poster: { localUrl: '/assets/chars/1/snow.webp' },
+            video: { localUrl: '/assets/chars/1/snow.mp4' },
+          },
+          {
+            key: 'candle-study',
+            label: '书房烛光',
+            internal: 'dimly lit library study with candles',
+            static: { url: 'https://cdn.example/study.png' },
+          },
+        ],
+      },
+    },
+  };
+  const gallery = extractSceneMediaList(richCard, { includeExpressionsFallback: true });
+  assert.equal(gallery.length, 2);
+  assert.equal(gallery[0].videoUrl, '/assets/chars/1/snow.mp4');
+  assert.ok(gallery[0].caption.includes('snowfall'));
+
+  const dir = buildSceneImagesDirective(gallery, { enabled: true });
+  assert.ok(dir.includes('snow-smile') && dir.includes('candle-study'));
+  assert.equal(buildSceneImagesDirective(gallery, { enabled: false }), '');
+
+  const parsed = extractSceneImages(
+    '她推开窗，雪花落在睫毛上。\n[img:snow-smile]\n\n[img:missing_bad]\n转身走向摆着蜡烛的旧书桌。\n[scene:candle-study]',
+    gallery,
+  );
+  assert.equal(parsed.images.length, 2);
+  assert.equal(parsed.images[0].afterParagraph, 0);
+  assert.equal(parsed.images[1].afterParagraph, 1);
+  assert.ok(!parsed.body.includes('[img:') && !parsed.body.includes('[scene:'));
+
+  // 无显式标签但开启 heuristic 时按正文关键词命中
+  const heur = extractSceneImages('The girl stands in dimly lit library study with candles.', gallery, { allowHeuristic: true });
+  assert.equal(heur.images[0].tag, 'candle-study');
+  assert.equal(heur.images[0].source, 'heuristic');
+
+  // CHARX 导出 → 导入往返保留 scenes/ 资产
+  const c2 = lib.create({ name: '场景包测试', card: blankCard('场景包测试') });
+  lib.addSceneMedia(c2.id, { tag: 'harbor', caption: '雾港木栈道', data: TINY_PNG, ext: 'png' });
+  const charx = lib.export(c2.id, { format: 'charx' });
+  const reimported = lib.importBytes(charx.data, { filename: 'scene-pack.charx' });
+  assert.equal(reimported.character.sceneMedia.length, 1);
+  assert.equal(reimported.character.sceneMedia[0].tag, 'harbor');
 });
 
 lib.close();

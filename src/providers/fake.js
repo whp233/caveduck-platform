@@ -58,10 +58,20 @@ export async function* streamChat({ messages = [], tools = [], signal, model = '
 
   const toolNote = lastTool ? `\n（工具结果已结合：${String(lastTool.content).slice(0, 80)}）` : '';
   const imgNote = attCount ? ` [看见你发来的 ${attCount} 张图片]` : '';
+
+  // 仅当系统提示明确开启「多图情境回复」时，按可用图库标签输出 1–2 个 [img:tag] 便于离线/E2E 验证
+  const sysPrompt = messages.filter((m) => m.role === 'system').map((m) => String(m.content ?? '')).join('\n');
+  const multiSceneLine = /【多图情境回复已开启】当前角色共有 \d+ 张可展示的情境图\/CG：([^\n]+)。/.exec(sysPrompt)?.[1] ?? '';
+  const sceneTags = multiSceneLine
+    ? multiSceneLine.split(/\s*\/\s*/).map((s) => s.replace(/（[^）]*）.*$/, '').trim()).filter(Boolean).slice(0, 2)
+    : [];
+
   const reply = [
     `（本地假模型）我听见你说：「${quoted}」${imgNote}${toolNote}`,
+    ...(sceneTags[0] ? [`[img:${sceneTags[0]}]`] : []),
     '',
     '这一段是流式吐出来的：前端每收到一个增量就追加一个字，落库的是完整正文。',
+    ...(sceneTags[1] ? [`[img:${sceneTags[1]}]`] : []),
     protocol
       ? '最后会给一个 ```state 块，用来验证状态栏解析与合并。'
       : '去「模型」里填上 Base URL 和 API key，就会换成真模型；不填也能把界面、历史、中断这些跑通。',

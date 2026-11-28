@@ -65,6 +65,33 @@ function el(tag, props = {}, ...kids) {
   return node;
 }
 
+/**
+ * Caveduck 式封面：一张逻辑图 = 视频 + 海报 + 静态图。
+ * playVideo=true 时优先 <video autoplay muted loop playsinline poster>，
+ * 否则用海报/静态图；都没有返回 null，由调用方兜底。
+ */
+function coverNode(media, { className = '', alt = '', playVideo = false, fallbackUrl = '' } = {}) {
+  const cover = media?.cover ?? null;
+  const posterUrl = cover?.poster?.url || cover?.static?.url || fallbackUrl || '';
+  const videoUrl = cover?.video?.url || '';
+  if (playVideo && videoUrl) {
+    const video = el('video', {
+      class: className || null,
+      src: videoUrl,
+      poster: posterUrl || null,
+      autoplay: 'autoplay',
+      loop: 'loop',
+      muted: 'muted',
+      playsinline: 'playsinline',
+    });
+    video.muted = true;          // Chrome 只对静音视频放行自动播放
+    video.autoplay = true;
+    return video;
+  }
+  if (posterUrl) return el('img', { class: className || null, src: posterUrl, alt, loading: 'lazy' });
+  return null;
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, opts);
   const text = await res.text();
@@ -504,13 +531,15 @@ async function openCard(id) {
 function renderCard(d, sessions, editorPayload) {
   const s = d.summary ?? {};
 
-  // 立绘
+  // 立绘：优先播原站动态封面（MP4），没有就海报图，最后退首字母
   const portrait = $('#card-portrait');
   portrait.replaceChildren();
-  if (d.avatarUrl) {
-    const img = el('img', { src: d.avatarUrl, alt: '' });
-    img.addEventListener('error', () => { portrait.textContent = (d.name || '?').slice(0, 1); });
-    portrait.append(img);
+  const coverEl = coverNode(d.media, { playVideo: true, fallbackUrl: d.avatarUrl });
+  if (coverEl) {
+    if (coverEl.tagName === 'IMG') {
+      coverEl.addEventListener('error', () => { portrait.textContent = (d.name || '?').slice(0, 1); });
+    }
+    portrait.append(coverEl);
   } else {
     portrait.textContent = (d.name || '?').slice(0, 1);
   }
@@ -521,7 +550,17 @@ function renderCard(d, sessions, editorPayload) {
     ...[...(s.tags ?? []), ...(s.creator ? [`by ${s.creator}`] : [])]
       .slice(0, 8).map((t) => el('span', { class: 'chip', text: t })),
   );
-  $('#card-excerpt').textContent = s.excerpt || '（这张卡没有写 description）';
+
+  // 原站正文是 HTML 富文本（带背景图/边框/插图），有就清洗后渲染，复刻原站观感
+  const richHtml = String(d.sourceHtml?.user_desc || d.sourceHtml?.desc || '');
+  const excerptEl = $('#card-excerpt');
+  if (richHtml) {
+    excerptEl.classList.add('rich-html');
+    excerptEl.innerHTML = sanitizeWidgetHtml(richHtml);
+  } else {
+    excerptEl.classList.remove('rich-html');
+    excerptEl.textContent = s.excerpt || '（这张卡没有写 description）';
+  }
 
   // 多开场白选择（主开场白 + 备选开场白）
   const greetingsBox = $('#card-greetings');
@@ -1004,6 +1043,39 @@ function bubble(m, { last = false } = {}) {
   const bubbleNode = el('div', { class: 'bubble md-body' });
   bubbleNode.innerHTML = renderMarkdownHtml(renderedBody);
 
+  const makeSceneFigure = (img) => {
+    const mediaEl = img.videoUrl
+      ? el('video', {
+          src: img.videoUrl,
+          poster: img.posterUrl || img.url || null,
+          autoplay: 'autoplay',
+          loop: 'loop',
+          muted: 'muted',
+          playsinline: 'playsinline',
+        })
+      : el('img', { src: img.url, alt: img.caption || img.tag || '情境配图', loading: 'lazy' });
+    if (mediaEl.tagName === 'VIDEO') { mediaEl.muted = true; mediaEl.autoplay = true; }
+    return el('figure', { class: 'msg-scene-fig' },
+      el('a', { href: img.videoUrl || img.url, target: '_blank', rel: 'noopener' }, mediaEl),
+      ...(img.caption ? [el('figcaption', { text: img.caption })] : []));
+  };
+
+  const trailingSceneImages = [];
+  if (role === 'assistant' && Array.isArray(m.meta?.sceneImages) && m.meta.sceneImages.length) {
+    const blocks = [...bubbleNode.children];
+    const placements = [];
+    for (const img of m.meta.sceneImages) {
+      if (Number.isInteger(img.afterParagraph) && img.afterParagraph >= 0 && blocks[img.afterParagraph]) {
+        placements.push({ target: blocks[img.afterParagraph], img });
+      } else {
+        trailingSceneImages.push(img);
+      }
+    }
+    for (const { target, img } of placements.reverse()) {
+      target.after(makeSceneFigure(img));
+    }
+  }
+
   const speakerLabel = role === 'assistant'
     ? (m.speakerName || state.chat?.characterName || '角色')
     : '你';
@@ -1031,6 +1103,9 @@ function bubble(m, { last = false } = {}) {
       el('pre', { text: shownReasoning })));
   }
   kids.push(bubbleNode);
+  if (trailingSceneImages.length) {
+    kids.push(el('div', { class: 'msg-scene-gallery' }, ...trailingSceneImages.map(makeSceneFigure)));
+  }
   if (Array.isArray(m.meta?.generatedImages) && m.meta.generatedImages.length) {
     kids.push(el('div', { class: 'msg-generated' }, ...m.meta.generatedImages.map((g) => el('div', {},
       el('img', { src: g.url, alt: g.prompt || '插画' }),
@@ -1548,6 +1623,21 @@ async function send() {
     syncSendState();
     return imagineForPrompt(prompt);
   }
+  if (content === '/booster' || content.startsWith('/booster ')) {
+    const arg = content.slice('/booster'.length).trim().toLowerCase();
+    const cur = !!state.chat?.knobs?.storyBooster;
+    const next = arg === 'off' ? false : (arg === 'on' ? true : !cur);
+    const updated = await api(`/api/chats/${encodeURIComponent(state.chatId)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ settings: { storyBooster: next } }),
+    });
+    state.chat = updated;
+    inputEl.value = '';
+    syncSendState();
+    say(`故事助推器已${next ? '开启' : '关闭'}`);
+    return;
+  }
   let manualDirectorNote = '';
   let sendContent = content;
   if (content.startsWith('/director ')) {
@@ -1713,7 +1803,7 @@ async function openPromptInspector() {
       ? `命中世界书 ${j.lorebookHits.length} 条：${j.lorebookHits.map((h) => `${h.name}(${(h.matchedKeys ?? []).join(',')})`).join('；')}`
       : '命中世界书：0 条';
     const knobText = j.knobs
-      ? `偏好旋钮：正反馈=${j.knobs.positiveBiasLevel} · 防代演=${j.knobs.userImpersonationLevel} · 接力=${j.knobs.contextRelayMode} · 世界书位置=${j.report?.lorebookPosition ?? 'before_char'}`
+      ? `偏好旋钮：正反馈=${j.knobs.positiveBiasLevel} · 防代演=${j.knobs.userImpersonationLevel} · 接力=${j.knobs.contextRelayMode} · 助推器=${j.knobs.storyBooster ? '开' : '关'} · 多图=${j.knobs.multiImageReply ? '开' : '关'} · 世界书位置=${j.report?.lorebookPosition ?? 'before_char'}`
       : '';
     const lines = [
       `模型：${j.model}（${j.provider}）· 估算 ${j.report.used}/${j.report.budget} tok`,
@@ -1940,7 +2030,7 @@ function editorCount(key) {
   }
   if (key === 'widget') return editor.draft.widget.template ? '已启用' : '未启用';
   if (key === 'expressions') {
-    const n = Object.keys(editor.payload.expressions ?? {}).length;
+    const n = Object.keys(editor.payload.expressions ?? {}).length + (editor.payload.sceneMedia ?? []).length;
     return n ? `${n}张` : '';
   }
   if (key === 'voice') return editor.payload.voice?.voice ? editor.payload.voice.voice : '';
@@ -1948,53 +2038,98 @@ function editorCount(key) {
   return stat?.filled ? `${stat.chars}字` : '';
 }
 
-function renderExpressionsPane(pane) {
-  const exprs = editor.payload.expressions ?? {};
-  const emoIn = el('input', { placeholder: '情绪键名：happy / sad / angry / shy / surprised / neutral' });
+function mountMediaSection(pane, { title, hint, keyPlaceholder, extraPlaceholder = null, emptyText, btnLabel, items, onUpload, onDelete }) {
+  const keyIn = el('input', { placeholder: keyPlaceholder });
+  const extraIn = extraPlaceholder ? el('input', { placeholder: extraPlaceholder }) : null;
   const fileIn = el('input', { type: 'file', accept: 'image/*' });
   const upBtn = el('button', {
     type: 'button',
     class: 'btn small primary',
-    text: '上传并绑定表情',
+    text: btnLabel,
     onclick: async () => {
-      const emo = emoIn.value.trim();
+      const k = keyIn.value.trim();
       const f = fileIn.files?.[0];
-      if (!emo || !f) { say('先填情绪名并选择图片文件', true); return; }
+      if (!k || !f) { say('先填写标签/键名并选择图片文件', true); return; }
       try {
-        const res = await api(`/api/characters/${encodeURIComponent(editor.id)}/expressions?emotion=${encodeURIComponent(emo)}`, {
-          method: 'POST',
-          headers: { 'content-type': f.type || 'image/png' },
-          body: f,
-        });
-        editor.payload.expressions = res.expressions;
-        emoIn.value = '';
+        await onUpload(k, extraIn?.value.trim() ?? '', f);
+        keyIn.value = '';
+        if (extraIn) extraIn.value = '';
         fileIn.value = '';
-        renderEditor();
-        say(`已添加「${emo}」表情立绘`);
       } catch (err) { say(err.message, true); }
     },
   });
-  const gridBox = el('div', { class: 'expr-grid' }, ...Object.entries(exprs).map(([emo, url]) => el('div', { class: 'expr-card' },
-    el('img', { src: url, alt: emo }),
-    el('strong', { class: 'small', text: emo }),
+  const gridBox = el('div', { class: 'expr-grid' }, ...items.map((it) => el('div', { class: 'expr-card' },
+    it.videoUrl
+      ? el('video', { src: it.videoUrl, poster: it.posterUrl || it.url, muted: 'muted', loop: 'loop', autoplay: 'autoplay', playsinline: 'playsinline' })
+      : el('img', { src: it.url, alt: it.caption || it.tag }),
+    el('strong', { class: 'small', text: it.tag }),
+    ...(it.caption && it.caption !== it.tag ? [el('span', { class: 'dim micro', text: it.caption })] : []),
     el('button', {
       type: 'button',
       class: 'btn tiny danger-ghost',
       text: '删除',
-      onclick: async () => {
-        const res = await api(`/api/characters/${encodeURIComponent(editor.id)}/expressions/${encodeURIComponent(emo)}`, { method: 'DELETE' });
-        editor.payload.expressions = res.expressions;
-        renderEditor();
-        say(`已移除 ${emo}`);
-      },
+      onclick: () => onDelete(it.tag),
     }))));
   pane.append(
-    el('h3', { text: '表情差分立绘（Expressions）' }),
-    el('p', { class: 'hint', text: '给角色绑定不同情绪的图片；对话中模型输出 [mood:happy] 或情绪吻合时会自动切换。' }),
-    el('div', { class: 'grid2' }, emoIn, fileIn),
-    el('div', { class: 'row', style: 'margin:8px 0' }, upBtn),
-    Object.keys(exprs).length ? gridBox : el('p', { class: 'dim small', text: '还没有绑定表情图。' }),
+    el('h3', { text: title }),
+    el('p', { class: 'hint', text: hint }),
+    ...(extraIn
+      ? [el('div', { class: 'grid2' }, keyIn, extraIn), el('div', { class: 'row', style: 'margin:8px 0' }, fileIn, upBtn)]
+      : [el('div', { class: 'grid2' }, keyIn, fileIn), el('div', { class: 'row', style: 'margin:8px 0' }, upBtn)]),
+    items.length ? gridBox : el('p', { class: 'dim small', text: emptyText }),
   );
+}
+
+function renderExpressionsPane(pane) {
+  const exprs = editor.payload.expressions ?? {};
+  const scenes = editor.payload.sceneMedia ?? [];
+  mountMediaSection(pane, {
+    title: '表情差分立绘（Expressions）',
+    hint: '给角色绑定不同情绪的图片；对话中模型输出 [mood:happy] 或情绪吻合时会自动切换。',
+    keyPlaceholder: '情绪键名：happy / sad / angry / shy / surprised / neutral',
+    emptyText: '还没有绑定表情图。',
+    btnLabel: '上传并绑定表情',
+    items: Object.entries(exprs).map(([tag, url]) => ({ tag, caption: tag, url })),
+    onUpload: async (emo, _, f) => {
+      const res = await api(`/api/characters/${encodeURIComponent(editor.id)}/expressions?emotion=${encodeURIComponent(emo)}`, {
+        method: 'POST', headers: { 'content-type': f.type || 'image/png' }, body: f,
+      });
+      editor.payload.expressions = res.expressions;
+      renderEditor();
+      say(`已添加「${emo}」表情立绘`);
+    },
+    onDelete: async (emo) => {
+      const res = await api(`/api/characters/${encodeURIComponent(editor.id)}/expressions/${encodeURIComponent(emo)}`, { method: 'DELETE' });
+      editor.payload.expressions = res.expressions;
+      renderEditor();
+      say(`已移除 ${emo}`);
+    },
+  });
+  pane.append(el('hr', { style: 'margin:18px 0' }));
+  mountMediaSection(pane, {
+    title: '情境多图 / CG 库（Multi-Image Reply）',
+    hint: `在会话「偏好」开启「包含多张图像的回复」后，模型会在合适段落自动插入 1–3 张图（含下方情境图及上方 ${Object.keys(exprs).length} 张表情图）。`,
+    keyPlaceholder: '情境标签（如 rain_alley / library_night）',
+    extraPlaceholder: '画面描述（给模型挑图用，如：雨夜旧钟楼前的石阶）',
+    emptyText: '还没有额外情境图（开启多图模式时也会自动复用上方表情立绘）。',
+    btnLabel: '上传情境图',
+    items: scenes,
+    onUpload: async (tag, caption, f) => {
+      const qs = new URLSearchParams({ tag, caption: caption || tag });
+      const res = await api(`/api/characters/${encodeURIComponent(editor.id)}/scene-media?${qs}`, {
+        method: 'POST', headers: { 'content-type': f.type || 'image/png' }, body: f,
+      });
+      editor.payload.sceneMedia = res.sceneMedia;
+      renderEditor();
+      say(`已添加「${tag}」情境图`);
+    },
+    onDelete: async (tag) => {
+      const res = await api(`/api/characters/${encodeURIComponent(editor.id)}/scene-media/${encodeURIComponent(tag)}`, { method: 'DELETE' });
+      editor.payload.sceneMedia = res.sceneMedia;
+      renderEditor();
+      say(`已移除 ${tag}`);
+    },
+  });
 }
 
 function renderVoicePane(pane) {
@@ -3176,9 +3311,9 @@ function renderRichPullPreview(out) {
   const filled = (out.stats ?? []).filter((s) => s.filled).length;
   if (meta) meta.textContent = `${out.platform} · ${out.sourceFormat}${out.authSource === 'saved' ? ' · 复用本机凭据' : ''}`;
 
-  const cover = out.avatarUrl
-    ? el('img', { class: 'rich-cover', src: out.avatarUrl, alt: '', referrerpolicy: 'no-referrer' })
-    : el('div', { class: 'rich-cover', style: 'display:grid;place-items:center;font-size:24px;font-weight:700', text: (cardData.name || '?').slice(0, 1) });
+  const media = out.media ?? out.card?.data?.extensions?.caveduck?.media ?? null;
+  const cover = coverNode(media, { className: 'rich-cover', playVideo: true, fallbackUrl: out.avatarUrl })
+    ?? el('div', { class: 'rich-cover', style: 'display:grid;place-items:center;font-size:24px;font-weight:700', text: (cardData.name || '?').slice(0, 1) });
 
   const statsChips = el('div', { class: 'chips wrap' },
     el('span', { class: 'pill warn', text: out.platform }),
@@ -3706,6 +3841,8 @@ async function openPrefsDialog() {
   $('#pref-positive-bias').value = k.positiveBiasLevel ?? 'default';
   $('#pref-impersonation').value = k.userImpersonationLevel ?? 'moderate';
   $('#pref-context-relay').value = k.contextRelayMode ?? 'off';
+  if ($('#pref-story-booster')) $('#pref-story-booster').checked = !!k.storyBooster;
+  if ($('#pref-multi-image')) $('#pref-multi-image').checked = !!k.multiImageReply;
   $('#pref-lorebook-pos').value = state.chat.lorebookPosition ?? 'before_char';
   if ($('#pref-cache-mode')) $('#pref-cache-mode').value = state.chat.promptCacheMode ?? 'off';
   $('#prefs-world').textContent = state.chat.world
@@ -3753,6 +3890,8 @@ async function savePrefs() {
           positiveBiasLevel: $('#pref-positive-bias').value,
           userImpersonationLevel: $('#pref-impersonation').value,
           contextRelayMode: $('#pref-context-relay').value,
+          storyBooster: !!$('#pref-story-booster')?.checked,
+          multiImageReply: !!$('#pref-multi-image')?.checked,
           lorebookPosition: $('#pref-lorebook-pos').value,
           promptCacheMode: $('#pref-cache-mode')?.value ?? 'off',
           promptPresetId: $('#pref-prompt-preset')?.value ?? '',

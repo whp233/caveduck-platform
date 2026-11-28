@@ -3,7 +3,7 @@
 //   - userImpersonationLevel ('limited' | 'moderate' | 'allowed') 防抢话 / 玩家动作代演控制
 //   - contextRelayMode      ('off' | 'auto')                      上下文接力锚点
 //
-// 默认值下（default / moderate / off）对默认规则保持零改动，只在用户主动调整时追加对应指令。
+// 默认值下（default / moderate / off / false / false）对默认规则保持零改动，只在用户主动调整时追加对应指令。
 
 export const POSITIVE_BIAS_LEVELS = /** @type {const} */ (['default', 'medium', 'high']);
 export const USER_IMPERSONATION_LEVELS = /** @type {const} */ (['limited', 'moderate', 'allowed']);
@@ -13,6 +13,8 @@ export const DEFAULT_KNOBS = {
   positiveBiasLevel: 'default',
   userImpersonationLevel: 'moderate',
   contextRelayMode: 'off',
+  storyBooster: false,
+  multiImageReply: false,
 };
 
 export const KNOB_CATALOG = {
@@ -42,6 +44,16 @@ export const KNOB_CATALOG = {
       { value: 'auto', label: '自动接力', desc: '结尾追加现场锚点（时间/位置/上一轮余韵），减少跳戏与丢失细节。' },
     ],
   },
+  storyBooster: {
+    key: 'storyBooster',
+    label: '使用故事助推器',
+    desc: '零延迟破局推进：当剧情停滞、反复客套或卡住时，主动推动事件或场景展开一格。',
+  },
+  multiImageReply: {
+    key: 'multiImageReply',
+    label: '包含多张图像的回复',
+    desc: '回复时允许在多个段落穿插或附带多张符合当前情境的角色图/CG素材。',
+  },
 };
 
 export function normalizePositiveBias(v, fallback = 'default') {
@@ -67,6 +79,15 @@ export function normalizeContextRelay(v, fallback = 'off') {
   if (s === 'on' || s === 'true' || s === '1') return 'auto';
   if (s === 'false' || s === '0') return 'off';
   if (CONTEXT_RELAY_MODES.includes(s)) return s;
+  return null;
+}
+
+export function normalizeKnobBool(v, fallback = false) {
+  if (v === undefined || v === null || v === '') return fallback;
+  if (typeof v === 'boolean') return v;
+  const s = String(v).trim().toLowerCase();
+  if (['true', '1', 'on', 'yes', 'auto'].includes(s)) return true;
+  if (['false', '0', 'off', 'no'].includes(s)) return false;
   return null;
 }
 
@@ -99,6 +120,22 @@ export function normalizeKnobs(raw = {}, { onError = null } = {}) {
       if (onError) onError(`contextRelayMode 不支持 ${cr}（可选：${CONTEXT_RELAY_MODES.join(' / ')}）`);
     } else out.contextRelayMode = val;
   }
+
+  const sb = raw.storyBooster !== undefined ? raw.storyBooster : raw.story_booster;
+  if (sb !== undefined) {
+    const val = normalizeKnobBool(sb, null);
+    if (val === null) {
+      if (onError) onError(`storyBooster 不支持 ${sb}（应为布尔值）`);
+    } else out.storyBooster = val;
+  }
+
+  const mi = raw.multiImageReply !== undefined ? raw.multiImageReply : raw.multi_image_reply;
+  if (mi !== undefined) {
+    const val = normalizeKnobBool(mi, null);
+    if (val === null) {
+      if (onError) onError(`multiImageReply 不支持 ${mi}（应为布尔值）`);
+    } else out.multiImageReply = val;
+  }
   return out;
 }
 
@@ -119,7 +156,7 @@ export function buildKnobDirectives(knobs = {}, { history = [], state = null } =
     ruleExtras.push('【节奏代演：允许】为保证文学与场景连贯，在不违背玩家明示意图的前提下可轻量描写「你」的自然过渡动作与反应。');
   }
 
-  let relayNote = '';
+  const postParts = [];
   if (normalized.contextRelayMode === 'auto') {
     ruleExtras.push('【上下文接力】本轮严格承接上一轮结尾的物理位置、人物姿态与手持物/时间线索，禁止凭空跳场或忘记已交接的物品与约定。');
     const tail = Array.isArray(history) && history.length ? history[history.length - 1] : null;
@@ -130,12 +167,17 @@ export function buildKnobDirectives(knobs = {}, { history = [], state = null } =
       : [];
     const stateHint = statePairs.length ? `现场状态：${statePairs.join(' · ')}` : '';
     const bits = [tailHint, stateHint].filter(Boolean);
-    if (bits.length) relayNote = `【接力锚点】\n${bits.join('\n')}`;
+    if (bits.length) postParts.push(`【接力锚点】\n${bits.join('\n')}`);
+  }
+
+  if (normalized.storyBooster) {
+    ruleExtras.push('【故事助推器（Story Booster）】不要停留在单一静态对话或原地客套：每轮主动推进剧情展开一步——可通过角色采取实质行动、改变场景细节/时间、揭示新线索或引入微小突发变量来打破停滞，同时不替「你」做决定。');
+    postParts.push('【剧情助推】本轮务必推进具体事件进展或情绪/场景变化，避免复述上一轮内容。');
   }
 
   return {
     knobs: normalized,
     rulesAppend: ruleExtras.join('\n'),
-    postHistoryAppend: relayNote,
+    postHistoryAppend: postParts.join('\n\n'),
   };
 }

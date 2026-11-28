@@ -167,6 +167,7 @@ async function pullFromRemote(target) {
     presetId: flag('preset') || undefined,
     save: has('save'),
     importPersona: !has('no-persona'),
+    includeMedia: !has('no-media'),
   });
   if (has('json')) {
     console.log(JSON.stringify(res, null, 2));
@@ -212,7 +213,7 @@ else if (has('derive')) await deriveFromFile(flag('derive'));
 else if (has('pull')) await pullFromRemote(flag('pull'));
 else if (files.length) importFiles(files);
 else {
-  console.log('用法: node src/cli/import.js <卡文件...> | --pull <URL|UUID> [--platform caveduck|eden|dzmm] [--save] [--with-logs] | --derive <记录/文本> [--save] | --list | --show <id|名字> | --export <id|名字> [--format png|charx|json] | --delete <id|名字>');
+  console.log('用法: node src/cli/import.js <卡文件...> | --pull <URL|UUID> [--platform caveduck|eden|dzmm] [--save] [--no-media] [--with-logs] | --derive <记录/文本> [--save] | --list | --show <id|名字> | --export <id|名字> [--format png|charx|json] | --delete <id|名字>');
 }
 
 library.close();
