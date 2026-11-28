@@ -10,6 +10,7 @@
 import * as store from '../store/embeddings.js';
 import { embed, chunkTexts, embeddingsEndpoint, EmbeddingError } from '../providers/embeddings.js';
 import { hashText, cosine, topK, decodeVector } from '../core/vector.js';
+import { collectLoreEntries } from '../core/lorebook.js';
 
 export class VectorService {
   /** @param {import('./chat.js').ChatService} chatService */
@@ -181,6 +182,117 @@ export class VectorService {
     };
   }
 
+  /** 为角色卡与共享世界书的非恒常条目建立语义向量索引（内容哈希变更即自动重算）。 */
+  async indexLore({
+    card = null, cardId = '', world = null, force = false, limit = 64, settings = null,
+  } = {}) {
+    const cfg = this.config(settings);
+    if (!cfg.enabled) return { ok: false, reason: 'disabled', indexed: 0, remaining: 0 };
+    if (!cfg.baseUrl) return { ok: false, reason: 'no-base-url', indexed: 0, remaining: 0 };
+
+    const entries = collectLoreEntries(card, world)
+      .filter((e) => !e.constant && e.content)
+      .map((e, i) => {
+        const scope = e.source === 'world' ? `world:${world?.id || 'shared'}` : `card:${cardId || 'local'}`;
+        const ownerId = `${scope}:${e.id ?? i}`;
+        const embedText = [e.name, e.keys?.join(', '), e.content].filter(Boolean).join('\n');
+        return { entry: e, scope, ownerId, embedText, hash: hashText(embedText) };
+      });
+    if (!entries.length) return { ok: true, indexed: 0, remaining: 0, model: cfg.model };
+
+    const stale = entries.filter((item) => {
+      if (force) return true;
+      const existing = store.getEmbedding(this.db, 'lore', item.ownerId, cfg.model);
+      return !existing || existing.text_hash !== item.hash;
+    });
+    const target = stale.slice(0, Math.max(1, limit));
+    let indexed = 0;
+    const errors = [];
+    for (const batch of chunkTexts(target, cfg.batch)) {
+      try {
+        const res = await embed({
+          baseUrl: cfg.baseUrl,
+          apiKey: cfg.apiKey,
+          headers: cfg.headers,
+          model: cfg.model,
+          input: batch.map((b) => b.embedText),
+          timeoutMs: cfg.timeoutMs,
+          fetchImpl: this.fetchImpl ?? globalThis.fetch,
+        });
+        batch.forEach((item, idx) => {
+          store.upsertEmbedding(this.db, {
+            kind: 'lore',
+            ownerId: item.ownerId,
+            chatId: item.scope,
+            model: cfg.model,
+            vec: res.vectors[idx],
+            textHash: item.hash,
+            dim: res.dim,
+          });
+        });
+        indexed += batch.length;
+      } catch (err) {
+        this.lastError = err?.message ?? String(err);
+        errors.push(this.lastError);
+        break;
+      }
+    }
+    return {
+      ok: errors.length === 0,
+      indexed,
+      remaining: Math.max(0, stale.length - indexed),
+      model: cfg.model,
+      entries,
+      errors,
+    };
+  }
+
+  /** 语义检索世界书条目（自动增量补齐缺失条目的向量，不命中恒常条目）。 */
+  async searchLore({
+    card = null, cardId = '', world = null, texts = [], limit = 4, settings = null, minScore = 0.25,
+  } = {}) {
+    const cfg = this.config(settings);
+    if (!cfg.enabled) return [];
+    const list = (Array.isArray(texts) ? texts : [texts]).map((t) => String(t ?? '').trim()).filter(Boolean);
+    if (!list.length) return [];
+
+    const idxRes = await this.indexLore({ card, cardId, world, settings, limit: 64 });
+    const entries = idxRes.entries ?? [];
+    if (!entries.length) return [];
+
+    const { vectors } = await this.embedTexts(list, settings);
+    if (!vectors.length) return [];
+
+    const scored = [];
+    for (const item of entries) {
+      const row = store.getEmbedding(this.db, 'lore', item.ownerId, cfg.model);
+      if (!row) continue;
+      const vec = decodeVector(row.vec);
+      let best = -1;
+      for (const q of vectors) {
+        const c = cosine(q, vec);
+        if (c > best) best = c;
+      }
+      if (best >= minScore) {
+        scored.push({ id: item.ownerId, score: best, item });
+      }
+    }
+    return topK(scored, limit).map(({ item, score }) => ({
+      name: item.entry.name || item.entry.keys?.[0] || `语义条目 #${item.entry.id}`,
+      content: item.entry.content,
+      constant: false,
+      matchedKeys: ['~语义召回'],
+      source: item.entry.source,
+      score,
+    }));
+  }
+
+  /** 清理非当前模型的过期向量索引。 */
+  pruneStaleModels({ chatId = null, settings = null } = {}) {
+    const cfg = this.config(settings);
+    return store.pruneOtherModels(this.db, { keepModel: cfg.model, chatId });
+  }
+
   /** 语义搜消息。返回形状与 store/search.js 的 searchMessages 对齐（多一个 source）。 */
   async searchMessages(chatId, texts, { limit = 8, settings = null, minScore = 0.15 } = {}) {
     const cfg = this.config(settings);
@@ -250,6 +362,10 @@ export class VectorService {
     const cfg = this.config(settings);
     const model = cfg.model;
     const count = (sql, ...args) => this.db.prepare(sql).get(...args)?.n ?? 0;
+    const modelCounts = store.listModelCounts(this.db, { chatId });
+    const staleCount = modelCounts
+      .filter((r) => r.model !== model)
+      .reduce((sum, r) => sum + Number(r.count ?? 0), 0);
 
     if (chatId) {
       const msgTotal = count("SELECT COUNT(*) AS n FROM message WHERE chat_id = ? AND body <> ''", chatId);
@@ -263,6 +379,9 @@ export class VectorService {
         enabled: cfg.enabled, model, endpoint: cfg.endpoint,
         messages: { total: msgTotal, indexed: msgIndexed, missing: Math.max(0, msgTotal - msgIndexed) },
         memories: { total: memTotal, indexed: memIndexed, missing: Math.max(0, memTotal - memIndexed) },
+        lore: { indexed: store.embeddingStats(this.db, { kind: 'lore', model }).n },
+        staleCount,
+        modelCounts,
         lastError: this.lastError,
       };
     }
@@ -271,6 +390,9 @@ export class VectorService {
       enabled: cfg.enabled, model, endpoint: cfg.endpoint,
       messages: { indexed: store.embeddingStats(this.db, { kind: 'message', model }).n },
       memories: { indexed: store.embeddingStats(this.db, { kind: 'memory', model }).n },
+      lore: { indexed: store.embeddingStats(this.db, { kind: 'lore', model }).n },
+      staleCount,
+      modelCounts,
       lastError: this.lastError,
     };
   }

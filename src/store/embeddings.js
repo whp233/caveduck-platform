@@ -11,7 +11,7 @@
 // 换模型是新增行而不是覆盖，切回来还能复用。
 import { now } from './db.js';
 
-export const EMBEDDING_KINDS = ['message', 'memory'];
+export const EMBEDDING_KINDS = ['message', 'memory', 'lore'];
 
 function assertKind(kind) {
   if (!EMBEDDING_KINDS.includes(kind)) throw new Error(`未知向量类型：${kind}`);
@@ -81,6 +81,22 @@ export function embeddingStats(db, { kind = null, chatId = null, model = null } 
   if (model) { where.push('model = ?'); args.push(String(model)); }
   const sql = `SELECT COUNT(*) AS n, MAX(created_at) AS lastAt FROM embedding${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`;
   return db.prepare(sql).get(...args);
+}
+
+/** 清理非当前模型的旧向量索引（可选仅清某会话）。 */
+export function pruneOtherModels(db, { keepModel, chatId = null } = {}) {
+  if (!keepModel) throw new Error('pruneOtherModels 需要 keepModel');
+  const res = chatId
+    ? db.prepare('DELETE FROM embedding WHERE chat_id = ? AND model <> ?').run(chatId, String(keepModel))
+    : db.prepare('DELETE FROM embedding WHERE model <> ?').run(String(keepModel));
+  return { deleted: Number(res.changes), keepModel: String(keepModel) };
+}
+
+/** 按模型汇总当前索引条数，便于设置页提示有多少过期索引。 */
+export function listModelCounts(db, { chatId = null } = {}) {
+  return chatId
+    ? db.prepare('SELECT model, COUNT(*) AS count FROM embedding WHERE chat_id = ? GROUP BY model ORDER BY count DESC').all(chatId)
+    : db.prepare('SELECT model, COUNT(*) AS count FROM embedding GROUP BY model ORDER BY count DESC').all();
 }
 
 /** 会话里需要（重）建索引的消息：附带已存指纹，调用方在 JS 里比对。 */

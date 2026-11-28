@@ -17,16 +17,17 @@ import * as chars from '../store/characters.js';
 import * as messages from '../store/messages.js';
 import * as memories from '../store/memories.js';
 import * as search from '../store/search.js';
+import { withTx } from '../store/db.js';
 import { buildPrompt, DEFAULT_RULES } from '../core/prompt.js';
-import { normalizeRegexRules, applyRegexRules } from '../core/regex.js';
-import { matchLorebook } from '../core/lorebook.js';
+import { normalizeRegexRules, dedupeRegexRules, applyRegexRules } from '../core/regex.js';
+import { matchLorebook, LOREBOOK_DEFAULTS } from '../core/lorebook.js';
 import { buildKnobDirectives, normalizeKnobs, KNOB_CATALOG } from '../core/knobs.js';
 import {
   widgetSpec, splitState, mergeState, buildStateProtocol,
   buildExtractMessages, parseExtractResult, stateSummary,
 } from '../core/state.js';
 import { getProvider } from '../providers/index.js';
-import { loadSettings, runtimeSettings, mergeSettings, normalizeSettingsPatch } from './settings.js';
+import { loadSettings, runtimeSettings, mergeSettings, normalizeSettingsPatch, resolveAuxSettings } from './settings.js';
 import { MemoryService } from './memory.js';
 import { VectorService } from './vector.js';
 import { DecisionService } from './decision.js';
@@ -168,16 +169,23 @@ export class ChatService {
     }));
   }
 
-  detail(id) {
+  detail(id, { limit = 200 } = {}) {
     const chat = chats.getChat(this.db, id);
     if (!chat) return null;
     const character = chars.getCharacter(this.db, chat.character_id);
-    const msgs = messages.listMessages(this.db, id, { limit: 200 });
+    const msgs = messages.recentMessages(this.db, id, limit);
+    const totalMessages = messages.countMessages(this.db, id);
     const spec = widgetSpec(character?.card);
     const world = character?.world_id ? chars.getWorld(this.db, character.world_id) : null;
     const personal = chat.personal_id ? chars.getPersonal(this.db, chat.personal_id) : chars.getDefaultPersonal(this.db);
     const personals = chars.listPersonals(this.db);
     const rt = this.runtime(chat);
+    const cardRules = character?.card?.data?.extensions?.regex_scripts
+      ?? character?.card?.extensions?.regex_scripts ?? [];
+    const displayRegexRules = dedupeRegexRules([
+      ...(Array.isArray(cardRules) ? cardRules : []),
+      ...(Array.isArray(rt.regexRules) ? rt.regexRules : []),
+    ]).filter((r) => r.enabled && (r.applyTo === 'display' || r.applyTo === 'both'));
     return {
       id: chat.id,
       characterId: chat.character_id,
@@ -211,10 +219,14 @@ export class ChatService {
       },
       knobs: normalizeKnobs(rt),
       lorebookPosition: rt.lorebookPosition ?? 'before_char',
+      promptCacheMode: rt.promptCacheMode ?? 'off',
       knobCatalog: KNOB_CATALOG,
       settings: chat.settings ?? {},
       updatedAt: chat.updated_at,
       messages: msgs.map(publicMessage),
+      totalMessages,
+      hasMoreMessages: totalMessages > msgs.length,
+      displayRegexRules,
       counts: memories.memoryCounts(this.db, id),
       memory: this.memory.status(id),
       vector: this.vectors.status({ chatId: id, settings: rt }),
@@ -224,6 +236,23 @@ export class ChatService {
         model: rt.decisionModel ?? '',
       },
     };
+  }
+
+  /** 向上翻页拉取更早的历史消息（配合 detail 的最新窗口使用）。 */
+  listOlderMessages(chatId, { beforeId, limit = 100 } = {}) {
+    if (!chats.getChat(this.db, chatId)) return null;
+    const capped = Math.max(1, Math.min(500, Number(limit) || 100));
+    const hasBefore = beforeId != null && beforeId !== '';
+    const rows = messages.listMessages(this.db, chatId, {
+      beforeId: hasBefore ? Number(beforeId) : undefined,
+      limit: capped + 1,
+    });
+    const hasMore = rows.length > capped;
+    const slice = hasMore
+      ? (hasBefore ? rows.slice(rows.length - capped) : rows.slice(0, capped))
+      : rows;
+    const items = slice.map(publicMessage);
+    return { items, hasMore };
   }
 
   /** 更新会话级覆盖项（含三旋钮、世界书位置、历史/预算、单会话 model/maxTokens 覆写等），只落显式传入且校验通过的键。 */
@@ -265,6 +294,96 @@ export class ChatService {
     return chats.deleteChat(this.db, id);
   }
 
+  /** 会话统计（陪伴天数 / 双方消息数 / 总字数 / 记忆条数）。 */
+  stats(id) {
+    const chat = chats.getChat(this.db, id);
+    if (!chat) return null;
+    const row = this.db.prepare(`
+      SELECT COUNT(*) AS messages,
+             SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS userMessages,
+             SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) AS assistantMessages,
+             COALESCE(SUM(LENGTH(body)), 0) AS totalChars,
+             COALESCE(SUM(CASE WHEN role = 'user' THEN LENGTH(body) ELSE 0 END), 0) AS userChars,
+             COALESCE(SUM(CASE WHEN role = 'assistant' THEN LENGTH(body) ELSE 0 END), 0) AS assistantChars,
+             MIN(created_at) AS firstAt,
+             MAX(created_at) AS lastAt
+        FROM message WHERE chat_id = ?
+    `).get(id);
+    const memCount = this.db.prepare('SELECT COUNT(*) AS n FROM memory WHERE chat_id = ?').get(id)?.n ?? 0;
+    const firstAt = row?.firstAt ?? chat.created_at;
+    const lastAt = row?.lastAt ?? chat.updated_at;
+    const activeDays = row?.messages > 0
+      ? Math.max(1, Math.ceil((lastAt - firstAt) / 86_400_000) || 1)
+      : 0;
+    return {
+      chatId: id,
+      messages: Number(row?.messages ?? 0),
+      userMessages: Number(row?.userMessages ?? 0),
+      assistantMessages: Number(row?.assistantMessages ?? 0),
+      totalChars: Number(row?.totalChars ?? 0),
+      userChars: Number(row?.userChars ?? 0),
+      assistantChars: Number(row?.assistantChars ?? 0),
+      memories: Number(memCount),
+      activeDays,
+      firstAt: row?.firstAt ?? null,
+      lastAt: row?.lastAt ?? null,
+    };
+  }
+
+  /** 克隆一个会话（可选截断到指定 messageId 为止，从半路分叉另一条时间线）。 */
+  cloneChat(chatId, { upToMessageId = null, title = '' } = {}) {
+    const src = chats.getChat(this.db, chatId);
+    if (!src) return null;
+    const cutoff = upToMessageId != null ? Number(upToMessageId) : null;
+    const rows = messages.listMessages(this.db, chatId, { limit: 100_000 })
+      .filter((m) => cutoff == null || m.id <= cutoff);
+    const memRows = this.db.prepare('SELECT * FROM memory WHERE chat_id = ? ORDER BY id').all(chatId);
+
+    const clonedState = cutoff != null
+      ? this._replayState(chatId, { beforeId: cutoff + 1 }).state
+      : (src.state ?? {});
+    const cloneTitle = String(title || '').trim() || `${src.title || '会话'}（克隆）`;
+
+    const created = withTx(this.db, () => {
+      const next = chats.createChat(this.db, {
+        characterId: src.character_id,
+        personalId: src.personal_id,
+        title: cloneTitle,
+        state: clonedState,
+        summary: cutoff != null && (src.compacted_through_id ?? 0) > cutoff ? '' : (src.summary ?? ''),
+        settings: src.settings ?? {},
+        pinned: false,
+      });
+      let maxNewMsgId = 0;
+      let maxMatchedOldId = 0;
+      for (const m of rows) {
+        const inserted = messages.appendMessage(this.db, {
+          chatId: next.id,
+          role: m.role,
+          body: m.body,
+          raw: m.raw,
+          statePatch: m.state_patch,
+          meta: m.meta ?? {},
+          createdAt: m.created_at,
+        });
+        if (m.id <= (src.compacted_through_id ?? 0)) maxMatchedOldId = inserted.id;
+        maxNewMsgId = inserted.id;
+      }
+      if (maxMatchedOldId > 0 && !(cutoff != null && (src.compacted_through_id ?? 0) > cutoff)) {
+        this.db.prepare('UPDATE chat SET compacted_through_id = ?, compacted_at = ? WHERE id = ?')
+          .run(Math.min(maxMatchedOldId, maxNewMsgId), src.compacted_at ?? null, next.id);
+      }
+      for (const mem of memRows) {
+        this.db.prepare(`
+          INSERT INTO memory (chat_id, kind, content, pinned, meta_json, created_at)
+          VALUES (?,?,?,?,?,?)
+        `).run(next.id, mem.kind, mem.content, mem.pinned, mem.meta_json ?? '{}', mem.created_at);
+      }
+      return next;
+    });
+    return this.detail(created.id);
+  }
+
   // -------------------------------------------------------------------------
   // 组装
   // -------------------------------------------------------------------------
@@ -277,7 +396,7 @@ export class ChatService {
    */
   prepare(chatId, input, {
     settingsOverride = {}, historyBefore = null, allowEmptyInput = false, skipStateProtocol = false,
-    withText = false, stateOverride = null, retrievalHits = null, retrievalNote = '',
+    withText = false, stateOverride = null, retrievalHits = null, retrievalNote = '', semanticLoreHits = [],
   } = {}) {
     const chat = chats.getChat(this.db, chatId);
     if (!chat) throw Object.assign(new Error('会话不存在'), { status: 404 });
@@ -307,6 +426,16 @@ export class ChatService {
         : []);
 
     const lore = matchLorebook({ card: character.card, world, input, history: historyRows });
+    if (Array.isArray(semanticLoreHits) && semanticLoreHits.length) {
+      const seenLore = new Set(lore.hits.map((h) => String(h.content ?? '').trim()));
+      for (const sh of semanticLoreHits) {
+        const sig = String(sh?.content ?? '').trim();
+        if (!sig || seenLore.has(sig)) continue;
+        if (lore.hits.length >= LOREBOOK_DEFAULTS.maxEntries) break;
+        seenLore.add(sig);
+        lore.hits.push(sh);
+      }
+    }
     const spec = widgetSpec(character.card);
     const state = stateOverride ?? chat.state ?? {};   // 注意用 hydrate 后的对象，不要拿 state_json 字符串
     const knobDir = buildKnobDirectives(settings, { history: historyRows, state });
@@ -322,10 +451,10 @@ export class ChatService {
       input,
       lastMessage: historyRows.length ? (historyRows[historyRows.length - 1].body ?? '') : '',
     };
-    // 正则规则：卡自带（extensions.regex_scripts）+ 全局设置
+    // 正则规则：卡自带（extensions.regex_scripts）+ 全局设置，合并去重
     const cardRules = character.card?.data?.extensions?.regex_scripts
       ?? character.card?.extensions?.regex_scripts ?? [];
-    const regexRules = normalizeRegexRules([
+    const regexRules = dedupeRegexRules([
       ...(Array.isArray(cardRules) ? cardRules : []),
       ...(Array.isArray(settings.regexRules) ? settings.regexRules : []),
     ]);
@@ -354,6 +483,7 @@ export class ChatService {
     }, {
       budget: settings.budget,
       lorebookPosition: settings.lorebookPosition,
+      promptCacheMode: settings.promptCacheMode,
       withText,
       macros: macroCtx,
       regexRules,
@@ -398,6 +528,7 @@ export class ChatService {
 
     let vectorRows = [];
     let memoryRows = [];
+    let loreHits = [];
     let vectorNote = '';
     if (settings.embedding) {
       try {
@@ -410,6 +541,20 @@ export class ChatService {
       try {
         memoryRows = await this.vectors.searchMemories(chatId, [text, ...queries], { limit: 2, settings });
       } catch { /* 记忆召回失败不影响消息召回 */ }
+      try {
+        const character = chat ? chars.getCharacter(this.db, chat.character_id) : null;
+        const world = character?.world_id ? chars.getWorld(this.db, character.world_id) : null;
+        if (character) {
+          loreHits = await this.vectors.searchLore({
+            card: character.card,
+            cardId: character.id,
+            world,
+            texts: [text, ...queries],
+            limit: 3,
+            settings,
+          });
+        }
+      } catch { /* 世界书语义召回失败不影响主流程 */ }
     }
 
     const fused = rrfFuse([
@@ -441,12 +586,14 @@ export class ChatService {
 
     const out = {
       hits,
+      loreHits,
       note: [
         `decision:${plan.mode}`,
         `queries:${queries.length}`,
         `fts:${ftsLists.reduce((n, l) => n + l.length, 0)}`,
         `vec:${vectorRows.length}`,
         memoryRows.length ? `mem:${memoryRows.length}` : '',
+        loreHits.length ? `lore:${loreHits.length}` : '',
         vectorNote,
       ].filter(Boolean).join(' '),
       plan,
@@ -463,6 +610,11 @@ export class ChatService {
       const rt = this.runtime(chat);
       if (!rt.embedding) return;
       this.vectors.indexChat(chatId, { limit, settings: rt }).catch(() => {});
+      const character = chat ? chars.getCharacter(this.db, chat.character_id) : null;
+      const world = character?.world_id ? chars.getWorld(this.db, character.world_id) : null;
+      if (character) {
+        this.vectors.indexLore({ card: character.card, cardId: character.id, world, limit: 64, settings: rt }).catch(() => {});
+      }
     } catch { /* 索引不是主流程 */ }
   }
 
@@ -478,6 +630,7 @@ export class ChatService {
       settingsOverride,
       retrievalHits: retrieval.hits,
       retrievalNote: retrieval.note,
+      semanticLoreHits: retrieval.loreHits,
     });
 
     // 先落用户消息：即使后面挂了，用户这条也在，不会出现「发了但没记录」
@@ -496,7 +649,7 @@ export class ChatService {
    * 重生成：把目标助手消息（默认最后一条）连同其后的一切删掉，再用同一轮的用户输入写一遍。
    * 状态按剩余消息重放，压缩进度回退 —— 不能出现「状态里还留着已删那一轮的记忆」。
    */
-  async *regenerate({ chatId, messageId = null, signal }) {
+  async *regenerate({ chatId, messageId = null, fromUser = false, signal }) {
     const chat = chats.getChat(this.db, chatId);
     if (!chat) throw Object.assign(new Error('会话不存在'), { status: 404 });
 
@@ -504,30 +657,51 @@ export class ChatService {
     if (!rows.length) throw Object.assign(new Error('还没有消息可以重生成'), { status: 400 });
 
     let target = null;
-    if (messageId != null) {
-      target = rows.find((m) => m.id === Number(messageId));
-      if (!target) throw Object.assign(new Error('消息不存在'), { status: 404 });
-      if (target.role !== 'assistant') throw Object.assign(new Error('只能对助手消息重生成'), { status: 400 });
+    let inputMsg = null;
+    let keepId = null;
+    let removedFrom = null;
+
+    if (fromUser) {
+      if (messageId != null) {
+        target = rows.find((m) => m.id === Number(messageId));
+        if (!target) throw Object.assign(new Error('消息不存在'), { status: 404 });
+        if (target.role !== 'user') throw Object.assign(new Error('fromUser 模式只能指定用户消息'), { status: 400 });
+      } else {
+        target = [...rows].reverse().find((m) => m.role === 'user');
+        if (!target) throw Object.assign(new Error('还没有用户消息可以重来'), { status: 400 });
+      }
+      inputMsg = target;
+      keepId = target.id;
+      const firstAfter = rows.find((m) => m.id > target.id);
+      removedFrom = firstAfter ? firstAfter.id : target.id + 1;
     } else {
-      target = [...rows].reverse().find((m) => m.role === 'assistant');
-      if (!target) throw Object.assign(new Error('还没有回复可以重生成'), { status: 400 });
+      if (messageId != null) {
+        target = rows.find((m) => m.id === Number(messageId));
+        if (!target) throw Object.assign(new Error('消息不存在'), { status: 404 });
+        if (target.role !== 'assistant') throw Object.assign(new Error('只能对助手消息重生成'), { status: 400 });
+      } else {
+        target = [...rows].reverse().find((m) => m.role === 'assistant');
+        if (!target) throw Object.assign(new Error('还没有回复可以重生成'), { status: 400 });
+      }
+      // 先确认前面确实有用户消息再删库，避免对开场白重生成把整场会话清空后报错
+      inputMsg = [...rows].reverse().find((m) => m.id < target.id && m.role === 'user');
+      if (!inputMsg) throw Object.assign(new Error('这之前没有用户消息'), { status: 400 });
+      keepId = target.id - 1;
+      removedFrom = target.id;
     }
 
-    messages.deleteMessagesAfter(this.db, chatId, target.id - 1);
+    messages.deleteMessagesAfter(this.db, chatId, keepId);
     this._afterRollback(chatId);
-
-    const inputMsg = [...messages.listMessages(this.db, chatId, { limit: 10_000 })]
-      .reverse().find((m) => m.role === 'user');
-    if (!inputMsg) throw Object.assign(new Error('这之前没有用户消息'), { status: 400 });
 
     const retrieval = await this.planRetrieval(chatId, inputMsg.body);
     const { settings, prompt, spec, state } = this.prepare(chatId, inputMsg.body, {
       historyBefore: inputMsg.id,
       retrievalHits: retrieval.hits,
       retrievalNote: retrieval.note,
+      semanticLoreHits: retrieval.loreHits,
     });
 
-    yield { type: 'rolled-back', removedFrom: target.id };
+    yield { type: 'rolled-back', removedFrom };
     yield { type: 'prompt', report: prompt.report, retrieval: retrievalInfo(retrieval) };
     yield* this._streamAssistant({ chatId, prompt, settings, spec, prevState: state, signal });
   }
@@ -704,6 +878,7 @@ export class ChatService {
   }) {
     const startedAt = Date.now();
     let raw = '';
+    let reasoning = '';
     let usage = null;
     let aborted = false;
     let failure = null;
@@ -717,6 +892,7 @@ export class ChatService {
         temperature: settings.temperature,
         maxTokens: settings.maxTokens,
         headers: settings.headers,
+        promptCache: settings.promptCacheMode === 'auto',
         messages: prompt.messages,
         signal,
       })) {
@@ -724,6 +900,7 @@ export class ChatService {
           raw += ev.text;
           yield { type: 'delta', text: ev.text };
         } else if (ev.type === 'reasoning') {
+          if (reasoning.length < 16_000) reasoning += ev.text;
           yield { type: 'reasoning', text: ev.text };
         } else if (ev.type === 'usage') {
           usage = ev.usage;
@@ -746,13 +923,14 @@ export class ChatService {
       let patch = parsed.patch;
       stateFound = parsed.found;
 
-      if (!stateFound && body) {
+      if (!aborted && !stateFound && body) {
         try {
-          const res = await activeProvider.complete({
-            baseUrl: settings.baseUrl,
-            apiKey: settings.apiKey,
-            model: settings.model,
-            headers: settings.headers,
+          const aux = resolveAuxSettings(settings);
+          const res = await this.providerFor(aux).complete({
+            baseUrl: aux.baseUrl,
+            apiKey: aux.apiKey,
+            model: aux.model,
+            headers: aux.headers,
             messages: buildExtractMessages(spec, body, prevState),
             maxTokens: 1600,
           });
@@ -800,6 +978,7 @@ export class ChatService {
       ...(segmentBreakdown ? { segmentBreakdown } : {}),
       ms: Date.now() - startedAt,
       aborted,
+      ...(reasoning.trim() ? { reasoning: reasoning.trim() } : {}),
       ...(spec ? { stateFound, stateExtracted } : {}),
       ...(failure && !aborted ? { error: failure.message } : {}),
     };
@@ -840,7 +1019,9 @@ export class ChatService {
       assistant = messages.updateMessage(this.db, appendTo.id, {
         body: combinedBody,
         raw: combinedRaw || null,
-        ...(stateInfo && Object.keys(stateInfo.applied).length ? { statePatch: stateInfo.applied } : {}),
+        ...(stateInfo && Object.keys(stateInfo.applied).length
+          ? { statePatch: { ...(appendTo.state_patch ?? {}), ...stateInfo.applied } }
+          : {}),
         meta: { ...(appendTo.meta ?? {}), ...meta, continued: true },
       });
     } else if (body || (stateInfo && Object.keys(stateInfo.applied).length)) {

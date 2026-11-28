@@ -1224,3 +1224,76 @@ body.dragging::after {
 @media (prefers-reduced-motion: reduce) {
   ::view-transition-old(root), ::view-transition-new(root) { animation: none; }
 }
+/* ── 补丁新增：单按钮底栏、确认弹窗、历史翻页、轻量 Markdown 与触屏操作栏 ── */
+.rail-foot-btns.single { grid-template-columns: 1fr; }
+
+.confirm-sheet { max-width: 440px; }
+.confirm-message { margin: 4px 0 8px; color: var(--ink-2); line-height: 1.65; white-space: pre-wrap; }
+.btn.danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+.btn.danger:hover { filter: brightness(1.06); }
+
+.load-more-bar {
+  display: flex;
+  justify-content: center;
+  padding: 4px 0 12px;
+}
+
+.msg .bubble.md-body { white-space: normal; }
+.msg .bubble.md-body > p { margin: 0 0 0.7em; white-space: pre-wrap; }
+.msg .bubble.md-body > p:last-child { margin-bottom: 0; }
+.msg .bubble.md-body em { font-style: italic; color: var(--ink-2); }
+.msg .bubble.md-body strong { font-weight: 600; color: var(--ink); }
+.msg .bubble.md-body .rp-dialogue { color: var(--ink); }
+.msg .bubble.md-body blockquote {
+  margin: 0.5em 0;
+  padding: 2px 0 2px 12px;
+  border-left: 2px solid var(--accent-soft, var(--line));
+  color: var(--ink-2);
+}
+.msg .bubble.md-body code {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-2);
+}
+.msg .bubble.md-body pre {
+  margin: 0.6em 0;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+.msg .bubble.md-body pre code { padding: 0; background: none; }
+.msg .bubble.md-body hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 0.8em 0;
+}
+
+@media (hover: none) {
+  .msg .msg-foot {
+    position: static;
+    opacity: 1;
+    pointer-events: auto;
+    margin-top: 4px;
+    justify-content: flex-start;
+  }
+  .msg.user .msg-foot { justify-content: flex-end; }
+}
+
+.view.chat.hide-reasoning .msg .thinking { display: none; }
+.prefs-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}

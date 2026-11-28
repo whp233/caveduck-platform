@@ -10,23 +10,84 @@ import { buildHeaders, hasAuthHeader } from './auth.js';
 const DEFAULT_BASE = 'https://api.anthropic.com/v1';
 const API_VERSION = '2023-06-01';
 
-/** 把统一 messages 拆成 Anthropic 的 { system, messages }。 */
-export function toAnthropicMessages(messages = []) {
-  const systemParts = [];
+/** 把统一 messages 拆成 Anthropic 的 { system, messages }。
+ * promptCache=true 时：
+ * 1. 只把前置稳定 system 放进顶层 system 并加 cache_control: ephemeral；
+ * 2. 历史之后的动态 system（世界书/召回/状态协议）并入最后一条 user，不污染缓存前缀；
+ * 3. 历史末尾再打一个 ephemeral 断点，让整段历史前缀一起命中缓存。
+ */
+export function toAnthropicMessages(messages = [], { promptCache = false } = {}) {
+  if (!promptCache) {
+    const systemParts = [];
+    const out = [];
+    for (const m of messages) {
+      const content = String(m?.content ?? '');
+      if (!content) continue;
+      if (m.role === 'system') { systemParts.push(content); continue; }
+      const role = m.role === 'assistant' ? 'assistant' : 'user';
+      if (out.length && out[out.length - 1].role === role) {
+        // Anthropic 要求 user/assistant 交替：相邻同角色就合并，别硬塞空消息
+        out[out.length - 1].content += `\n\n${content}`;
+      } else {
+        out.push({ role, content });
+      }
+    }
+    return { system: systemParts.join('\n\n'), messages: out };
+  }
+
+  const leadingSystem = [];
+  const tailSystem = [];
   const out = [];
+  let seenTurn = false;
   for (const m of messages) {
     const content = String(m?.content ?? '');
     if (!content) continue;
-    if (m.role === 'system') { systemParts.push(content); continue; }
+    if (m.role === 'system') {
+      if (!seenTurn) leadingSystem.push(content);
+      else tailSystem.push(content);
+      continue;
+    }
+    seenTurn = true;
     const role = m.role === 'assistant' ? 'assistant' : 'user';
     if (out.length && out[out.length - 1].role === role) {
-      // Anthropic 要求 user/assistant 交替：相邻同角色就合并，别硬塞空消息
       out[out.length - 1].content += `\n\n${content}`;
     } else {
       out.push({ role, content });
     }
   }
-  return { system: systemParts.join('\n\n'), messages: out };
+
+  if (tailSystem.length) {
+    const tailText = tailSystem.join('\n\n');
+    const last = out.at(-1);
+    if (last && last.role === 'user') {
+      last.content = `${tailText}\n\n${last.content}`;
+    } else if (last && last.role === 'assistant') {
+      // 续写（assistant prefill）必须保持最后一条是 assistant，把动态系统提示并入前面最近的 user（或插在 assistant 前）
+      const lastUserIdx = out.findLastIndex((m) => m.role === 'user');
+      if (lastUserIdx >= 0) {
+        out[lastUserIdx].content = `${out[lastUserIdx].content}\n\n${tailText}`;
+      } else {
+        out.splice(out.length - 1, 0, { role: 'user', content: tailText });
+      }
+    } else {
+      out.push({ role: 'user', content: tailText });
+    }
+  }
+
+  const systemText = leadingSystem.join('\n\n');
+  const system = systemText
+    ? [{ type: 'text', text: systemText, cache_control: { type: 'ephemeral' } }]
+    : '';
+
+  // 在最后一条完整消息上打缓存断点（普通模式是最后一条 user 前的历史；prefill 模式是 assistant 前的 user）
+  const anchorIdx = out.length >= 2 && (out.at(-1).role === 'user' || out.at(-1).role === 'assistant')
+    ? out.length - 2
+    : -1;
+  const cachedMessages = out.map((m, i) => (i === anchorIdx
+    ? { role: m.role, content: [{ type: 'text', text: m.content, cache_control: { type: 'ephemeral' } }] }
+    : m));
+
+  return { system, messages: cachedMessages };
 }
 
 function sseEventsFor(line, state) {
@@ -72,12 +133,13 @@ export async function* streamChat(opts) {
     signal,
     extra = {},
     headers = {},
+    promptCache = false,
     fetchImpl = globalThis.fetch,
     timeoutMs = 180_000,
   } = opts ?? {};
 
   if (!apiKey && !hasAuthHeader(headers)) throw new ProviderError('缺少 API key（Anthropic 用 x-api-key）');
-  const { system, messages: msgs } = toAnthropicMessages(messages);
+  const { system, messages: msgs } = toAnthropicMessages(messages, { promptCache });
   if (!msgs.length) throw new ProviderError('messages 不能为空');
 
   const url = `${String(baseUrl).replace(/\/+$/, '')}/messages`;

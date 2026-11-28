@@ -145,6 +145,30 @@ export const MIGRATIONS = [
       CREATE INDEX idx_embedding_model ON embedding(model, created_at);
     `,
   },
+  {
+    // M14：扩展向量索引类型，支持世界书条目（lore）语义召回。
+    version: 4,
+    name: 'vector-lore',
+    up: `
+      CREATE TABLE embedding_v4 (
+        owner_kind  TEXT NOT NULL CHECK (owner_kind IN ('message', 'memory', 'lore')),
+        owner_id    TEXT NOT NULL,
+        chat_id     TEXT,
+        model       TEXT NOT NULL,
+        dim         INTEGER NOT NULL DEFAULT 0,
+        vec         BLOB NOT NULL,
+        text_hash   TEXT NOT NULL DEFAULT '',
+        created_at  INTEGER NOT NULL,
+        PRIMARY KEY (owner_kind, owner_id, model)
+      );
+      INSERT INTO embedding_v4 (owner_kind, owner_id, chat_id, model, dim, vec, text_hash, created_at)
+        SELECT owner_kind, owner_id, chat_id, model, dim, vec, text_hash, created_at FROM embedding;
+      DROP TABLE embedding;
+      ALTER TABLE embedding_v4 RENAME TO embedding;
+      CREATE INDEX idx_embedding_chat  ON embedding(chat_id, owner_kind, model);
+      CREATE INDEX idx_embedding_model ON embedding(model, created_at);
+    `,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

@@ -81,17 +81,184 @@ const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
 
-/** 状态栏渲染：模板是作者写的 HTML（本地可信），插入的变量值一律转义。 */
+/** 清洗外部角色卡自带的状态栏 HTML，阻断脚本与事件属性 XSS。 */
+const WIDGET_BLOCKED_TAGS = new Set([
+  'SCRIPT', 'IFRAME', 'OBJECT', 'EMBED', 'APPLET', 'LINK', 'META', 'BASE', 'STYLE', 'FORM', 'TEMPLATE',
+]);
+const DANGEROUS_URL_RE = /^\s*(?:javascript|vbscript|data\s*:\s*text\/html)/i;
+
+function sanitizeWidgetHtml(html) {
+  if (!html) return '';
+  const doc = new DOMParser().parseFromString(String(html), 'text/html');
+  const walk = (root) => {
+    for (const node of [...root.childNodes]) {
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        if (WIDGET_BLOCKED_TAGS.has(node.tagName)) {
+          node.remove();
+          continue;
+        }
+        for (const attr of [...node.attributes]) {
+          const name = attr.name.toLowerCase();
+          const val = attr.value;
+          if (name.startsWith('on') || name === 'srcdoc') {
+            node.removeAttribute(attr.name);
+            continue;
+          }
+          if (['href', 'src', 'xlink:href', 'action', 'formaction'].includes(name) && DANGEROUS_URL_RE.test(val)) {
+            node.removeAttribute(attr.name);
+            continue;
+          }
+          if (name === 'style' && /(?:expression\s*\(|javascript:|@import|behavior\s*:)/i.test(val)) {
+            node.removeAttribute(attr.name);
+          }
+        }
+        walk(node);
+      }
+    }
+  };
+  walk(doc.body);
+  return doc.body.innerHTML;
+}
+
+/** 状态栏渲染：插入的变量值一律转义，并对外部模板做 XSS 清洗。 */
 function renderWidgetHtml(widget, values = {}) {
   if (!widget?.template) return '';
   const labels = widget.labels ?? {};
-  return widget.template.replace(/\{\{([A-Za-z_0-9]+)\}\}/g, (_full, key) => {
+  const interpolated = widget.template.replace(/\{\{([A-Za-z_0-9]+)\}\}/g, (_full, key) => {
     if (key.startsWith('txt_')) {
       const label = labels[key] ?? widget.entryLabels?.[key];
       return label == null ? '' : escapeHtml(label);
     }
     const v = values[key];
     return v == null ? '' : escapeHtml(v);
+  });
+  return sanitizeWidgetHtml(interpolated);
+}
+
+/** 在展示层套用 display / both 正则规则（不改动已落库的原文）。 */
+function applyDisplayRegex(text, scope = 'all') {
+  let out = String(text ?? '');
+  const rules = state.chat?.displayRegexRules;
+  if (!out || !Array.isArray(rules) || !rules.length) return out;
+  for (const r of rules) {
+    if (!r?.enabled || !r.find) continue;
+    const scopes = Array.isArray(r.scopes) && r.scopes.length ? r.scopes : ['all'];
+    if (scope !== 'all' && !scopes.includes('all') && !scopes.includes(scope)) continue;
+    try {
+      const re = new RegExp(r.find, r.flags || 'g');
+      if ((Array.isArray(r.trim) && r.trim.length) || /\{\{match\}\}/i.test(r.replace ?? '')) {
+        out = out.replace(re, (match, ...args) => {
+          const hasGroups = args.length >= 3 && typeof args.at(-1) === 'object' && args.at(-1) !== null;
+          const captures = args.slice(0, Math.max(0, args.length - (hasGroups ? 3 : 2)));
+          const strip = (v) => (r.trim ?? []).reduce((acc, t) => (t ? acc.split(t).join('') : acc), String(v ?? ''));
+          const cm = strip(match);
+          const cc = captures.map(strip);
+          return String(r.replace ?? '')
+            .replace(/\{\{match\}\}/gi, cm)
+            .replace(/\$(\$|&|\d{1,2})/g, (full, tok) => (tok === '$' ? '$' : tok === '&' ? cm : (cc[Number(tok) - 1] ?? full)));
+        });
+      } else {
+        out = out.replace(re, r.replace ?? '');
+      }
+    } catch { /* 非法正则忽略 */ }
+  }
+  return out;
+}
+
+/** 把结构化规则格式化回设置文本框（默认参数保持干净 `find => replace`）。 */
+function formatRegexLine(r) {
+  if (!r?.find) return '';
+  const applyTo = r.applyTo || 'both';
+  const scopes = Array.isArray(r.scopes) && r.scopes.length ? r.scopes : ['all'];
+  const flags = r.flags || 'g';
+  const nonDefaultPhase = applyTo !== 'both';
+  const nonDefaultScopes = !(scopes.length === 1 && scopes[0] === 'all');
+  const nonDefaultFlags = [...flags].sort().join('') !== 'g';
+  if (!nonDefaultPhase && !nonDefaultScopes && !nonDefaultFlags) return `${r.find} => ${r.replace ?? ''}`;
+  const parts = [];
+  if (nonDefaultPhase) parts.push(applyTo);
+  if (nonDefaultScopes) parts.push(scopes.join(','));
+  const left = parts.join('|');
+  const head = nonDefaultFlags ? `${left}/${flags}` : left;
+  return `[${head}] ${r.find} => ${r.replace ?? ''}`;
+}
+
+/** 轻量安全 Markdown + RP 对白/动作渲染（先转义 HTML，零外部依赖）。 */
+function renderInlineMarkdown(raw) {
+  const tokens = [];
+  const stash = (html) => {
+    const idx = tokens.length;
+    tokens.push(html);
+    return `\u0000${idx}\u0000`;
+  };
+  let s = escapeHtml(raw);
+  s = s.replace(/`([^`\n]+)`/g, (_, code) => stash(`<code>${code}</code>`));
+  s = s.replace(/\*\*\*([^\n*]+?)\*\*\*/g, '<strong><em>$1</em></strong>');
+  s = s.replace(/\*\*([^\n*]+?)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(?<!\*)\*([^\n*]+?)\*(?!\*)/g, '<em>$1</em>');
+  s = s.replace(/(「[^」\n]+」|『[^』\n]+』)/g, '<span class="rp-dialogue">$1</span>');
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => tokens[Number(i)] ?? '');
+}
+
+function renderMarkdownHtml(text) {
+  const src = String(text ?? '').replace(/\r\n/g, '\n');
+  if (!src) return '<p>（空）</p>';
+  const blocks = [];
+  const codeRe = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+  let last = 0;
+  let m;
+  const pushProse = (chunk) => {
+    const parts = chunk.split(/\n{2,}/);
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      if (/^[-*_]{3,}$/.test(trimmed)) {
+        blocks.push('<hr>');
+      } else if (trimmed.split('\n').every((l) => l.trim().startsWith('>'))) {
+        const inner = trimmed.split('\n').map((l) => renderInlineMarkdown(l.replace(/^\s*>\s?/, ''))).join('<br>');
+        blocks.push(`<blockquote>${inner}</blockquote>`);
+      } else {
+        blocks.push(`<p>${renderInlineMarkdown(trimmed)}</p>`);
+      }
+    }
+  };
+  while ((m = codeRe.exec(src))) {
+    if (m.index > last) pushProse(src.slice(last, m.index));
+    blocks.push(`<pre><code>${escapeHtml(m[2].replace(/\n$/, ''))}</code></pre>`);
+    last = m.index + m[0].length;
+  }
+  if (last < src.length) pushProse(src.slice(last));
+  return blocks.length ? blocks.join('') : '<p>（空）</p>';
+}
+
+/** 统一风格的异步确认弹窗，替代浏览器原生 confirm()。 */
+function askConfirm(message, { title = '确认操作', okText = '确定', danger = false } = {}) {
+  const dlg = $('#confirm-dialog');
+  if (!dlg) return Promise.resolve(window.confirm(message));
+  $('#confirm-title').textContent = title;
+  $('#confirm-message').textContent = message;
+  const okBtn = $('#confirm-ok');
+  const cancelBtn = $('#confirm-cancel');
+  const closeBtn = $('#confirm-close');
+  okBtn.textContent = okText;
+  okBtn.className = danger ? 'btn danger' : 'btn primary';
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      closeBtn.onclick = null;
+      dlg.oncancel = null;
+      if (dlg.open) dlg.close();
+      resolve(val);
+    };
+    okBtn.onclick = () => finish(true);
+    cancelBtn.onclick = () => finish(false);
+    closeBtn.onclick = () => finish(false);
+    dlg.oncancel = (e) => { e.preventDefault(); finish(false); };
+    dlg.showModal();
   });
 }
 
@@ -440,6 +607,16 @@ function renderCard(d, sessions, editorPayload) {
     : [el('p', { class: 'dim small', text: '还没有会话，点「开新会话」写第一句。' })]));
 
   $('#card-new-chat').onclick = () => startChat(d.id);
+  const chatImportBtn = $('#card-import-chat');
+  const chatFileIn = $('#card-chat-file');
+  if (chatImportBtn && chatFileIn) {
+    chatImportBtn.onclick = () => chatFileIn.click();
+    chatFileIn.onchange = async () => {
+      const f = chatFileIn.files?.[0];
+      chatFileIn.value = '';
+      if (f) await importChatFile(d.id, f);
+    };
+  }
 
   // 档案：只列已填的 12 段，全是空的就一句话说清楚（一屏「未填」不好看也没信息）
   $('#card-stats').textContent = `${s.chars ?? 0} 字 · ${(s.greetingCount ?? 0) + 1} 开场白 · ${s.bookEntries ?? 0} 世界书`;
@@ -474,7 +651,7 @@ async function duplicate(id) {
 }
 
 async function removeCard(id, name) {
-  if (!confirm(`删除「${name}」？它的会话和消息会一起删掉。`)) return;
+  if (!await askConfirm(`删除「${name}」？它的会话和消息会一起删掉。`, { title: '删除角色卡', okText: '删除', danger: true })) return;
   try {
     await api(`/api/characters/${encodeURIComponent(id)}`, { method: 'DELETE' });
     say('已删除');
@@ -500,10 +677,38 @@ async function startChat(characterId, greetingIndex = null) {
 }
 
 // ---------------------------------------------------------------- 导入
+async function importChatFile(characterId, file) {
+  if (!characterId || !file) return;
+  try {
+    say(`导入聊天记录 ${file.name} …`);
+    const text = await file.text();
+    const title = file.name.replace(/\.(jsonl|ndjson|txt)$/i, '').slice(0, 40) || '导入的聊天';
+    const out = await api('/api/chats/import', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ characterId, title, data: text }),
+    });
+    say(`已导入 ${out.imported} 条消息`);
+    if (out.chat?.id) location.hash = `#/chat/${encodeURIComponent(out.chat.id)}`;
+  } catch (err) {
+    say(`导入聊天记录失败：${err.message}`, true);
+  }
+}
+
 async function importFiles(files) {
   const list = [...files];
   if (!list.length) return;
+  let importedCards = false;
   for (const f of list) {
+    if (/\.(jsonl|ndjson)$/i.test(f.name)) {
+      const targetCharId = state.openId ?? state.chat?.characterId ?? (state.items.length === 1 ? state.items[0].id : null);
+      if (!targetCharId) {
+        say(`请先打开一个角色页，再拖入聊天记录 ${f.name}`, true);
+        continue;
+      }
+      await importChatFile(targetCharId, f);
+      continue;
+    }
     try {
       say(`导入 ${f.name} …`);
       const out = await api(`/api/characters/import?filename=${encodeURIComponent(f.name)}`, {
@@ -511,13 +716,14 @@ async function importFiles(files) {
         headers: { 'content-type': 'application/octet-stream' },
         body: f,
       });
+      importedCards = true;
       say(`导入成功：${out.character.name}${out.warnings?.length ? `（${out.warnings.length} 条提示）` : ''}`);
     } catch (err) {
       const issues = err.body?.issues?.length ? `：${err.body.issues.join('；')}` : '';
       say(`${f.name} 失败 —— ${err.message}${issues}`, true);
     }
   }
-  await loadList();
+  if (importedCards) await loadList();
 }
 
 // ---------------------------------------------------------------- 对话
@@ -559,19 +765,52 @@ function paintAvatar(chat) {
 
 function updateMeta(chat) {
   const bits = [];
-  if (chat?.messages?.length) bits.push(`${chat.messages.length} 条消息`);
+  const total = chat?.totalMessages ?? chat?.messages?.length ?? 0;
+  if (total) bits.push(`${total} 条消息`);
   if (chat?.memory?.summaryChars) bits.push(`摘要 ${chat.memory.summaryChars} 字`);
   bits.push(chat?.title ?? '新会话');
   $('#chat-meta').textContent = bits.join(' · ');
+}
+
+let activeSpeechBtn = null;
+function speakText(text, btn) {
+  if (!('speechSynthesis' in window)) { say('当前浏览器不支持朗读', true); return; }
+  const synth = window.speechSynthesis;
+  const wasSame = activeSpeechBtn === btn && synth.speaking;
+  synth.cancel();
+  if (activeSpeechBtn) activeSpeechBtn.textContent = '朗读';
+  activeSpeechBtn = null;
+  if (wasSame) return;
+  const clean = String(text ?? '').trim();
+  if (!clean) return;
+  const utt = new SpeechSynthesisUtterance(clean);
+  utt.lang = /[\u4e00-\u9fff]/.test(clean) ? 'zh-CN' : 'en-US';
+  utt.onend = () => { if (btn) btn.textContent = '朗读'; if (activeSpeechBtn === btn) activeSpeechBtn = null; };
+  utt.onerror = () => { if (btn) btn.textContent = '朗读'; if (activeSpeechBtn === btn) activeSpeechBtn = null; };
+  activeSpeechBtn = btn;
+  if (btn) btn.textContent = '停止';
+  synth.speak(utt);
 }
 
 function bubble(m, { last = false } = {}) {
   const role = m.role === 'user' ? 'user' : 'assistant';
   // 模型爱在结尾堆空行；只在显示时去掉，落库的原文不动
   const body = String(m.body || m.raw || '').replace(/\s+$/, '');
-  const node = el('div', { class: `msg ${role}`, dataset: { id: m.id ?? '' } },
+  const renderedBody = applyDisplayRegex(body, role === 'user' ? 'user' : 'char');
+  const bubbleNode = el('div', { class: 'bubble md-body' });
+  bubbleNode.innerHTML = renderMarkdownHtml(renderedBody);
+
+  const kids = [
     el('div', { class: 'who', text: role === 'assistant' ? (state.chat?.characterName ?? '角色') : '你' }),
-    el('div', { class: 'bubble', text: body || '（空）' }));
+  ];
+  if (role === 'assistant' && m.meta?.reasoning) {
+    const shownReasoning = applyDisplayRegex(m.meta.reasoning, 'reasoning');
+    kids.push(el('details', { class: 'thinking' },
+      el('summary', { text: `思考过程 · ${shownReasoning.length} 字` }),
+      el('pre', { text: shownReasoning })));
+  }
+  kids.push(bubbleNode);
+  const node = el('div', { class: `msg ${role}`, dataset: { id: m.id ?? '' } }, ...kids);
 
   if (m.id) {
     const actions = [];
@@ -601,12 +840,19 @@ function bubble(m, { last = false } = {}) {
       if (last && (state.chat?.messages ?? []).some((x) => x.role === 'user')) {
         actions.push(el('button', { class: 'link-btn', type: 'button', text: '新分支', onclick: () => branchReply(m.id) }));
       }
+      actions.push(el('button', { class: 'link-btn', type: 'button', text: '编辑', onclick: () => startEdit(node, m) }));
       actions.push(el('button', { class: 'link-btn', type: 'button', text: '重生成', onclick: () => regenerate(m.id) }));
       if (last) actions.push(el('button', { class: 'link-btn', type: 'button', text: '续写', onclick: () => continueReply() }));
+      if ('speechSynthesis' in window) {
+        const ttsBtn = el('button', { class: 'link-btn', type: 'button', text: '朗读' });
+        ttsBtn.addEventListener('click', () => speakText(renderedBody, ttsBtn));
+        actions.push(ttsBtn);
+      }
     } else {
       actions.push(el('button', { class: 'link-btn', type: 'button', text: '编辑', onclick: () => startEdit(node, m) }));
       actions.push(el('button', { class: 'link-btn', type: 'button', text: '从这重来', onclick: () => regenerate(m.id, { fromUser: true }) }));
     }
+    actions.push(el('button', { class: 'link-btn', type: 'button', text: '删除', onclick: () => deleteMsg(m.id) }));
     actions.push(el('button', { class: 'link-btn', type: 'button', text: '复制', onclick: () => copyText(body) }));
     // 悬浮操作放在气泡外侧的空白里：绝对定位，不占高度，鼠标经过才出现
     node.append(el('div', { class: 'msg-foot' },
@@ -616,6 +862,16 @@ function bubble(m, { last = false } = {}) {
   return node;
 }
 
+async function deleteMsg(messageId) {
+  if (state.streaming || !state.chatId) return;
+  if (!await askConfirm('确定删除这条消息吗？', { title: '删除消息', okText: '删除', danger: true })) return;
+  try {
+    await api(`/api/chats/${encodeURIComponent(state.chatId)}/messages/${messageId}`, { method: 'DELETE' });
+    await refreshChat({ preserveScroll: true });
+    say('已删除');
+  } catch (err) { say(err.message, true); }
+}
+
 async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text);
@@ -623,15 +879,52 @@ async function copyText(text) {
   } catch { say('复制失败', true); }
 }
 
-function renderMessages(list) {
+async function loadOlderMessages() {
+  if (!state.chatId || !state.chat?.messages?.length || state.loadingOlder) return;
+  const oldestId = state.chat.messages[0].id;
+  if (!oldestId) return;
+  state.loadingOlder = true;
+  const prevHeight = messagesEl.scrollHeight;
+  const prevTop = messagesEl.scrollTop;
+  try {
+    const page = await api(`/api/chats/${encodeURIComponent(state.chatId)}/messages?beforeId=${oldestId}&limit=100`);
+    const older = page?.items ?? [];
+    state.chat.hasMoreMessages = !!page?.hasMore;
+    if (older.length) {
+      state.chat.messages = [...older, ...state.chat.messages];
+      renderMessages(state.chat.messages, { preserveScroll: true });
+      messagesEl.scrollTop = prevTop + (messagesEl.scrollHeight - prevHeight);
+    } else {
+      $('.load-more-bar', messagesEl)?.remove();
+    }
+  } catch (err) {
+    say(err.message, true);
+  } finally {
+    state.loadingOlder = false;
+  }
+}
+
+function renderMessages(list, { preserveScroll = false } = {}) {
+  const prevTop = messagesEl.scrollTop;
   messagesEl.replaceChildren();
+  if (state.chat?.hasMoreMessages && list.length) {
+    const remaining = Math.max(0, (state.chat.totalMessages ?? 0) - list.length);
+    messagesEl.append(el('div', { class: 'load-more-bar' },
+      el('button', {
+        class: 'btn small ghost',
+        type: 'button',
+        text: remaining ? `加载更早消息（还有 ${remaining} 条）` : '加载更早消息',
+        onclick: loadOlderMessages,
+      })));
+  }
   if (!list.length) {
     messagesEl.append(el('div', { class: 'chat-hint' },
       el('p', { class: 'big', text: '这是新会话。' }),
       el('p', { text: '开场白、场景和角色设定已经在提示词里了。直接说第一句话就行；还没配模型的话，点右上角「模型」。' })));
   }
   list.forEach((m, i) => messagesEl.append(bubble(m, { last: i === list.length - 1 && m.role === 'assistant' })));
-  scrollToBottom(true);
+  if (preserveScroll) messagesEl.scrollTop = prevTop;
+  else scrollToBottom(true);
 }
 
 function scrollToBottom(force = false) {
@@ -733,16 +1026,29 @@ function appendReasoning(turn, text) {
   box.querySelector('summary').textContent = `思考过程 · ${box._pre.textContent.length} 字`;
 }
 
-/** 重生成 / 从某条用户消息重来。fromUser 时先用仅用户消息的位置当锚点。 */
-async function regenerate(messageId, { fromUser = false } = {}) {
+/** 重生成 / 从某条用户消息重来。fromUser 时保留该条用户消息，删除其后所有回复并重新生成。 */
+async function regenerate(messageId, { fromUser = false, skipConfirm = false } = {}) {
   if (state.streaming || !state.chatId) return;
+  const msgs = state.chat?.messages ?? [];
+  const idx = msgs.findIndex((m) => m.id === messageId);
+  if (!skipConfirm && idx >= 0) {
+    const trailing = msgs.length - 1 - idx;
+    // 最后一条助手消息重生成免确认；中间轮次或从用户消息重来若会删掉多条后续消息，先确认
+    if (trailing > 0 && (!fromUser || trailing > 1)) {
+      const ok = await askConfirm(
+        `此操作将删除其后 ${trailing} 条消息并重新生成，确定继续吗？`,
+        { title: fromUser ? '从这重来' : '重生成历史回复', okText: '确认回滚', danger: true },
+      );
+      if (!ok) return;
+    }
+  }
   setStreaming(true);
   let failed = null;
   let turn = null;
   let text = '';
 
   try {
-    await streamRequest(`/api/chats/${encodeURIComponent(state.chatId)}/regenerate`, { messageId }, (type, ev) => {
+    await streamRequest(`/api/chats/${encodeURIComponent(state.chatId)}/regenerate`, { messageId, fromUser }, (type, ev) => {
       if (type === 'rolled-back') {
         $$('.msg[data-id]', messagesEl).forEach((n) => {
           if (Number(n.dataset.id) >= ev.removedFrom) n.remove();
@@ -829,7 +1135,11 @@ async function continueReply() {
 
   try {
     await streamRequest(`/api/chats/${encodeURIComponent(state.chatId)}/continue`, {}, (type, ev) => {
-      if (type === 'delta') {
+      if (type === 'reasoning') {
+        if (target && targetBubble) appendReasoning({ node: target, bubble: targetBubble }, ev.text);
+        target?.classList.add('streaming');
+        scrollToBottom();
+      } else if (type === 'delta') {
         text += ev.text;
         if (targetBubble) targetBubble.textContent = baseText + text;
         target?.classList.add('streaming');
@@ -855,29 +1165,29 @@ function startEdit(node, message) {
   if (!bubbleEl || node.querySelector('.bubble-edit')) return;
   const area = el('textarea', { class: 'bubble-edit', rows: '3' });
   area.value = message.body ?? '';
+  const doSave = async () => {
+    const body = area.value.trim();
+    if (!body) { say('正文不能为空', true); return; }
+    try {
+      await api(`/api/chats/${encodeURIComponent(state.chatId)}/messages/${message.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ body }),
+      });
+      await refreshChat({ preserveScroll: true });
+      say('已保存');
+      if (message.role === 'user' && await askConfirm('要从这条重新生成后面的回复吗？', { title: '重新生成', okText: '重新生成' })) {
+        await regenerate(message.id, { fromUser: true, skipConfirm: true });
+      }
+    } catch (err) { say(err.message, true); }
+  };
+  area.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); refreshChat({ preserveScroll: true }); }
+    else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); doSave(); }
+  });
   const actions = el('div', { class: 'edit-actions' },
-    el('button', {
-      class: 'btn small primary',
-      type: 'button',
-      text: '保存',
-      onclick: async () => {
-        const body = area.value.trim();
-        if (!body) { say('正文不能为空', true); return; }
-        try {
-          await api(`/api/chats/${encodeURIComponent(state.chatId)}/messages/${message.id}`, {
-            method: 'PATCH',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ body }),
-          });
-          await refreshChat();
-          say('已保存');
-          if (message.role === 'user' && confirm('要从这条重新生成后面的回复吗？')) {
-            await regenerate(message.id, { fromUser: true });
-          }
-        } catch (err) { say(err.message, true); }
-      },
-    }),
-    el('button', { class: 'btn small', type: 'button', text: '取消', onclick: () => refreshChat() }));
+    el('button', { class: 'btn small primary', type: 'button', text: '保存', onclick: doSave }),
+    el('button', { class: 'btn small', type: 'button', text: '取消', onclick: () => refreshChat({ preserveScroll: true }) }));
 
   bubbleEl.replaceWith(el('div', { class: 'bubble editing' }, area, actions));
   area.focus();
@@ -885,12 +1195,12 @@ function startEdit(node, message) {
 }
 
 /** 从服务端重新拉一次会话，DOM 以服务端为准重建（动作类操作后统一走这里）。 */
-async function refreshChat() {
+async function refreshChat({ preserveScroll = false } = {}) {
   if (!state.chatId) return null;
   const fresh = await api(`/api/chats/${encodeURIComponent(state.chatId)}`).catch(() => null);
   if (!fresh) return null;
   state.chat = fresh;
-  renderMessages(fresh.messages ?? []);
+  renderMessages(fresh.messages ?? [], { preserveScroll: preserveScroll || !state.stickToBottom });
   paintWidget(fresh.state);
   updateMeta(fresh);
   return fresh;
@@ -903,6 +1213,7 @@ async function send() {
   if (content === '/memory') { inputEl.value = ''; syncSendState(); return openMemory(); }
   if (content === '/prefs') { inputEl.value = ''; syncSendState(); return openPrefsDialog(); }
   if (content === '/continue') { inputEl.value = ''; syncSendState(); return continueReply(); }
+  if (content === '/thinking') { inputEl.value = ''; syncSendState(); toggleReasoningVisibility(); return; }
   if (content === '/widget') {
     inputEl.value = '';
     syncSendState();
@@ -925,10 +1236,12 @@ async function send() {
   let turn = null;
   let text = '';
   let failed = null;
+  let userSaved = false;
 
   try {
     await streamSend(state.chatId, content, (type, ev) => {
       if (type === 'user' && ev.message) {
+        userSaved = true;
         placeholder.dataset.id = ev.message.id;
         placeholder.append(el('div', { class: 'stamp', text: fmtTime(ev.message.createdAt) }));
       } else if (type === 'prompt') {
@@ -956,9 +1269,13 @@ async function send() {
     state.controller = null;
     $('#thinking')?.remove();
     setStreaming(false);
-    if (failed) messagesEl.append(el('div', { class: 'notice', text: `出错了：${failed}` }));
+    if (failed && !userSaved && !inputEl.value.trim()) {
+      inputEl.value = content;
+      syncSendState();
+    }
+    if (failed) say(`出错了：${failed}`, true);
     await refreshChat();
-    scrollToBottom();
+    if (state.stickToBottom) scrollToBottom();
   }
 }
 
@@ -982,11 +1299,15 @@ function renderPromptReport(report) {
     })));
   }
 
+  const cacheLine = report.cache?.mode === 'auto'
+    ? `缓存模式 auto · 稳定前缀 ${Math.round((report.cache.ratio ?? 0) * 100)}%（${report.cache.staticTokens} tok） · 动态尾缀 ${report.cache.dynamicTokens} tok`
+    : null;
   const lines = [
     `预算 ${report.budget} tok · 估算 ${report.used} · 剩余 ${report.remaining}`,
     `历史 ${report.historyKept}/${report.historyTotal} 条`,
+    ...(cacheLine ? [cacheLine] : []),
     '',
-    ...(report.segments ?? []).map((s) => `${s.kept ? '✔' : '✘'} ${String(s.key).padEnd(14)} ${String(s.tokens).padStart(6)} tok  ${s.reason ?? ''}`),
+    ...(report.segments ?? []).map((s) => `${s.kept ? '✔' : '✘'} ${String(s.key).padEnd(14)} ${String(s.tokens).padStart(6)} tok  ${s.cacheZone === 'dynamic' && report.cache?.mode === 'auto' ? '[尾] ' : ''}${s.reason ?? ''}`),
   ];
   if (report.dropped?.length) lines.push('', `因预算被丢：${report.dropped.join(', ')}`);
   $('#prompt-report').textContent = lines.join('\n');
@@ -1553,8 +1874,8 @@ function renderWidgetPane(pane) {
     type: 'button',
     class: 'btn small',
     text: '填入默认状态栏模板（TIME/DATE/AFF_A/MEMO）',
-    onclick: () => {
-      if (w.template?.trim() && !confirm('覆盖当前未保存的状态栏草稿吗？')) return;
+    onclick: async () => {
+      if (w.template?.trim() && !await askConfirm('覆盖当前未保存的状态栏草稿吗？', { title: '覆盖模板', okText: '覆盖', danger: true })) return;
       w.template = '<div class="status-card">\n  <div><strong>{{txt_time}}</strong> {{DATE}} {{TIME}}</div>\n  <div><strong>{{txt_aff}}</strong> {{AFF_A}}</div>\n  <div><strong>{{txt_memo}}</strong> {{MEMO}}</div>\n</div>';
       w.stateVars = ['DATE', 'TIME', 'AFF_A', 'MEMO'];
       w.labels = { txt_time: '时刻', txt_aff: '好感', txt_memo: '心迹' };
@@ -1744,8 +2065,25 @@ async function openSettings() {
     $('#embedding-hint').classList.remove('err');
     $('#decision-hint').textContent = '';
     $('#decision-hint').classList.remove('err');
-    f.elements.regexRules.value = (s.regexRules ?? [])
-      .map((r) => `${r.find} => ${r.replace}`).join('\n');
+    if (f.elements.promptCacheMode) f.elements.promptCacheMode.value = s.promptCacheMode ?? 'off';
+    if (f.elements.auxModel) f.elements.auxModel.value = s.auxModel ?? '';
+    if (f.elements.auxProvider) f.elements.auxProvider.value = s.auxProvider ?? '';
+    if (f.elements.auxBaseUrl) f.elements.auxBaseUrl.value = s.auxBaseUrl ?? '';
+    if (f.elements.auxApiKey) {
+      f.elements.auxApiKey.value = '';
+      f.elements.auxApiKey.placeholder = s.hasAuxKey ? `已存（${s.auxApiKey}），留空不变` : '留空复用主 key';
+    }
+    f.elements.regexRules.value = (s.regexRules ?? []).map(formatRegexLine).filter(Boolean).join('\n');
+    const bHint = $('#backup-hint');
+    if (bHint) bHint.textContent = '';
+    if (s.embedding) {
+      const q = state.chatId ? `?chatId=${encodeURIComponent(state.chatId)}` : '';
+      api(`/api/vector/status${q}`).then((vs) => {
+        if (vs?.staleCount > 0 && !$('#embedding-hint').textContent) {
+          $('#embedding-hint').textContent = `当前库还有 ${vs.staleCount} 条旧模型索引，可点「清理旧模型索引」。`;
+        }
+      }).catch(() => {});
+    }
 
     for (const [field, source] of Object.entries(s.sources ?? {})) markSource(field, source);
 
@@ -2000,11 +2338,60 @@ async function reindexVector() {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ chatId: state.chatId, force: true }),
     });
-    hint.textContent = `已索引 ${out.indexed} 条消息 / ${out.memIndexed} 条记忆；还差 ${out.remaining} 条。`;
+    hint.textContent = `已索引 ${out.indexed} 条消息 / ${out.memIndexed} 条记忆 / ${out.loreIndexed ?? 0} 条世界书；还差 ${out.remaining} 条。`;
   } catch (err) {
     hint.textContent = err.message;
     hint.classList.add('err');
   } finally { btn.disabled = false; }
+}
+
+async function pruneVectorModels() {
+  const hint = $('#embedding-hint');
+  const btn = $('#vector-prune-btn');
+  hint.classList.remove('err');
+  hint.textContent = '清理中…';
+  btn.disabled = true;
+  try {
+    const out = await api('/api/vector/prune', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    hint.textContent = out.deleted
+      ? `已清理 ${out.deleted} 条旧模型索引（保留 ${out.keepModel}）。`
+      : `没有需要清理的旧模型索引（当前 ${out.keepModel}）。`;
+  } catch (err) {
+    hint.textContent = err.message;
+    hint.classList.add('err');
+  } finally { btn.disabled = false; }
+}
+
+async function restoreBackupFile(file) {
+  if (!file) return;
+  const ok = await askConfirm(
+    `将使用「${file.name}」覆盖当前数据库与立绘（仅当备份内含设置时才覆盖设置）。确定继续恢复吗？`,
+    { title: '恢复完整备份', okText: '确认恢复', danger: true },
+  );
+  if (!ok) return;
+  const hint = $('#backup-hint');
+  if (hint) { hint.classList.remove('err'); hint.textContent = '恢复中…'; }
+  try {
+    const out = await api('/api/backup/restore', {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: file,
+    });
+    const r = out.restored ?? {};
+    if (hint) hint.textContent = `已恢复：${r.characters ?? 0} 张卡 / ${r.chats ?? 0} 个会话 / ${r.messages ?? 0} 条消息 / ${r.assets ?? 0} 个资源。`;
+    say('备份恢复成功');
+    await loadList();
+    if (state.chatId) await showChat(state.chatId);
+    else if (state.openId) await openCard(state.openId);
+    else await renderRecent();
+  } catch (err) {
+    if (hint) { hint.classList.add('err'); hint.textContent = err.message; }
+    say(`恢复失败：${err.message}`, true);
+  }
 }
 
 async function saveSettings() {
@@ -2051,17 +2438,19 @@ async function saveSettings() {
   const decKey = f.elements.decisionApiKey.value.trim();
   if (decKey) patch.decisionApiKey = decKey;
 
-  // M13：一行式正则规则 -> 结构化
+  // Batch 2：KV-Cache 优化与辅助小模型路由
+  if (f.elements.promptCacheMode) patch.promptCacheMode = f.elements.promptCacheMode.value;
+  if (f.elements.auxModel) patch.auxModel = f.elements.auxModel.value.trim();
+  if (f.elements.auxProvider) patch.auxProvider = f.elements.auxProvider.value;
+  if (f.elements.auxBaseUrl) patch.auxBaseUrl = f.elements.auxBaseUrl.value.trim();
+  const auxKey = f.elements.auxApiKey?.value.trim() ?? '';
+  if (auxKey) patch.auxApiKey = auxKey;
+
+  // M13/M14：一行式正则规则（支持 [phase|scope/flags] 前缀，保留作用域与标志）
   patch.regexRules = f.elements.regexRules.value
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith('#'))
-    .map((line) => {
-      const at = line.indexOf('=>');
-      if (at < 0) return null;
-      return { find: line.slice(0, at).trim(), replace: line.slice(at + 2).trim() };
-    })
-    .filter((r) => r && r.find);
+    .filter((line) => line && !line.startsWith('#'));
 
   try {
     const saved = await api('/api/settings', {
@@ -2705,7 +3094,7 @@ async function saveWorldModal() {
 
 async function deleteWorldModal() {
   if (!worldModal.activeId) return;
-  if (!confirm('确认删除当前共享世界观？已绑定的角色将自动解除关联。')) return;
+  if (!await askConfirm('确认删除当前共享世界观？已绑定的角色将自动解除关联。', { title: '删除世界观', okText: '删除', danger: true })) return;
   try {
     await api(`/api/worlds/${encodeURIComponent(worldModal.activeId)}`, { method: 'DELETE' });
     await refreshWorldsModal(null);
@@ -2713,6 +3102,24 @@ async function deleteWorldModal() {
     say('世界观已删除');
   } catch (err) { say(err.message, true); }
 }
+
+const REASONING_HIDE_KEY = 'caveduck-hide-reasoning';
+function isReasoningHidden() {
+  try { return localStorage.getItem(REASONING_HIDE_KEY) === '1'; } catch { return false; }
+}
+function applyReasoningVisibility(hide = isReasoningHidden()) {
+  const view = $('#view-chat');
+  if (view) view.classList.toggle('hide-reasoning', !!hide);
+  const btn = $('#prefs-toggle-reasoning');
+  if (btn) btn.textContent = hide ? '显示思考过程' : '隐藏思考过程';
+}
+function toggleReasoningVisibility() {
+  const next = !isReasoningHidden();
+  try { localStorage.setItem(REASONING_HIDE_KEY, next ? '1' : '0'); } catch { /* ignore */ }
+  applyReasoningVisibility(next);
+  say(next ? '已隐藏思考过程（仅隐藏展示，不影响模型推理）' : '已恢复显示思考过程');
+}
+applyReasoningVisibility();
 
 function openPrefsDialog() {
   if (!state.chatId || !state.chat) return;
@@ -2731,7 +3138,7 @@ function openPrefsDialog() {
   for (const p of state.chat.personals ?? []) {
     pSel.append(el('option', {
       value: p.id,
-      text: `${p.name || '未命名人设'}${p.is_default ? '（默认）' : ''}`,
+      text: `${p.name || '未命名人设'}${(p.isDefault ?? p.is_default) ? '（默认）' : ''}`,
     }));
   }
   pSel.value = state.chat.personalId ?? '';
@@ -2740,10 +3147,34 @@ function openPrefsDialog() {
   $('#pref-impersonation').value = k.userImpersonationLevel ?? 'moderate';
   $('#pref-context-relay').value = k.contextRelayMode ?? 'off';
   $('#pref-lorebook-pos').value = state.chat.lorebookPosition ?? 'before_char';
+  if ($('#pref-cache-mode')) $('#pref-cache-mode').value = state.chat.promptCacheMode ?? 'off';
   $('#prefs-world').textContent = state.chat.world
     ? `当前关联共享世界观：${state.chat.world.name}（${state.chat.world.loreCount} 条世界书会自动按关键词激活）`
     : '当前角色未绑定共享世界观；仅角色自带 world/character_book 会参与关键词激活。';
+  applyReasoningVisibility();
+  const statsEl = $('#prefs-stats');
+  if (statsEl) {
+    statsEl.textContent = '统计加载中…';
+    api(`/api/chats/${encodeURIComponent(state.chatId)}/stats`).then((st) => {
+      if (!st) { statsEl.textContent = ''; return; }
+      statsEl.textContent = `会话统计：共 ${st.messages} 条消息（你 ${st.userMessages} / 角色 ${st.assistantMessages}）· ${st.totalChars} 字 · 陪伴 ${st.activeDays} 天 · 记忆 ${st.memories} 条`;
+    }).catch(() => { statsEl.textContent = ''; });
+  }
   $('#prefs-dialog').showModal();
+}
+
+async function cloneCurrentChat() {
+  if (!state.chatId) return;
+  try {
+    const cloned = await api(`/api/chats/${encodeURIComponent(state.chatId)}/clone`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    $('#prefs-dialog')?.close();
+    say('已克隆为新会话');
+    if (cloned?.id) location.hash = `#/chat/${encodeURIComponent(cloned.id)}`;
+  } catch (err) { say(`克隆失败：${err.message}`, true); }
 }
 
 async function savePrefs() {
@@ -2763,6 +3194,7 @@ async function savePrefs() {
           userImpersonationLevel: $('#pref-impersonation').value,
           contextRelayMode: $('#pref-context-relay').value,
           lorebookPosition: $('#pref-lorebook-pos').value,
+          promptCacheMode: $('#pref-cache-mode')?.value ?? 'off',
         },
       }),
     });
@@ -2775,7 +3207,6 @@ async function savePrefs() {
 // ---------------------------------------------------------------- 事件
 $('#import-btn').addEventListener('click', () => fileInput.click());
 $('#empty-import')?.addEventListener('click', () => fileInput.click());
-$('#open-derive')?.addEventListener('click', () => { location.hash = '#/pull'; });
 $('#empty-derive')?.addEventListener('click', () => { location.hash = '#/pull?tab=derive'; });
 $('#hub-tab-pull')?.addEventListener('click', () => switchHubTab('pull'));
 $('#hub-tab-cloud')?.addEventListener('click', () => switchHubTab('cloud'));
@@ -2838,6 +3269,13 @@ $('#open-prefs')?.addEventListener('click', openPrefsDialog);
 $('#prefs-close')?.addEventListener('click', () => $('#prefs-dialog').close());
 $('#prefs-cancel')?.addEventListener('click', () => $('#prefs-dialog').close());
 $('#prefs-save')?.addEventListener('click', savePrefs);
+$('#prefs-clone-btn')?.addEventListener('click', cloneCurrentChat);
+$('#prefs-export-txt-btn')?.addEventListener('click', () => {
+  if (!state.chatId) return;
+  window.location.href = `/api/chats/${encodeURIComponent(state.chatId)}/export?format=txt`;
+  say('已开始下载纯文本记录 (.txt)');
+});
+$('#prefs-toggle-reasoning')?.addEventListener('click', toggleReasoningVisibility);
 fileInput.addEventListener('change', () => { importFiles(fileInput.files); fileInput.value = ''; });
 $('#back').addEventListener('click', () => { location.hash = '#/'; });
 $('#send').addEventListener('click', send);
@@ -2863,6 +3301,18 @@ $('#decision-models-btn')?.addEventListener('click', fetchDecisionModels);
 $('#embedding-test-btn')?.addEventListener('click', testEmbedding);
 $('#decision-test-btn')?.addEventListener('click', testDecision);
 $('#vector-reindex-btn')?.addEventListener('click', reindexVector);
+$('#vector-prune-btn')?.addEventListener('click', pruneVectorModels);
+$('#backup-export-btn')?.addEventListener('click', () => {
+  const inc = $('#backup-include-secrets')?.checked ? '1' : '0';
+  window.location.href = `/api/backup?secrets=${inc}`;
+  say('已开始下载完整备份 (.zip)');
+});
+$('#backup-restore-btn')?.addEventListener('click', () => $('#backup-file')?.click());
+$('#backup-file')?.addEventListener('change', async (e) => {
+  const f = e.target.files?.[0];
+  e.target.value = '';
+  if (f) await restoreBackupFile(f);
+});
 $('#cd-search-btn')?.addEventListener('click', () => searchCaveduck());
 $('#cd-popular-btn')?.addEventListener('click', () => searchCaveduck({ popular: true }));
 $('#cd-search-q')?.addEventListener('keydown', (e) => {
@@ -2979,8 +3429,8 @@ window.addEventListener('hashchange', () => { route().catch((err) => say(err.mes
 route().catch((err) => say(err.message, true));
 
 // 编辑器按钮
-$('#editor-back').addEventListener('click', () => {
-  if (editor.dirty && !confirm('有改动没保存，确定离开？')) return;
+$('#editor-back').addEventListener('click', async () => {
+  if (editor.dirty && !await askConfirm('有改动还没保存，确定离开编辑器吗？', { title: '离开编辑器', okText: '离开', danger: true })) return;
   location.hash = editor.id ? `#/c/${encodeURIComponent(editor.id)}` : '#/';
 });
 $('#editor-save').addEventListener('click', saveEditor);

@@ -1,7 +1,7 @@
 # caveduck-platform
 
-类 Caveduck / EdenChat / DZMM 的本地 AI 角色扮演平台。**M0–M13 全部跑通**：数据层 / 卡系统 / 对话管线 / 状态栏 / 记忆压缩 / 12 段卡编辑器 / 重生成与平行分支 / 世界书与玩家人设 / 内嵌三平台拉卡中心（`#/pull`）/ **向量记忆 + 决策模型** / **Caveduck 一键抓卡与历史搬运** / **宏、正则、聊天记录导入导出**。
-当前版本 **0.12.0**。
+类 Caveduck / EdenChat / DZMM 的本地 AI 角色扮演平台。**M0–M14 全部跑通**：数据层 / 卡系统 / 对话管线 / 状态栏 / 记忆压缩 / 12 段卡编辑器 / 重生成与平行分支 / 世界书与玩家人设 / 内嵌三平台拉卡中心（`#/pull`）/ **向量记忆（含世界书语义召回）+ 决策模型** / **Caveduck 一键抓卡与历史搬运** / **宏、四作用域正则、KV-Cache 双区段提示词、辅助模型路由、聊天记录导入导出与克隆统计、应用内完整备份恢复**。
+当前版本 **0.14.0**。
 
 ```
 docs/01-research.md     调研：先例 / 原站功能面 / 技术点实测 / DZMM 方法论
@@ -22,13 +22,13 @@ docs/notes/m7-review.md 红队审查：3 个致命 + 8 个严重 + 7 个存疑�
 docs/shots/ui2-*.png    界面截图（亮暗 × 首页/角色页/对话/设置/编辑器/记忆/提示词/移动端）
 src/core/               crc32 / png / charx / card / cardio / tokens / prompt / state / memory / vector / macros / regex —— 纯逻辑
 src/providers/          openai / anthropic / gemini / fake / embeddings / decisions / auth / models / gateways
-src/service/            library / chat / settings / memory / derive / puller / platformAuth / vector / decision / logImport / chatIO
-src/store/              db(迁移) / characters / chats / messages / memories / search(FTS) / embeddings
+src/service/            library / chat / settings / memory / derive / puller / platformAuth / vector / decision / logImport / chatIO / backup
+src/store/              db(迁移v4) / characters / chats / messages / memories / search(FTS) / embeddings
 src/server/app.js       node:http 路由 + API + SSE + 静态文件
 src/cli/import.js       命令行：导入 / 在线拉取(--pull) / 提卡(--derive) / 列表 / 导出 / 删除
 tools/shot.mjs          零依赖无头截图 + 控制台回归（npm run shot）
 web/                    五视图界面（原生 ES 模块，无构建：index.html / style.css / app.js，含 #/pull 拉卡中心）
-tests/                  m0 42 · m1 71 · m2 58 · m3 38 · m4 43 · m5 28 · m6 19 · providers 14 · m7 38 · m8 15 · m9 13 · m10 5 · m11 44 · m12 11 · m13 24 = 463
+tests/                  m0 42 · m1 71 · m2 58 · m3 38 · m4 43 · m5 28 · m6 19 · providers 14 · m7 38 · m8 15 · m9 13 · m10 5 · m11 44 · m12 11 · m13 24 · m14 17 = 480
 ```
 
 ## 跑起来
@@ -38,7 +38,7 @@ tests/                  m0 42 · m1 71 · m2 58 · m3 38 · m4 43 · m5 28 · m6
 ```bash
 npm run start:fake     # 不用 key，先把界面跑通 → http://127.0.0.1:8787（占用时自动顺延 8788+）
 npm start              # 真模型（先在界面「模型」里填 Base URL / 模型 / key；支持 --port 8788）
-npm test               # 463 项验收（M0–M13）
+npm test               # 480 项验收（M0–M14）
 ```
 
 第一次用：点左下角 **「模型」**（手机上是右上角齿轮）填 Base URL（如 `https://api.deepseek.com/v1`）、模型名、API key。保存即生效，存在 `data/settings.json`。
@@ -77,11 +77,16 @@ node src/cli/import.js --derive session.json --save
 | POST | `/api/platform/search` | Caveduck 站内搜卡 `{q, page, pageSize}` |
 | POST | `/api/platform/browse` | Caveduck 热门 / 新品 `{view: 'popular'\|'recent'}` |
 | POST | `/api/platform/chatlogs` | 预览某会话的 chatlogs 轮数与最新状态（不落库） |
-| GET | `/api/vector/status?chatId=` | 向量索引进度 + 决策模型配置（只读，不联网） |
-| POST | `/api/vector/reindex` | 重建某会话索引 `{chatId, force, limit}` |
+| GET | `/api/vector/status?chatId=` | 向量索引进度 + 旧模型过期条数 + 决策模型配置（只读，不联网） |
+| POST | `/api/vector/reindex` | 重建某会话消息、记忆与关联世界书向量索引 `{chatId, force, limit}` |
+| POST | `/api/vector/prune` | 清理非当前模型的旧向量索引 `{chatId?}` |
+| GET | `/api/backup?secrets=0\|1` | 导出完整备份 `.zip`（SQLite 快照 + `assets/` + 可选设置与凭据） |
+| POST | `/api/backup/restore` | 在线原子恢复完整备份 `.zip`（`octet-stream`） |
 | POST | `/api/embeddings/test` | 用草稿值打一发 embedding，返回维度与样本余弦 |
 | POST | `/api/decision/test` | 用草稿值打一发 System One 三题探针 |
-| GET | `/api/chats/:id/export` | 导出 JSONL（SillyTavern 可读） |
+| GET | `/api/chats/:id/export?format=jsonl\|txt` | 导出 JSONL（ST 可读）或纯文本 `.txt` |
+| GET | `/api/chats/:id/stats` | 会话统计（消息数 / 双方字数 / 陪伴天数 / 记忆条数） |
+| POST | `/api/chats/:id/clone` | 克隆会话（支持 `upToMessageId` 从半路分叉） |
 | POST | `/api/chats/import` | 导入 JSONL 到新会话 `{characterId, title, data}` |
 | POST | `/api/characters/derive`、`/wizard` | 从导出 JSON / `.jsonl` / DZMM / 文本归纳提卡，或 AI 一句话向导建卡 |
 | GET/PATCH/DELETE | `/api/characters/:id` | 详情 / 改名改段落 / 绑定 `worldId` / 删除 |

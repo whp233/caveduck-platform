@@ -16,7 +16,10 @@ import { DeriveService } from '../service/derive.js';
 import { PlatformPuller, PullError } from '../service/puller.js';
 import { publicPlatformAuth, savePlatformAuth } from '../service/platformAuth.js';
 import { importCaveduckTurns } from '../service/logImport.js';
-import { exportChatJsonl, importChatJsonl } from '../service/chatIO.js';
+import { exportChatJsonl, exportChatTxt, importChatJsonl } from '../service/chatIO.js';
+import { exportBackupZip, restoreBackupZip } from '../service/backup.js';
+import * as charsStore from '../store/characters.js';
+import * as chatsStore from '../store/chats.js';
 import { listProviders, listModels, GATEWAYS } from '../providers/index.js';
 import { embed, embeddingsEndpoint } from '../providers/embeddings.js';
 import { deriveDecisionBase, systemOneEndpoint } from '../providers/decisions.js';
@@ -114,7 +117,7 @@ async function readJson(req) {
  * 把服务层的异步生成器接成 SSE。客户端断开 → AbortController → 服务层保存半截。
  * 返回 undefined 是为了让调用处直接 `return streamSse(...)`。
  */
-async function streamSse(res, req, source) {
+async function streamSse(res, req, sourceOrFactory) {
   const controller = new AbortController();
   const onClose = () => controller.abort();
   res.on('close', onClose);
@@ -125,19 +128,29 @@ async function streamSse(res, req, source) {
     connection: 'keep-alive',
     'x-accel-buffering': 'no',
   });
-  res.write(': connected\n\n');
+  const writeSse = (chunk) => {
+    if (!res.writableEnded && !res.destroyed) res.write(chunk);
+  };
+  writeSse(': connected\n\n');
 
   try {
+    const source = typeof sourceOrFactory === 'function'
+      ? sourceOrFactory(controller.signal)
+      : sourceOrFactory;
     for await (const ev of source) {
-      res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+      writeSse(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
     }
   } catch (err) {
-    res.write(`event: error\ndata: ${JSON.stringify({ message: err?.message ?? '生成失败', status: err?.status ?? 0 })}\n\n`);
+    writeSse(`event: error\ndata: ${JSON.stringify({ message: err?.message ?? '生成失败', status: err?.status ?? 0 })}\n\n`);
   } finally {
     res.off('close', onClose);
-    res.end();
+    if (!res.writableEnded && !res.destroyed) res.end();
   }
   return undefined;
+}
+
+function isMaskedKey(v) {
+  return typeof v === 'string' && v.includes('••');
 }
 
 /** Host 头是否本机回环（IPv4 / localhost / IPv6）。 */
@@ -507,7 +520,9 @@ export function createServer({ library, chatService, deriveService, puller: cust
       if (pathname === '/api/settings' && method === 'PUT') {
         const patch = await readJson(req);
         // 前端把打码后的 key 原样回传时不要覆盖真实 key
-        if (typeof patch.apiKey === 'string' && patch.apiKey.includes('••')) delete patch.apiKey;
+        for (const k of ['apiKey', 'embeddingApiKey', 'decisionApiKey', 'auxApiKey']) {
+          if (isMaskedKey(patch[k])) delete patch[k];
+        }
         const saved = saveSettings({ dataDir, demo }, patch);
         return sendJson(res, 200, { ...settingsPayload(runtimeSettings(saved)), saved: true });
       }
@@ -601,10 +616,58 @@ export function createServer({ library, chatService, deriveService, puller: cust
         const out = await chats.vectors.indexChat(chatId, { force, limit, settings: stored });
         if (out.reason === 'disabled') return sendError(res, 400, '向量记忆没开启：先在设置里勾选「向量记忆」并填模型');
         if (out.reason === 'no-base-url') return sendError(res, 400, '没有向量接口地址：填 embeddingBaseUrl 或复用聊天 baseUrl');
+        let loreOut = null;
+        const chatRow = chatsStore.getChat(library.store.db, chatId);
+        const charRow = chatRow ? charsStore.getCharacter(library.store.db, chatRow.character_id) : null;
+        if (charRow) {
+          const worldRow = charRow.world_id ? charsStore.getWorld(library.store.db, charRow.world_id) : null;
+          loreOut = await chats.vectors.indexLore({
+            card: charRow.card, cardId: charRow.id, world: worldRow, force, limit, settings: stored,
+          });
+        }
         return sendJson(res, 200, {
+          ...out,
+          loreIndexed: loreOut?.indexed ?? 0,
+          status: chats.vectors.status({ chatId, settings: stored }),
+        });
+      }
+
+      if (pathname === '/api/vector/prune' && method === 'POST') {
+        const body = await readJson(req).catch(() => ({}));
+        const chatId = body.chatId ? String(body.chatId).trim() : null;
+        const stored = runtimeSettings(loadSettings({ dataDir, demo }));
+        const out = chats.vectors.pruneStaleModels({ chatId, settings: stored });
+        return sendJson(res, 200, {
+          ok: true,
           ...out,
           status: chats.vectors.status({ chatId, settings: stored }),
         });
+      }
+
+      // ------------------------------------------------- 完整备份与恢复
+      if (pathname === '/api/backup' && method === 'GET') {
+        const includeSecrets = url.searchParams.get('secrets') === '1';
+        const { buffer, manifest } = exportBackupZip({
+          db: library.store.db,
+          dataDir,
+          includeSecrets,
+        });
+        const stamp = new Date().toISOString().slice(0, 10);
+        const filename = `caveduck-backup-${stamp}.zip`;
+        res.writeHead(200, {
+          'content-type': 'application/zip',
+          'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          'content-length': buffer.length,
+          'cache-control': 'no-store',
+          'x-backup-counts': JSON.stringify(manifest.counts),
+        });
+        return res.end(buffer);
+      }
+
+      if (pathname === '/api/backup/restore' && method === 'POST') {
+        const buf = await readBody(req, 256 * 1024 * 1024);
+        const out = restoreBackupZip({ buf, library, dataDir });
+        return sendJson(res, 200, out);
       }
 
       // 用「草稿值」直接打一发 embedding，保存前就能确认模型名和地址对不对。
@@ -659,13 +722,28 @@ export function createServer({ library, chatService, deriveService, puller: cust
       if (pathname === '/api/decision/test' && method === 'POST') {
         const body = await readJson(req).catch(() => ({}));
         const stored = runtimeSettings(loadSettings({ dataDir, demo }));
+        const savedBase = String(stored.decisionBaseUrl ?? '').trim() || deriveDecisionBase(stored.baseUrl);
+        const draftBase = String(body.baseUrl ?? '').trim();
+        const sameTarget = !draftBase || sameOrigin(draftBase, savedBase);
+        const draftKey = typeof body.apiKey === 'string' && body.apiKey.trim() && !isMaskedKey(body.apiKey)
+          ? body.apiKey.trim()
+          : '';
+        const savedKey = String(stored.decisionApiKey ?? '').trim() || String(stored.apiKey ?? '');
+        const resolvedKey = draftKey || (sameTarget ? savedKey : '');
+        if (!resolvedKey && !hasHeaderAuth(sameTarget ? (stored.headers ?? {}) : {})) {
+          return sendError(res, 400, draftBase && !sameTarget
+            ? '换了决策地址又没带 key：为了不把已存的 key 发给别的主机，请在这个请求里填一次 key。'
+            : '还没有可用的决策凭据：请先填 API key。');
+        }
         const draft = {
           ...stored,
+          apiKey: sameTarget ? stored.apiKey : '',
+          headers: sameTarget ? (stored.headers ?? {}) : {},
           decision: true,
           decisionModel: String(body.model ?? stored.decisionModel ?? '').trim(),
-          decisionBaseUrl: String(body.baseUrl ?? stored.decisionBaseUrl ?? '').trim(),
+          decisionBaseUrl: draftBase || String(stored.decisionBaseUrl ?? '').trim(),
           decisionMode: String(body.mode ?? stored.decisionMode ?? 'systemone').trim(),
-          decisionApiKey: String(body.apiKey ?? stored.decisionApiKey ?? '').trim(),
+          decisionApiKey: resolvedKey,
         };
         try {
           const out = await chats.decisions.test(draft);
@@ -708,7 +786,7 @@ export function createServer({ library, chatService, deriveService, puller: cust
         const chatId = decodeURIComponent(varMatch[1]);
         const messageId = Number(varMatch[2]);
         if (method === 'POST') {
-          return streamSse(res, req, chats.branchReply({ chatId, messageId }));
+          return streamSse(res, req, (signal) => chats.branchReply({ chatId, messageId, signal }));
         }
         if (method === 'PATCH') {
           const body = await readJson(req);
@@ -761,21 +839,37 @@ export function createServer({ library, chatService, deriveService, puller: cust
         if (sub === '/export' && method === 'GET') {
           const detail = chats.detail(chatId);
           if (!detail) return sendError(res, 404, '会话不存在');
-          const text = exportChatJsonl({
+          const fmt = String(url.searchParams.get('format') ?? 'jsonl').trim().toLowerCase();
+          const args = {
             db: library.store.db,
             chatId,
             characterName: detail.characterName,
             userName: detail.personal?.name ?? '你',
-          });
-          const filename = `${(detail.title || 'chat').replace(/[\\/:*?"<>|]/g, '_')}.jsonl`;
+          };
+          const isTxt = fmt === 'txt';
+          const text = isTxt ? exportChatTxt(args) : exportChatJsonl(args);
+          const safeTitle = (detail.title || 'chat').replace(/[\\/:*?"<>|]/g, '_');
+          const filename = `${safeTitle}.${isTxt ? 'txt' : 'jsonl'}`;
           const body = Buffer.from(text, 'utf8');
           res.writeHead(200, {
-            'content-type': 'application/x-ndjson; charset=utf-8',
+            'content-type': isTxt ? 'text/plain; charset=utf-8' : 'application/x-ndjson; charset=utf-8',
             'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
             'content-length': body.length,
             'cache-control': 'no-store',
           });
           return res.end(body);
+        }
+        if (sub === '/stats' && method === 'GET') {
+          const stats = chats.stats(chatId);
+          return stats ? sendJson(res, 200, stats) : sendError(res, 404, '会话不存在');
+        }
+        if (sub === '/clone' && method === 'POST') {
+          const body = await readJson(req).catch(() => ({}));
+          const cloned = chats.cloneChat(chatId, {
+            upToMessageId: body.upToMessageId ?? null,
+            title: body.title ?? '',
+          });
+          return cloned ? sendJson(res, 201, cloned) : sendError(res, 404, '会话不存在');
         }
         if (sub === '' && method === 'DELETE') {
           return chats.remove(chatId) ? sendJson(res, 200, { ok: true }) : sendError(res, 404, '会话不存在');
@@ -815,20 +909,38 @@ export function createServer({ library, chatService, deriveService, puller: cust
             withText,
           });
         }
+        if (sub === '/messages' && method === 'GET') {
+          const beforeId = url.searchParams.get('beforeId');
+          const limit = url.searchParams.get('limit');
+          const page = chats.listOlderMessages(chatId, {
+            beforeId: beforeId ? Number(beforeId) : undefined,
+            limit: limit ? Number(limit) : 100,
+          });
+          return page ? sendJson(res, 200, page) : sendError(res, 404, '会话不存在');
+        }
         if (sub === '/messages' && method === 'POST') {
           const body = await readJson(req);
           const content = String(body.content ?? body.input ?? '').trim();
           if (!content) return sendError(res, 400, '消息不能为空');   // 先校验再开流，别让 200 里塞个错误事件
-          return streamSse(res, req, chats.send({ chatId, input: content }));
+          return streamSse(res, req, (signal) => chats.send({ chatId, input: content, signal }));
         }
         if (sub === '/regenerate' && method === 'POST') {
           const body = await readJson(req).catch(() => ({}));
           const detail = chats.detail(chatId);
           if (!detail) return sendError(res, 404, '会话不存在');
-          if (!detail.messages.some((m) => m.role === 'assistant')) {
+          const fromUser = body.fromUser === true;
+          if (!fromUser && !detail.messages.some((m) => m.role === 'assistant')) {
             return sendError(res, 400, '还没有回复可以重生成');
           }
-          return streamSse(res, req, chats.regenerate({ chatId, messageId: body.messageId ?? null }));
+          if (fromUser && !detail.messages.some((m) => m.role === 'user')) {
+            return sendError(res, 400, '还没有用户消息可以重来');
+          }
+          return streamSse(res, req, (signal) => chats.regenerate({
+            chatId,
+            messageId: body.messageId ?? null,
+            fromUser,
+            signal,
+          }));
         }
         if (sub === '/continue' && method === 'POST') {
           const detail = chats.detail(chatId);
@@ -836,11 +948,11 @@ export function createServer({ library, chatService, deriveService, puller: cust
           if (detail.messages.at(-1)?.role !== 'assistant') {
             return sendError(res, 400, '最后一条不是助手回复，没法续写');
           }
-          return streamSse(res, req, chats.continueReply({ chatId }));
+          return streamSse(res, req, (signal) => chats.continueReply({ chatId, signal }));
         }
         if (sub === '/branch' && method === 'POST') {
           const body = await readJson(req).catch(() => ({}));
-          return streamSse(res, req, chats.branchReply({ chatId, messageId: body.messageId ?? null }));
+          return streamSse(res, req, (signal) => chats.branchReply({ chatId, messageId: body.messageId ?? null, signal }));
         }
         return sendError(res, 404, '未知的接口');
       }

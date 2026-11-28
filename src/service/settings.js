@@ -42,6 +42,13 @@ export const DEFAULT_SETTINGS = {
   ...DEFAULT_KNOBS,
   // 世界书注入位置（M9，对齐 Eden v1-cache-history-window-anchor*-lorebook-tail）
   lorebookPosition: 'before_char',
+  // 双区段 KV-Cache 友好提示词管线：auto 时将动态世界书与召回后移到历史尾部，最大化前缀缓存命中
+  promptCacheMode: 'off',
+  // 辅助任务小模型路由（记忆摘要压缩 / 状态栏补抽）：留空自动复用主对话模型
+  auxModel: '',
+  auxProvider: '',
+  auxBaseUrl: '',
+  auxApiKey: '',
   // 向量记忆（M11）：独立于聊天模型的 embedding 接口
   embedding: false,
   embeddingModel: 'qwen3-embedding-8b',
@@ -164,6 +171,21 @@ export function normalizeSettingsPatch(patch = {}) {
     if (!pos) throw new SettingsError(`lorebookPosition 不支持 ${patch.lorebookPosition}（可选：before_char / after_history）`);
     out.lorebookPosition = pos;
   }
+  if (patch.promptCacheMode !== undefined) {
+    const mode = String(patch.promptCacheMode).trim().toLowerCase();
+    if (!['off', 'auto'].includes(mode)) {
+      throw new SettingsError(`promptCacheMode 不支持 ${patch.promptCacheMode}（可选：off / auto）`);
+    }
+    out.promptCacheMode = mode;
+  }
+  if (patch.auxProvider !== undefined) {
+    const id = String(patch.auxProvider).trim();
+    if (id && !PROVIDERS[id]) throw new SettingsError(`未知 auxProvider：${id}（支持：${Object.keys(PROVIDERS).join(' / ')}）`);
+    out.auxProvider = id;
+  }
+  if (patch.auxModel !== undefined) out.auxModel = String(patch.auxModel).trim();
+  if (patch.auxBaseUrl !== undefined) out.auxBaseUrl = String(patch.auxBaseUrl).trim();
+  if (patch.auxApiKey !== undefined) out.auxApiKey = String(patch.auxApiKey).trim();
   // ---- M11：向量记忆 ----
   if (patch.embedding !== undefined) out.embedding = !!patch.embedding;
   if (patch.embeddingModel !== undefined) out.embeddingModel = String(patch.embeddingModel).trim();
@@ -338,11 +360,39 @@ export function runtimeSettings(loaded, { env = process.env } = {}) {
   return attachMeta(out, { sources, explicit, notes });
 }
 
+function sameOriginSafe(a, b) {
+  if (!a || !b) return true;
+  try { return new URL(a).origin === new URL(b).origin; } catch { return String(a).replace(/\/+$/, '') === String(b).replace(/\/+$/, ''); }
+}
+
+/**
+ * 解析辅助任务（摘要压缩 / 状态补抽）用的模型设置。
+ * auxModel 留空时完全回退主对话模型；换了不同源的 auxBaseUrl 且没配 auxApiKey 时不透传主 key。
+ */
+export function resolveAuxSettings(s = {}) {
+  const auxModel = String(s.auxModel ?? '').trim();
+  if (!auxModel) return { ...s, isAux: false };
+  const mainBase = String(s.baseUrl ?? '').trim();
+  const auxBase = String(s.auxBaseUrl ?? '').trim();
+  const sameTarget = !auxBase || sameOriginSafe(auxBase, mainBase);
+  const auxKey = String(s.auxApiKey ?? '').trim();
+  return {
+    ...s,
+    provider: String(s.auxProvider ?? '').trim() || s.provider,
+    baseUrl: auxBase || mainBase,
+    apiKey: auxKey || (sameTarget ? String(s.apiKey ?? '') : ''),
+    headers: sameTarget ? (s.headers ?? {}) : {},
+    model: auxModel,
+    isAux: true,
+  };
+}
+
 /** 给前端看的版本：key 打码，只暴露「有没有」。 */
 export function publicSettings(s) {
   const key = s.apiKey ?? '';
   const embKey = s.embeddingApiKey ?? '';
   const decKey = s.decisionApiKey ?? '';
+  const auxKey = s.auxApiKey ?? '';
   const mask = (v) => (v ? `${v.slice(0, 4)}••••${v.slice(-4)}` : '');
   return {
     ...s,
@@ -352,6 +402,8 @@ export function publicSettings(s) {
     hasEmbeddingKey: !!embKey,
     decisionApiKey: mask(decKey),
     hasDecisionKey: !!decKey,
+    auxApiKey: mask(auxKey),
+    hasAuxKey: !!auxKey,
     headers: s.headers ?? {},
     sources: settingSources(s),
     notes: settingNotes(s),

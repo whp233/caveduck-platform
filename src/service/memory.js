@@ -8,6 +8,7 @@
 // 绝不会因为模型抽风而丢掉已有摘要 —— 宁可压不动，也不能把记忆写坏。
 import * as chats from '../store/chats.js';
 import * as memories from '../store/memories.js';
+import { resolveAuxSettings } from './settings.js';
 import {
   resolveOptions, shouldCompact, planCompaction, formatTranscript,
   buildCompactMessages, cleanSummary,
@@ -165,7 +166,7 @@ export class MemoryService {
     const transcript = formatTranscript(plan.old, opts);
     if (!transcript.trim()) return { ok: true, skipped: 'empty_transcript' };
 
-    const settings = this.chatService.runtime(chat);
+    const settings = resolveAuxSettings(this.chatService.runtime(chat));
     let text = '';
     try {
       const res = await this.chatService.providerFor(settings).complete({

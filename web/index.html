@@ -35,12 +35,11 @@
       <nav id="rail-list" class="rail-list" aria-label="角色列表"></nav>
 
       <div class="rail-foot">
-        <div class="rail-foot-btns">
+        <div class="rail-foot-btns single">
           <button id="import-btn" class="btn block" type="button">
             <svg viewBox="0 0 20 20" aria-hidden="true" class="i"><path d="M10 4v12M4 10h12" /></svg>
-            导入卡
+            导入角色卡
           </button>
-          <button id="open-derive" class="btn block" type="button" title="内嵌拉卡工作台：Caveduck / EdenChat / DZMM.ai">拉卡工坊</button>
         </div>
         <div class="rail-foot-row">
           <button id="open-settings" class="btn ghost small" type="button">模型</button>
@@ -124,7 +123,11 @@
           <section class="panel">
             <div class="panel-head">
               <h2>会话</h2>
-              <button id="card-new-chat" class="btn small" type="button">开新会话</button>
+              <div class="row">
+                <button id="card-import-chat" class="btn small ghost" type="button" title="导入 SillyTavern 或本平台导出的 .jsonl 记录">导入记录</button>
+                <button id="card-new-chat" class="btn small" type="button">开新会话</button>
+              </div>
+              <input id="card-chat-file" type="file" accept=".jsonl,.ndjson,text/plain" hidden aria-label="选择聊天记录 JSONL 文件">
             </div>
             <div id="card-sessions" class="session-list"></div>
           </section>
@@ -596,6 +599,7 @@
         <div class="row">
           <button id="embedding-test-btn" class="btn small" type="button">测一下向量接口</button>
           <button id="vector-reindex-btn" class="btn small" type="button">重建当前会话索引</button>
+          <button id="vector-prune-btn" class="btn small ghost" type="button">清理旧模型索引</button>
           <span id="embedding-hint" class="dim tiny"></span>
         </div>
 
@@ -635,12 +639,61 @@
       </fieldset>
 
       <fieldset class="group">
+        <legend>缓存优化与辅助模型</legend>
+        <label class="field">
+          <span>提示词 KV-Cache 优化（双区段管线）</span>
+          <select name="promptCacheMode">
+            <option value="off">关闭（保持原有 9/10 段顺序）</option>
+            <option value="auto">开启（动态世界书与召回后移至历史尾部，提升缓存命中）</option>
+          </select>
+          <span class="hint">开启后，角色卡/世界总览/人设/长期摘要留在稳定前缀，Anthropic 同步注入 ephemeral 缓存断点。</span>
+        </label>
+        <div class="grid2">
+          <label class="field">
+            <span>辅助小模型（摘要压缩 / 状态补抽，留空复用主模型）</span>
+            <input name="auxModel" list="model-options" spellcheck="false" placeholder="如 deepseek-chat / gemini-2.5-flash">
+          </label>
+          <label class="field">
+            <span>辅助模型协议（留空同主协议）</span>
+            <select name="auxProvider">
+              <option value="">同主对话协议</option>
+              <option value="openai">OpenAI 兼容</option>
+              <option value="anthropic">Anthropic 原生</option>
+              <option value="gemini">Google Gemini</option>
+            </select>
+          </label>
+        </div>
+        <div class="grid2">
+          <label class="field">
+            <span>辅助接口 Base URL（留空复用主地址）</span>
+            <input name="auxBaseUrl" spellcheck="false" placeholder="留空复用主 Base URL">
+          </label>
+          <label class="field">
+            <span>辅助接口 Key（留空且同源时复用主 key）</span>
+            <input name="auxApiKey" type="password" autocomplete="off" placeholder="留空复用主 key">
+          </label>
+        </div>
+      </fieldset>
+
+      <fieldset class="group">
         <legend>改写规则（正则）</legend>
         <label class="field">
-          <span>一行一条：<code>查找 =&gt; 替换</code></span>
-          <textarea name="regexRules" rows="4" spellcheck="false" class="mono" placeholder="\*([^*]+)\* => 「$1」"></textarea>
-          <span class="hint">送进模型之前改写（历史 / 世界书 / 人设 / 输入都算）。卡自带的 <code>regex_scripts</code> 也会一起套用；编译不过的规则自动跳过。</span>
+          <span>一行一条：<code>查找 =&gt; 替换</code>（可选前缀 <code>[display|char/gi]</code>）</span>
+          <textarea name="regexRules" rows="4" spellcheck="false" class="mono" placeholder="\*([^*]+)\* => 「$1」&#10;[display|char] 嗯嗯 => 嗯"></textarea>
+          <span class="hint">作用域支持 <code>user / char / reasoning / lorebook / all</code>，作用面支持 <code>prompt / display / both</code>；卡自带的 <code>regex_scripts</code> 也会合并去重套用。</span>
         </label>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>完整备份与恢复</legend>
+        <p class="hint">打包导出本地数据库（角色卡 / 会话 / 记忆 / 世界观）与立绘资源，不用停服务手动复制文件夹。</p>
+        <label class="field check"><input type="checkbox" id="backup-include-secrets"> <span>备份里顺带包含本机 API Key 与平台 Cookie（分享给他人时请勿勾选）</span></label>
+        <div class="row">
+          <button id="backup-export-btn" class="btn small" type="button">导出备份 (.zip)</button>
+          <button id="backup-restore-btn" class="btn small" type="button">从备份恢复…</button>
+          <input id="backup-file" type="file" accept=".zip,application/zip" hidden aria-label="选择备份 zip 文件">
+          <span id="backup-hint" class="dim tiny"></span>
+        </div>
       </fieldset>
       </div>
 
@@ -702,7 +755,7 @@
 
   <!-- ══════════════════════════════ 会话偏好（三旋钮） ══════════════════════════════ -->
   <dialog id="prefs-dialog" closedby="any" aria-labelledby="prefs-title" class="sheet narrow">
-    <div class="sheet-body">
+    <div class="sheet-form">
       <header class="sheet-head">
         <div>
           <p class="eyebrow">提示词旋钮</p>
@@ -710,59 +763,74 @@
         </div>
         <button class="icon-btn" type="button" id="prefs-close" aria-label="关闭">×</button>
       </header>
-      <p id="prefs-world" class="hint"></p>
-      <div class="prefs-grid">
-        <div class="grid2">
+      <div class="sheet-scroll">
+        <p id="prefs-world" class="hint"></p>
+        <div class="prefs-grid">
+          <div class="grid2" style="align-items:start">
+            <label class="field">
+              <span>当前会话模型（留空跟随全局）</span>
+              <input id="pref-model" list="model-options" spellcheck="false" placeholder="如 glm-5.3 / muse-spark-1.3-contributor">
+              <div class="chips wrap" style="margin-top:4px">
+                <button class="chip pref-model-chip" type="button" data-model="glm-5.3">GLM 5.3</button>
+                <button class="chip pref-model-chip" type="button" data-model="muse-spark-1.3-contributor">MuseSpark 1.3</button>
+                <button class="chip pref-model-chip" type="button" data-model="">跟随全局</button>
+              </div>
+            </label>
+            <label class="field">
+              <span>单轮上限（留空跟随全局）</span>
+              <input id="pref-max-tokens" type="number" min="64" max="131072" step="256" placeholder="默认跟随全局（如 16384）">
+            </label>
+          </div>
           <label class="field">
-            <span>当前会话模型（留空跟随全局）</span>
-            <input id="pref-model" list="model-options" spellcheck="false" placeholder="如 glm-5.3 / muse-spark-1.3-contributor">
-            <div class="chips wrap" style="margin-top:4px">
-              <button class="chip pref-model-chip" type="button" data-model="glm-5.3">GLM 5.3</button>
-              <button class="chip pref-model-chip" type="button" data-model="muse-spark-1.3-contributor">MuseSpark 1.3</button>
-              <button class="chip pref-model-chip" type="button" data-model="">跟随全局</button>
-            </div>
+            <span>玩家人设（Persona）</span>
+            <select id="pref-persona">
+              <option value="">（跟随默认 / 不注入）</option>
+            </select>
           </label>
           <label class="field">
-            <span>单轮上限（留空跟随全局）</span>
-            <input id="pref-max-tokens" type="number" min="64" max="131072" step="256" placeholder="默认跟随全局（如 16384）">
+            <span>正反馈倾向（Positive Bias）</span>
+            <select id="pref-positive-bias">
+              <option value="default">自然冲突（默认）—— 按人设真实反应，允许拒绝与冷淡</option>
+              <option value="medium">柔和倾听（medium）—— 适度软化对抗，更留心意图</option>
+              <option value="high">积极迎合（high）—— 优先朝信任与配合推进</option>
+            </select>
           </label>
+          <label class="field">
+            <span>防抢话 / 代演控制（User Impersonation）</span>
+            <select id="pref-impersonation">
+              <option value="limited">严禁代演（limited）—— 绝不替「你」说话、决定或写动作</option>
+              <option value="moderate">适度衔接（moderate·默认）—— 不改变玩家意图</option>
+              <option value="allowed">允许代写过渡（allowed）—— 叙事连贯时可轻量补写</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>上下文接力（Context Relay）</span>
+            <select id="pref-context-relay">
+              <option value="off">关闭（off·默认）</option>
+              <option value="auto">自动接力（auto）—— 末尾锚定上轮位置/物品/状态防跳戏</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>世界书注入位置（Eden Lorebook Anchor）</span>
+            <select id="pref-lorebook-pos">
+              <option value="before_char">前置世界段（before_char·默认）</option>
+              <option value="after_history">历史尾部注入（after_history / lorebook-tail）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>双区段 KV-Cache 提示词优化</span>
+            <select id="pref-cache-mode">
+              <option value="off">关闭（原有顺序）</option>
+              <option value="auto">开启（稳定前缀 + 动态尾缀）</option>
+            </select>
+          </label>
+          <p id="prefs-stats" class="dim tiny"></p>
+          <div class="prefs-actions">
+            <button id="prefs-clone-btn" class="btn small" type="button">克隆此会话</button>
+            <button id="prefs-export-txt-btn" class="btn small" type="button">导出纯文本 (.txt)</button>
+            <button id="prefs-toggle-reasoning" class="btn small" type="button">隐藏思考过程</button>
+          </div>
         </div>
-        <label class="field">
-          <span>玩家人设（Persona）</span>
-          <select id="pref-persona">
-            <option value="">（跟随默认 / 不注入）</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>正反馈倾向（Positive Bias）</span>
-          <select id="pref-positive-bias">
-            <option value="default">自然冲突（默认）—— 按人设真实反应，允许拒绝与冷淡</option>
-            <option value="medium">柔和倾听（medium）—— 适度软化对抗，更留心意图</option>
-            <option value="high">积极迎合（high）—— 优先朝信任与配合推进</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>防抢话 / 代演控制（User Impersonation）</span>
-          <select id="pref-impersonation">
-            <option value="limited">严禁代演（limited）—— 绝不替「你」说话、决定或写动作</option>
-            <option value="moderate">适度衔接（moderate·默认）—— 不改变玩家意图</option>
-            <option value="allowed">允许代写过渡（allowed）—— 叙事连贯时可轻量补写</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>上下文接力（Context Relay）</span>
-          <select id="pref-context-relay">
-            <option value="off">关闭（off·默认）</option>
-            <option value="auto">自动接力（auto）—— 末尾锚定上轮位置/物品/状态防跳戏</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>世界书注入位置（Eden Lorebook Anchor）</span>
-          <select id="pref-lorebook-pos">
-            <option value="before_char">前置世界段（before_char·默认）</option>
-            <option value="after_history">历史尾部注入（after_history / lorebook-tail）</option>
-          </select>
-        </label>
       </div>
       <div class="sheet-foot">
         <span class="dim tiny">只保存在当前会话，立即影响下一轮提示词</span>
@@ -832,6 +900,24 @@
         <div class="row">
           <button id="world-cancel" class="btn" type="button">关闭</button>
           <button id="world-save" class="btn primary" type="button">保存世界观</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ══════════════════════════════ 统一确认弹窗 ══════════════════════════════ -->
+  <dialog id="confirm-dialog" class="sheet confirm-sheet" aria-labelledby="confirm-title">
+    <div class="sheet-body">
+      <header class="sheet-head">
+        <div><h2 id="confirm-title">确认操作</h2></div>
+        <button class="icon-btn" type="button" id="confirm-close" aria-label="关闭">×</button>
+      </header>
+      <p id="confirm-message" class="confirm-message"></p>
+      <div class="sheet-foot">
+        <span></span>
+        <div class="row">
+          <button id="confirm-cancel" class="btn" type="button">取消</button>
+          <button id="confirm-ok" class="btn primary" type="button">确定</button>
         </div>
       </div>
     </div>

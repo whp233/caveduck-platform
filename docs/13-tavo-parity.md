@@ -80,23 +80,23 @@ Tavo 是 Bitbear 做的**本地优先 AI 角色扮演前端**：Android / iOS Ap
 | 亮暗主题 / 响应式 / a11y / View Transitions | ✅ 已有 | `web/app.js:2754`（THEME_KEY）/`2757`（applyTheme）；`web/style.css:14-68`；`docs/12-ui2-report.md` |
 | 宏替换（`{{char}}` / `{{user}}` / 变量） | ✅ 已有 | `src/core/macros.js`（M13）；`buildPrompt({macros})`；`tests/m13.mjs` §1/§3 |
 | 卡级 `post_history_instructions` 进提示词 | ✅ 已有 | `src/core/prompt.js`（M13，拼在状态协议之后）；`tests/m13.mjs` §3 |
-| 正则规则（作用域 / 时机 / 替换 / 裁剪） | ⚠️ 部分 | `src/core/regex.js`（M13）：有 prompt/display 两个作用面与全局规则；没有 Tavo 的 user/char/reasoning/lorebook 四作用域 |
+| 正则规则（作用域 / 时机 / 替换 / 裁剪） | ✅ 已有 | `src/core/regex.js`（M13/M14）：prompt/display/both + `user/char/reasoning/lorebook/all` 作用域 + `trimStrings` + ST `placement` 映射 |
 | 群聊 | ❌ 缺 | `HANDOFF.md:7` 明列未做；`src/store/chats.js` 无成员表 |
-| TTS | ❌ 缺 | `HANDOFF.md:7`；`src/` 无 tts / speech 模块 |
+| TTS | ⚠️ 部分 | 浏览器 Web Speech 原生「朗读」按钮（M14，`web/app.js`）；缺独立 TTS 服务商与角色音色绑定 |
 | 生图 | ❌ 缺 | `HANDOFF.md:7`；`docs/02-plan.md:54` 列为 P2；`src/` 无 image generation 模块 |
 | 图片输入 / 多模态 | ❌ 缺 | `src/providers/openai.js` / `anthropic.js` / `gemini.js` 只发文本 `content`，没有 `image_url` / `inlineData` 分支 |
 | 消息翻译 | ❌ 缺 | `src/` 无 translate 模块；`src/server/app.js` 无翻译路由 |
-| 聊天记录导入导出 | ⚠️ 部分 | `src/service/chatIO.js`（M13）：JSONL 导出/导入，兼容 ST 的 `is_user/mes/send_date`；还没有 `.txt` 导出与拖拽 UI |
+| 聊天记录导入导出 | ✅ 已有 | `src/service/chatIO.js`（M13/M14）：JSONL + `.txt` 导出、兼容 ST 字段、角色页「导入记录」与窗口拖入导入 |
 | 预设包导入 / 按会话切换 | ⚠️ 部分 | `src/core/presets.js:1-6` 只有 3 套写卡预设；没有 ST Preset 包导入、没有按会话切 main prompt/post-history |
-| 主题定制 / CSS / 导入导出 | ❌ 缺 | `web/app.js:2754`（THEME_KEY）/`2757`（applyTheme）只有亮/暗；`web/style.css` 是固定设计 token |
-| 会话克隆 / 统计 / 全局会话筛选 | ❌ 缺 | `src/service/chat.js` 无 clone/stat；`web/app.js` 无全局会话列表；`src/server/app.js` 无对应路由 |
+| 主题定制 / CSS / 导入导出 | ❌ 缺 | `web/app.js` 只有亮/暗与思考过程开关；`web/style.css` 是固定设计 token |
+| 会话克隆 / 统计 / 全局会话筛选 | ⚠️ 部分 | `src/service/chat.js`（M14）：已实现 `cloneChat` / `stats` 与偏好弹窗展示；缺全局会话列表独立视图 |
 | 快捷回复库 | ❌ 缺 | `docs/02-plan.md:43` 列为 P1，但源码无快捷回复表/路由 |
-| 应用内备份 / 恢复 | ⚠️ 部分 | `docs/07-usage.md:163-173` 只能停服务手动复制 `data/`，没有界面化备份 |
-| 世界书条目向量化 | ❌ 缺 | `src/core/lorebook.js` 仅关键词激活；M11 向量服务只索引 message/key_moment，不索引 lorebook |
+| 应用内备份 / 恢复 | ✅ 已有 | `src/service/backup.js`（M14）：支持界面一键打包 `.zip` 备份与在线原子恢复（含 DB/立绘/可选设置） |
+| 世界书条目向量化 | ✅ 已有 | `src/service/vector.js`（M14，schema v4）：非恒常世界书条目语义索引与召回 + `POST /api/vector/prune` 清理旧模型 |
 | 工具调用 / MCP / 插件 / JS 沙箱 | ❌ 缺 | `src/server/app.js` 无 tools/MCP/plugin 路由；`src/providers/*.js` 无 tool schema |
 | 表情图 / 立绘切换 | ❌ 缺 | `HANDOFF.md:7`；`docs/02-plan.md:52` 列为 P2 |
 
-测试口径：`package.json` 已串联 m0–m13 + providers，`npm test` 共 **463 项**（42 + 71 + 58 + 38 + 43 + 28 + 19 + 14 + 38 + 15 + 13 + 5 + 44 + 11 + 24），全绿。
+测试口径：`package.json` 已串联 m0–m14 + providers，`npm test` 共 **480 项**（42 + 71 + 58 + 38 + 43 + 28 + 19 + 14 + 38 + 15 + 13 + 5 + 44 + 11 + 24 + 17），全绿。
 
 ## 4. 缺口矩阵
 

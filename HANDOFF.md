@@ -1,13 +1,13 @@
-# 交接 · M13 收口（向量记忆 + 决策模型 + Caveduck 快抓 + Tavo P0）
+# 交接 · M14 收口（缓存优化 + 辅助路由 + 正则四作用域 + 世界书向量 + 备份/克隆/导出/导入）
 
 ## 状态
 
-M0–M10 ✅ · **M11 向量记忆 + 决策模型 ✅** · **M12 Caveduck 快速抓卡（搜卡 / 自动升级 / chatlogs 搬运）✅** · **M13 宏 / 正则 / post_history_instructions / 聊天记录导入导出 ✅**
+M0–M13 ✅ · **M14 收口 ✅**（包含原工作区未提交的 Batch 1+2 审查修复、持久测试固化，以及 M14 补齐项）
 
-未做（P2 远期）：群聊 / 表情图切换 / TTS / 导演层 / 语音连接 / 翻译 / JS API（Tavo P1，见 `docs/13-tavo-parity.md`）。
+未做（P1/P2 远期）：群聊 / 预设包（ST Preset）导入切换 / 通用卡站 URL（Chub/JanitorAI）/ 快捷回复库 / 图片输入多模态与生图 / 表情图切换 / 消息翻译 / 导演层 / 工具调用与 JS API（见 `docs/13-tavo-parity.md`）。
 
 ```
-npm test            → 463 项全绿（M0–M13：42 + 71 + 58 + 38 + 43 + 28 + 19 + 14 + 38 + 15 + 13 + 5 + 44 + 11 + 24）
+npm test            → 480 项全绿（M0–M14：42 + 71 + 58 + 38 + 43 + 28 + 19 + 14 + 38 + 15 + 13 + 5 + 44 + 11 + 24 + 17）
 npm run start:fake  → 演示模式（默认 8787，占用时自动顺延 8788..8798，支持 --port）
 npm start           → 真模型（已导入 OpenCode Go，默认 glm-5.3，支持单会话切 muse-spark-1.3-contributor）
 node src/cli/import.js --pull <url|platform:id> --with-logs
@@ -15,7 +15,22 @@ npm run shot -- --url http://127.0.0.1:8788/ --out docs/shots/x.png
 ```
 
 远端：`https://github.com/whp233/caveduck-platform`（private，提交后 `git push` 即可）。
-文档：使用说明 `docs/07-usage.md` · 界面取舍 `docs/08-ui-pass.md` · M7 `docs/11-m7-report.md` · 界面重做 `docs/12-ui2-report.md` · Tavo 对标 `docs/13-tavo-parity.md` · **M11–M13 `docs/14-m11-m13-report.md`** · 红队报告 `docs/notes/m7-review.md`。
+文档：使用说明 `docs/07-usage.md` · 界面取舍 `docs/08-ui-pass.md` · M7 `docs/11-m7-report.md` · 界面重做 `docs/12-ui2-report.md` · Tavo 对标 `docs/13-tavo-parity.md` · M11–M13 `docs/14-m11-m13-report.md` · 红队报告 `docs/notes/m7-review.md`。
+
+## 这一轮做了什么（Batch 1+2 收口 + M14）
+
+### Batch 1+2 审查修复与基线固化
+- **分页与安全**：`GET /api/chats/:id/messages?beforeId=&limit=` 历史向上分页（修复无 `beforeId` 时跳过首条）；`askConfirm()` 替换原生 `confirm()`；`sanitizeWidgetHtml()` 阻断外部状态栏 XSS；轻量安全 Markdown + RP 对白渲染；`streamSse` 传递 `AbortSignal` 与 `!res.destroyed` 守卫；`/api/decision/test` 与 `/api/settings` 跨源凭据/打码保护（含 `auxApiKey`）。
+- **双区段 KV-Cache 提示词管线**：`promptCacheMode: 'off' | 'auto'` 将动态 `lorebook` / `retrieval` 后移至历史尾部，`toAnthropicMessages` 注入双 `ephemeral` 断点；**修复 Anthropic 缓存模式 + 续写 prefill 丢结尾 bug**（`buildPrompt` 在 `allowEmptyInput` 且末条为 `assistant` 时把尾段系统提示置前，且 `toAnthropicMessages` 保证 `tailSystem` 不追加到 `assistant` 之后）。
+- **辅助小模型路由**：`resolveAuxSettings` 支持 `auxModel / auxProvider / auxBaseUrl / auxApiKey`，摘要压缩与状态栏补抽可走低成本小模型，跨源不透传主 key。
+- **界面清理**：去掉设置分组标题「（Batch 2）」，清理无效 `#open-derive` 监听，续写流补上 `reasoning` 实时展示。
+
+### M14 补齐功能
+- **正则四作用域与去重**：`src/core/regex.js` 新增 `user` / `char` / `reasoning` / `lorebook` / `all` 作用域、ST `placement`（1/2/5/6）与 `trimStrings` 映射、`dedupeRegexRules` 卡级+全局去重，以及设置文本框 `[display|char/gi]` 往返保真。
+- **世界书条目向量化 + 旧模型清理**：迁移 **v4** 放宽 `embedding.owner_kind` 至 `('message', 'memory', 'lore')`；`VectorService.indexLore` / `searchLore` 对非恒常世界书建向量并在 `planRetrieval` 语义激活；`POST /api/vector/prune` + 设置页「清理旧模型索引」。
+- **聊天记录导入 UI / `.txt` 导出 / 克隆 / 统计**：角色页「导入记录」按钮 + 拖拽 `.jsonl` 导入；`GET /api/chats/:id/export?format=txt`；`GET /api/chats/:id/stats`；`POST /api/chats/:id/clone`（支持截断到某条消息克隆时间线）。
+- **应用内完整备份与恢复**：`src/service/backup.js` + `GET /api/backup` / `POST /api/backup/restore`，使用零依赖 zip + SQLite `VACUUM INTO` + `ATTACH DATABASE` 单事务热恢复（Windows 下无需停服关句柄）。
+- **思考过程开关 & 朗读**：会话偏好弹窗与 `/thinking` 指令支持一键隐藏/显示思考过程；助手消息悬停栏集成浏览器原生 Web Speech「朗读」。
 
 ## 这一轮做了什么（M11–M13）
 

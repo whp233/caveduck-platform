@@ -15,6 +15,31 @@ export const HEADER_TYPE = 'caveduck-chat-header';
 
 const iso = (ms) => new Date(Number.isFinite(ms) ? ms : Date.now()).toISOString();
 
+/** 导出成可读纯文本（.txt）。 */
+export function exportChatTxt({ db, chatId, characterName = '', userName = '' } = {}) {
+  const chat = chats.getChat(db, chatId);
+  if (!chat) throw Object.assign(new Error('会话不存在'), { status: 404 });
+  const rows = messages.listMessages(db, chatId, { limit: 100_000 });
+  const charLabel = characterName || '角色';
+  const userLabel = userName || '你';
+  const lines = [
+    `标题：${chat.title || '新会话'}`,
+    `角色：${charLabel}`,
+    `导出时间：${iso(Date.now())}`,
+    ...(chat.summary ? ['', '── 前情摘要 ──', chat.summary] : []),
+    '',
+    '── 对话正文 ──',
+    '',
+  ];
+  for (const r of rows) {
+    const who = r.role === 'user' ? userLabel : r.role === 'system' ? '系统' : charLabel;
+    lines.push(`[${iso(r.created_at)}] ${who}：`);
+    lines.push(String(r.body ?? '').trim());
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+
 /** 导出成 JSONL 文本。 */
 export function exportChatJsonl({ db, chatId, characterName = '', userName = '' } = {}) {
   const chat = chats.getChat(db, chatId);
