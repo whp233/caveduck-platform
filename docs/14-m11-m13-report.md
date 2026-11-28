@@ -129,12 +129,14 @@ M13 结果: 24 PASS, 0 FAIL
 界面回归（零依赖无头 Edge，`consoleErrors/pageErrors` 均为空）：
 
 ```
-node tools/shot.mjs --url http://127.0.0.1:8799/#/pull --out shots/pull.png --viewport 1440x900
+node tools/shot.mjs --url http://127.0.0.1:8799/#/pull --out docs/shots/m11-pull.png --viewport 1440x900
 node tools/shot.mjs --url http://127.0.0.1:8799/ --click '#open-settings' --click '#embedding-models-btn' \
-  --wait 4000 --out shots/settings-embed.png --viewport 1440x1000
+  --wait 4000 --out docs/shots/m11-settings.png --viewport 1440x1000
 ```
 
-截图在 `docs/shots/`（本地验证用，未提交大图）。
+- `docs/shots/m11-pull.png`：拉卡台 + 站内搜卡（含「连历史对话一起搬」勾选）。
+- `docs/shots/m11-settings.png`：设置面板「记忆与决策」；点击「拉取列表」后真实返回
+  3 个 embedding 模型并自动填好 `.../inference/go/openai/v1`。
 
 ---
 
