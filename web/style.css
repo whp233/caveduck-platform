@@ -253,6 +253,8 @@ code { font-family: var(--font-mono); font-size: 0.92em; }
 .rail-empty { padding: 14px 10px; font-size: var(--fs-xs); color: var(--ink-3); }
 
 .rail-foot { display: grid; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.rail-foot-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.rail-foot-btns .btn { padding-inline: 8px; font-size: var(--fs-xs); }
 .rail-foot-row { display: flex; align-items: center; gap: 6px; }
 .rail-dot { flex: 1; }
 .btn.ghost { color: var(--ink-2); }
@@ -1024,6 +1026,47 @@ body.dragging::after {
   color: var(--ink-2);
 }
 
+/* ---------------------------------------------------------------- M8 新增组件 */
+.greeting-picker {
+  display: grid; gap: 6px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+}
+.greeting-preview {
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  max-block-size: 96px;
+  overflow: auto;
+  line-height: 1.55;
+}
+.editor-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+}
+.entry-card {
+  display: grid; gap: 10px;
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+}
+.entry-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.derive-pane, .prefs-grid { display: grid; gap: 12px; }
+.msg[data-has-variants="1"] .msg-foot { opacity: 1; pointer-events: auto; }
+.variant-pager {
+  display: inline-flex; align-items: center; gap: 2px;
+  padding-inline: 4px;
+  font-size: var(--fs-micro);
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
 /* ---------------------------------------------------------------- 移动端 */
 .mobilebar { display: none; }
 .scrim { display: none; }
@@ -1064,6 +1107,7 @@ body.dragging::after {
   .editor-nav button { white-space: nowrap; }
   .editor-nav .count { display: none; }
   .chat-actions .btn { padding: 5px 8px; }
+  .chat-actions { gap: 4px; }
   /* 对话/编辑器自己带页头，移动端就不要再叠一条全局条 */
   body[data-view="chat"] .mobilebar,
   body[data-view="editor"] .mobilebar { display: none; }

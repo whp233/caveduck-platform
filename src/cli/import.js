@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { openLibrary } from '../service/library.js';
+import { DeriveService } from '../service/derive.js';
 import { CardImportError } from '../core/cardio.js';
 
 const args = process.argv.slice(2);
@@ -119,15 +120,43 @@ function deleteCard(ref) {
   console.log(`已删除 ${hit.name}（${hit.id}）`);
 }
 
+async function deriveFromFile(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    console.error(`找不到文件：${filePath}`);
+    process.exitCode = 1;
+    return;
+  }
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const svc = new DeriveService({ library, dataDir: library.dataDir, demo: has('fake') });
+  const res = await svc.derive({
+    input: raw,
+    filename: path.basename(filePath),
+    format: flag('format') || 'auto',
+    name: flag('name') || '',
+    useLlm: has('no-llm') ? 'never' : 'auto',
+    presetId: flag('preset') || undefined,
+    save: has('save'),
+  });
+  if (has('json')) {
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+  console.log(`解析来源: ${res.sourceFormat}  角色: ${res.card.data.name}  世界书: ${res.loreCount} 条  对话轮: ${res.transcriptCount}  状态轨迹: ${res.stateTrajectory.length}`);
+  console.log(`12段已填: ${res.stats.filter((s) => s.filled).length}/12  LLM归纳: ${res.usedLlm ? '是' : '否'}`);
+  for (const w of res.warnings) console.log(`  提示: ${w}`);
+  if (res.character) console.log(`已入库: id=${res.character.id}`);
+}
+
 const files = args.filter((a, i) => !a.startsWith('--') && !(i > 0 && args[i - 1].startsWith('--')));
 
 if (has('list')) printList();
 else if (has('show')) printDetail(flag('show'));
 else if (has('export')) exportCard(flag('export'), flag('format') || 'png');
 else if (has('delete')) deleteCard(flag('delete'));
+else if (has('derive')) await deriveFromFile(flag('derive'));
 else if (files.length) importFiles(files);
 else {
-  console.log('用法: node src/cli/import.js <卡文件...> | --list | --show <id|名字> | --export <id|名字> [--format png|charx|json] [--v2] [-out DIR] | --delete <id|名字>');
+  console.log('用法: node src/cli/import.js <卡文件...> | --derive <记录/文本> [--save] [--no-llm] [--fake] [--name 名字] | --list | --show <id|名字> | --export <id|名字> [--format png|charx|json] [--v2] [--out DIR] | --delete <id|名字>');
 }
 
 library.close();

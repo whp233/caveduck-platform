@@ -17,6 +17,8 @@ import { normalizeCard, cardSummary, cardName, validateCard, mergeCard } from '.
 import {
   SECTION_DEFS, readSections, writeSections, sectionStats, writeWidget,
 } from '../core/sections.js';
+import { writeCharacterBook } from '../core/lorebook.js';
+import { listPresets, applyPreset as applyCardPreset } from '../core/presets.js';
 
 export const DEFAULT_DATA_DIR = path.join(import.meta.dirname, '..', '..', 'data');
 export const ASSET_URL_PREFIX = '/assets/';
@@ -185,11 +187,21 @@ export class Library {
       name: row.name,
       nickname: row.nickname,
       tags: row.tags ?? [],
+      worldId: row.world_id ?? null,
       avatarUrl: row.avatar_path ? `${ASSET_URL_PREFIX}${path.basename(row.avatar_path)}` : null,
       defs: SECTION_DEFS,
       sections: readSections(card),
       stats: sectionStats(card),
       widget: widget ? JSON.parse(JSON.stringify(widget)) : null,
+      book: card?.data?.character_book ? JSON.parse(JSON.stringify(card.data.character_book)) : null,
+      alternateGreetings: Array.isArray(card?.data?.alternate_greetings) ? [...card.data.alternate_greetings] : [],
+      presets: listPresets(),
+      worlds: chars.listWorlds(this.store.db).map((w) => ({
+        id: w.id,
+        name: w.name,
+        description: w.description,
+        loreCount: Array.isArray(w.lorebook?.entries) ? w.lorebook.entries.length : 0,
+      })),
       summary: cardSummary(card),
       // 提示词里会真正出现在「角色」段里的几个大口袋字段，编辑器也让人改
       fields: {
@@ -224,16 +236,68 @@ export class Library {
     return this.editor(id);
   }
 
-  /** 保存几个大口袋字段（description / personality / scenario / first_mes / mes_example）。 */
+  /** 保存几个大口袋字段（description / personality / scenario / first_mes / mes_example / alternate_greetings）。 */
   updateFields(id, patch = {}) {
     const row = chars.getCharacter(this.store.db, id);
     if (!row) return null;
     const allowed = ['description', 'personality', 'scenario', 'first_mes', 'mes_example'];
     const cardPatch = {};
     for (const k of allowed) if (patch[k] !== undefined) cardPatch[k] = String(patch[k] ?? '');
+    if (patch.alternate_greetings !== undefined) {
+      cardPatch.alternate_greetings = Array.isArray(patch.alternate_greetings)
+        ? patch.alternate_greetings.map((s) => String(s ?? '').trim()).filter(Boolean)
+        : [];
+    }
+    if (patch.name !== undefined && String(patch.name).trim()) cardPatch.name = String(patch.name).trim();
     const nextCard = mergeCard(row.card, cardPatch);
     chars.updateCharacter(this.store.db, id, { card: nextCard, name: cardName(nextCard, row.name) });
     return this.editor(id);
+  }
+
+  /** 保存角色自带世界书（character_book）。 */
+  updateBook(id, entries = [], { name = '' } = {}) {
+    const row = chars.getCharacter(this.store.db, id);
+    if (!row) return null;
+    const nextCard = writeCharacterBook(row.card, entries, { name });
+    chars.updateCharacter(this.store.db, id, { card: nextCard });
+    return this.editor(id);
+  }
+
+  /** 保存多个开场白（first_mes + alternate_greetings）。 */
+  updateGreetings(id, { first_mes, alternate_greetings } = {}) {
+    return this.updateFields(id, {
+      ...(first_mes !== undefined ? { first_mes } : {}),
+      ...(alternate_greetings !== undefined ? { alternate_greetings } : {}),
+    });
+  }
+
+  /** 一键套用预设（dzmm / caveduck / sillytavern）。 */
+  applyPreset(id, presetId, { overwrite = false } = {}) {
+    const row = chars.getCharacter(this.store.db, id);
+    if (!row) return null;
+    const nextCard = applyCardPreset(row.card, presetId, { overwrite, name: row.name });
+    chars.updateCharacter(this.store.db, id, { card: nextCard, name: cardName(nextCard, row.name) });
+    return this.editor(id);
+  }
+
+  listWorlds() {
+    return chars.listWorlds(this.store.db);
+  }
+
+  getWorld(id) {
+    return chars.getWorld(this.store.db, id);
+  }
+
+  createWorld(input = {}) {
+    return chars.createWorld(this.store.db, input);
+  }
+
+  updateWorld(id, patch = {}) {
+    return chars.updateWorld(this.store.db, id, patch);
+  }
+
+  deleteWorld(id) {
+    return chars.deleteWorld(this.store.db, id);
   }
 
   /** 复制一张卡（连同头像文件另存一份）。 */  duplicate(id) {

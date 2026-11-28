@@ -12,8 +12,11 @@ import {
   normalizeHeaders, hasHeaderAuth, SettingsError,
 } from '../service/settings.js';
 import { ChatService } from '../service/chat.js';
+import { DeriveService } from '../service/derive.js';
 import { listProviders, listModels, GATEWAYS } from '../providers/index.js';
 import { WidgetError } from '../core/sections.js';
+import { listPresets } from '../core/presets.js';
+import { KNOB_CATALOG } from '../core/knobs.js';
 
 const WEB_DIR = path.join(import.meta.dirname, '..', '..', 'web');
 const MAX_BODY = 64 * 1024 * 1024;   // 带立绘的卡包可能几 MB，给到 64MB
@@ -160,9 +163,15 @@ function safeJoin(root, urlPath) {
  *          chatService?: import('../service/chat.js').ChatService,
  *          webDir?: string}} opts
  */
-export function createServer({ library, chatService, demo = false, webDir = WEB_DIR } = {}) {
+export function createServer({ library, chatService, deriveService, demo = false, webDir = WEB_DIR } = {}) {
   if (!library) throw new Error('createServer 需要 library');
   const chats = chatService ?? new ChatService({ library, demo });
+  const derive = deriveService ?? new DeriveService({
+    library,
+    demo,
+    provider: chatService?._provider ?? null,
+    settings: chatService?._settings ?? null,
+  });
   const dataDir = library.dataDir || path.join(import.meta.dirname, '..', '..', 'data');
 
   const server = http.createServer(async (req, res) => {
@@ -183,6 +192,10 @@ export function createServer({ library, chatService, demo = false, webDir = WEB_
         return sendJson(res, 200, { ok: true, cards: library.list().length, node: process.version });
       }
 
+      if (pathname === '/api/presets' && method === 'GET') {
+        return sendJson(res, 200, { items: listPresets(), knobs: KNOB_CATALOG });
+      }
+
       if (pathname === '/api/characters' && method === 'GET') {
         const items = library.list({ q: url.searchParams.get('q') || undefined });
         return sendJson(res, 200, { items, total: items.length });
@@ -192,6 +205,18 @@ export function createServer({ library, chatService, demo = false, webDir = WEB_
         const body = await readJson(req);
         const created = library.create(body);
         return sendJson(res, 201, created);
+      }
+
+      if (pathname === '/api/characters/derive' && method === 'POST') {
+        const body = await readJson(req);
+        const out = await derive.derive(body);
+        return sendJson(res, out.character ? 201 : 200, out);
+      }
+
+      if (pathname === '/api/characters/wizard' && method === 'POST') {
+        const body = await readJson(req);
+        const out = await derive.wizard(body);
+        return sendJson(res, out.character ? 201 : 200, out);
       }
 
       if (pathname === '/api/characters/import' && method === 'POST') {
@@ -249,6 +274,28 @@ export function createServer({ library, chatService, demo = false, webDir = WEB_
           const payload = library.updateFields(id, body.fields ?? body);
           return payload ? sendJson(res, 200, payload) : sendError(res, 404, '角色不存在');
         }
+        if (sub === '/book' && method === 'PATCH') {
+          const body = await readJson(req);
+          const payload = library.updateBook(id, body.entries ?? body.book?.entries ?? [], {
+            name: body.name ?? body.book?.name ?? '',
+          });
+          return payload ? sendJson(res, 200, payload) : sendError(res, 404, '角色不存在');
+        }
+        if (sub === '/greetings' && method === 'PATCH') {
+          const body = await readJson(req);
+          const payload = library.updateGreetings(id, body);
+          return payload ? sendJson(res, 200, payload) : sendError(res, 404, '角色不存在');
+        }
+        if (sub === '/preset' && method === 'POST') {
+          const body = await readJson(req);
+          const payload = library.applyPreset(id, body.presetId ?? body.preset, { overwrite: !!body.overwrite });
+          return payload ? sendJson(res, 200, payload) : sendError(res, 404, '角色不存在');
+        }
+        if (sub === '/wizard' && method === 'POST') {
+          const body = await readJson(req);
+          const out = await derive.wizard({ ...body, characterId: id });
+          return sendJson(res, 200, out);
+        }
         if (sub === '/export' && method === 'GET') {
           const format = url.searchParams.get('format') || 'png';
           const spec = url.searchParams.get('spec') || 'v3';
@@ -262,6 +309,32 @@ export function createServer({ library, chatService, demo = false, webDir = WEB_
           return res.end(out.data);
         }
         return sendError(res, 404, '未知的接口');
+      }
+
+      // -------------------------------------------------------------- worlds
+      if (pathname === '/api/worlds' && method === 'GET') {
+        return sendJson(res, 200, { items: library.listWorlds() });
+      }
+      if (pathname === '/api/worlds' && method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 201, library.createWorld(body));
+      }
+      const worldMatch = /^\/api\/worlds\/([^/]+)$/.exec(pathname);
+      if (worldMatch) {
+        const wid = decodeURIComponent(worldMatch[1]);
+        if (method === 'GET') {
+          const w = library.getWorld(wid);
+          return w ? sendJson(res, 200, w) : sendError(res, 404, '世界不存在');
+        }
+        if (method === 'PATCH') {
+          const body = await readJson(req);
+          const w = library.updateWorld(wid, body);
+          return w ? sendJson(res, 200, w) : sendError(res, 404, '世界不存在');
+        }
+        if (method === 'DELETE') {
+          return library.deleteWorld(wid) ? sendJson(res, 200, { ok: true }) : sendError(res, 404, '世界不存在');
+        }
+        return sendError(res, 405, `不支持 ${method}`);
       }
 
       // ------------------------------------------------------------ memories
@@ -362,6 +435,21 @@ export function createServer({ library, chatService, demo = false, webDir = WEB_
         return sendJson(res, 201, chats.createChat(body));
       }
 
+      // 消息分支：生成平行变体 / 切换变体
+      const varMatch = /^\/api\/chats\/([^/]+)\/messages\/(\d+)\/variant$/.exec(pathname);
+      if (varMatch) {
+        const chatId = decodeURIComponent(varMatch[1]);
+        const messageId = Number(varMatch[2]);
+        if (method === 'POST') {
+          return streamSse(res, req, chats.branchReply({ chatId, messageId }));
+        }
+        if (method === 'PATCH') {
+          const body = await readJson(req);
+          return sendJson(res, 200, chats.selectVariant(chatId, messageId, body.index));
+        }
+        return sendError(res, 405, `不支持 ${method}`);
+      }
+
       // 单条消息：改正文 / 删除（路径比 /api/chats/:id 更长，必须先匹配）
       const msgMatch = /^\/api\/chats\/([^/]+)\/messages\/(\d+)$/.exec(pathname);
       if (msgMatch) {
@@ -393,8 +481,14 @@ export function createServer({ library, chatService, demo = false, webDir = WEB_
           let ok = false;
           if (body.title !== undefined) ok = !!chats.rename(chatId, body.title) || ok;
           if (body.pinned !== undefined) ok = !!chats.pin(chatId, body.pinned) || ok;
+          if (body.settings !== undefined) ok = !!chats.updateSettings(chatId, body.settings) || ok;
           if (!ok) return sendError(res, 404, '会话不存在');
           return sendJson(res, 200, chats.detail(chatId));
+        }
+        if (sub === '/settings' && (method === 'PATCH' || method === 'PUT')) {
+          const body = await readJson(req);
+          const updated = chats.updateSettings(chatId, body);
+          return updated ? sendJson(res, 200, updated) : sendError(res, 404, '会话不存在');
         }
         if (sub === '' && method === 'DELETE') {
           return chats.remove(chatId) ? sendJson(res, 200, { ok: true }) : sendError(res, 404, '会话不存在');
@@ -417,7 +511,7 @@ export function createServer({ library, chatService, demo = false, webDir = WEB_
         if (sub === '/prompt' && method === 'POST') {
           const body = await readJson(req);
           const withText = body.text === true || url.searchParams.get('text') === '1';
-          const { prompt, settings } = chats.prepare(chatId, body.content ?? body.input ?? '', {
+          const { prompt, settings, lorebookHits, knobs } = chats.prepare(chatId, body.content ?? body.input ?? '', {
             allowEmptyInput: true,
             withText,
           });
@@ -427,6 +521,8 @@ export function createServer({ library, chatService, demo = false, webDir = WEB_
             postHistory: prompt.postHistory,
             messages: prompt.messages,
             segments: withText ? prompt.report.segments : undefined,
+            lorebookHits,
+            knobs,
             model: settings.model,
             provider: settings.provider,
             withText,
@@ -454,6 +550,10 @@ export function createServer({ library, chatService, demo = false, webDir = WEB_
             return sendError(res, 400, '最后一条不是助手回复，没法续写');
           }
           return streamSse(res, req, chats.continueReply({ chatId }));
+        }
+        if (sub === '/branch' && method === 'POST') {
+          const body = await readJson(req).catch(() => ({}));
+          return streamSse(res, req, chats.branchReply({ chatId, messageId: body.messageId ?? null }));
         }
         return sendError(res, 404, '未知的接口');
       }
@@ -498,12 +598,13 @@ export function createServer({ library, chatService, demo = false, webDir = WEB_
 
   server.library = library;
   server.chats = chats;
+  server.derive = derive;
   return server;
 }
 
 /** 起服务。port=0 时由系统分配（测试用）。 */
-export function start({ port = 8787, host = '127.0.0.1', library, chatService, demo = false, webDir } = {}) {
-  const server = createServer({ library, chatService, demo, webDir });
+export function start({ port = 8787, host = '127.0.0.1', library, chatService, deriveService, demo = false, webDir } = {}) {
+  const server = createServer({ library, chatService, deriveService, demo, webDir });
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => {

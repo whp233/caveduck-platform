@@ -17,13 +17,15 @@ import * as chars from '../store/characters.js';
 import * as messages from '../store/messages.js';
 import * as memories from '../store/memories.js';
 import * as search from '../store/search.js';
-import { buildPrompt } from '../core/prompt.js';
+import { buildPrompt, DEFAULT_RULES } from '../core/prompt.js';
+import { matchLorebook } from '../core/lorebook.js';
+import { buildKnobDirectives, normalizeKnobs, KNOB_CATALOG } from '../core/knobs.js';
 import {
   widgetSpec, splitState, mergeState, buildStateProtocol,
   buildExtractMessages, parseExtractResult, stateSummary,
 } from '../core/state.js';
 import { getProvider } from '../providers/index.js';
-import { loadSettings, runtimeSettings, mergeSettings } from './settings.js';
+import { loadSettings, runtimeSettings, mergeSettings, normalizeSettingsPatch } from './settings.js';
 import { MemoryService } from './memory.js';
 
 function publicMessage(m) {
@@ -100,10 +102,26 @@ export class ChatService {
   // -------------------------------------------------------------------------
   // 会话 CRUD
   // -------------------------------------------------------------------------
-  createChat({ characterId, personalId = null, title = '', settings = {} } = {}) {
+  createChat({ characterId, personalId = null, title = '', settings = {}, greetingIndex = null } = {}) {
     const character = chars.getCharacter(this.db, characterId);
     if (!character) throw Object.assign(new Error('角色不存在'), { status: 404 });
-    const chat = chats.createChat(this.db, { characterId, personalId, title, settings });
+    const coercedSettings = Object.keys(settings ?? {}).length ? normalizeSettingsPatch(settings) : {};
+    const chat = chats.createChat(this.db, { characterId, personalId, title, settings: coercedSettings });
+    if (greetingIndex !== null && greetingIndex !== undefined && greetingIndex !== '') {
+      const idx = Math.max(0, Number(greetingIndex) || 0);
+      const alts = Array.isArray(character.card?.data?.alternate_greetings) ? character.card.data.alternate_greetings : [];
+      const body = idx === 0
+        ? String(character.card?.data?.first_mes ?? '').trim()
+        : String(alts[idx - 1] ?? '').trim();
+      if (body) {
+        messages.appendMessage(this.db, {
+          chatId: chat.id,
+          role: 'assistant',
+          body,
+          meta: { greetingIndex: idx },
+        });
+      }
+    }
     return this.detail(chat.id);
   }
 
@@ -126,6 +144,8 @@ export class ChatService {
     const character = chars.getCharacter(this.db, chat.character_id);
     const msgs = messages.listMessages(this.db, id, { limit: 200 });
     const spec = widgetSpec(character?.card);
+    const world = character?.world_id ? chars.getWorld(this.db, character.world_id) : null;
+    const rt = this.runtime(chat);
     return {
       id: chat.id,
       characterId: chat.character_id,
@@ -143,12 +163,35 @@ export class ChatService {
         stateVars: spec.stateVars,
         entryLabels: spec.entryLabels,
       } : null,
+      world: world ? {
+        id: world.id,
+        name: world.name,
+        description: world.description,
+        loreCount: world.lorebook?.entries?.length ?? 0,
+      } : null,
+      greetings: {
+        first_mes: character?.card?.data?.first_mes ?? '',
+        alternate_greetings: Array.isArray(character?.card?.data?.alternate_greetings)
+          ? character.card.data.alternate_greetings : [],
+      },
+      knobs: normalizeKnobs(rt),
+      knobCatalog: KNOB_CATALOG,
       settings: chat.settings ?? {},
       updatedAt: chat.updated_at,
       messages: msgs.map(publicMessage),
       counts: memories.memoryCounts(this.db, id),
       memory: this.memory.status(id),
     };
+  }
+
+  /** 更新会话级覆盖项（含三旋钮、历史/预算等），只落显式传入且校验通过的键。 */
+  updateSettings(id, patch = {}) {
+    const chat = chats.getChat(this.db, id);
+    if (!chat) return null;
+    const coerced = normalizeSettingsPatch(patch);
+    const next = { ...(chat.settings ?? {}), ...coerced };
+    chats.updateChat(this.db, id, { settings: next });
+    return this.detail(id);
   }
 
   rename(id, title) {
@@ -176,7 +219,8 @@ export class ChatService {
    *    skipStateProtocol 续写时不注入状态协议（插在末尾会破坏 prefill）
    */
   prepare(chatId, input, {
-    settingsOverride = {}, historyBefore = null, allowEmptyInput = false, skipStateProtocol = false, withText = false,
+    settingsOverride = {}, historyBefore = null, allowEmptyInput = false, skipStateProtocol = false,
+    withText = false, stateOverride = null,
   } = {}) {
     const chat = chats.getChat(this.db, chatId);
     if (!chat) throw Object.assign(new Error('会话不存在'), { status: 404 });
@@ -187,6 +231,7 @@ export class ChatService {
     const personal = chat.personal_id
       ? chars.getPersonal(this.db, chat.personal_id)
       : chars.getDefaultPersonal(this.db);
+    const world = character.world_id ? chars.getWorld(this.db, character.world_id) : null;
 
     const allRecent = messages.recentMessages(this.db, chatId, settings.historyLimit);
     const historyRows = historyBefore == null
@@ -200,28 +245,38 @@ export class ChatService {
         .filter((r) => !historyIds.has(r.id))
       : [];
 
+    const lore = matchLorebook({ card: character.card, world, input, history: historyRows });
     const spec = widgetSpec(character.card);
-    const state = chat.state ?? {};   // 注意用 hydrate 后的对象，不要拿 state_json 字符串
-    // 显式配了 stateProtocol 就用配置的，否则按卡的 widget 生成
-    const stateProtocol = skipStateProtocol
+    const state = stateOverride ?? chat.state ?? {};   // 注意用 hydrate 后的对象，不要拿 state_json 字符串
+    const knobDir = buildKnobDirectives(settings, { history: historyRows, state });
+
+    // 显式配了 stateProtocol 就用配置的，否则按卡的 widget 生成；再叠加接力锚点
+    const stateProtocolBase = skipStateProtocol
       ? ''
       : (String(settings.stateProtocol ?? '').trim()
         ? settings.stateProtocol
         : buildStateProtocol(spec, state));
+    const stateProtocol = [stateProtocolBase, knobDir.postHistoryAppend].filter(Boolean).join('\n\n');
+    const writingRules = knobDir.rulesAppend ? `${DEFAULT_RULES}\n\n${knobDir.rulesAppend}` : undefined;
 
     const prompt = buildPrompt({
       card: character.card,
-      world: chat.world ?? null,
+      world,
+      lorebookHits: lore.hits,
       persona: personal ? { name: personal.name, persona: personal.persona } : null,
       memory: memoryForPrompt(this.db, chat, chatId),
       retrieval: hits,
       history,
+      writingRules,
       stateProtocol,
       input,
       allowEmptyInput,
     }, { budget: settings.budget, withText });
 
-    return { chat, character, personal, settings, prompt, retrieval: hits, spec, state };
+    return {
+      chat, character, personal, world, settings, prompt, retrieval: hits,
+      lorebookHits: lore.hits, knobs: knobDir.knobs, spec, state,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -330,26 +385,114 @@ export class ChatService {
     return ok;
   }
 
-  /**
-   * 回滚之后收拾两件事：
-   *   1. 状态按剩下消息里的 state_patch 重放（否则会留着已删那一轮的好感度/时间）；
-   *   2. 压缩进度不能指到已删的消息上。
-   */
-  _afterRollback(chatId, { stateOnly = false } = {}) {
+  /** 按剩余/指定范围内的消息重放 state_patch，算出一致累积状态。 */
+  _replayState(chatId, { beforeId = null } = {}) {
     const chat = chats.getChat(this.db, chatId);
-    if (!chat) return;
+    if (!chat) return { chat: null, spec: null, state: {} };
     const character = chars.getCharacter(this.db, chat.character_id);
     const spec = widgetSpec(character?.card);
-
-    const rows = this.db.prepare(
-      'SELECT state_patch_json FROM message WHERE chat_id = ? AND state_patch_json IS NOT NULL ORDER BY id',
-    ).all(chatId);
+    const sql = beforeId == null
+      ? 'SELECT state_patch_json FROM message WHERE chat_id = ? AND state_patch_json IS NOT NULL ORDER BY id'
+      : 'SELECT state_patch_json FROM message WHERE chat_id = ? AND id < ? AND state_patch_json IS NOT NULL ORDER BY id';
+    const rows = beforeId == null
+      ? this.db.prepare(sql).all(chatId)
+      : this.db.prepare(sql).all(chatId, beforeId);
     let state = {};
     for (const r of rows) {
       let patch = {};
       try { patch = JSON.parse(r.state_patch_json) ?? {}; } catch { patch = {}; }
       state = mergeState(state, patch, spec).state;
     }
+    return { chat, spec, state };
+  }
+
+  /**
+   * 为最后一条助手回复生成一个保留原稿的平行分支（swipe / variant）。
+   */
+  async *branchReply({ chatId, messageId = null, signal }) {
+    const chat = chats.getChat(this.db, chatId);
+    if (!chat) throw Object.assign(new Error('会话不存在'), { status: 404 });
+    const rows = messages.listMessages(this.db, chatId, { limit: 10_000 });
+    if (!rows.length) throw Object.assign(new Error('还没有消息可以创建分支'), { status: 400 });
+
+    const target = messageId != null
+      ? rows.find((m) => m.id === Number(messageId))
+      : [...rows].reverse().find((m) => m.role === 'assistant');
+    if (!target) throw Object.assign(new Error('消息不存在'), { status: 404 });
+    if (target.role !== 'assistant') throw Object.assign(new Error('只能为助手回复创建分支'), { status: 400 });
+    if (target.id !== rows[rows.length - 1].id) {
+      throw Object.assign(new Error('目前只支持为最后一条助手回复创建分支'), { status: 400 });
+    }
+
+    const inputMsg = rows.filter((m) => m.id < target.id && m.role === 'user').at(-1);
+    if (!inputMsg) {
+      throw Object.assign(new Error('开场白前面没有用户输入；可在角色详情页挑选不同开场白开聊'), { status: 400 });
+    }
+
+    const prevMeta = target.meta ?? {};
+    const existingVariants = Array.isArray(prevMeta.variants) && prevMeta.variants.length
+      ? structuredClone(prevMeta.variants)
+      : [{
+          body: target.body,
+          raw: target.raw,
+          statePatch: target.state_patch ?? null,
+          model: prevMeta.model ?? null,
+          ms: prevMeta.ms ?? null,
+        }];
+
+    const { state: baseState } = this._replayState(chatId, { beforeId: target.id });
+    const { settings, prompt, spec } = this.prepare(chatId, inputMsg.body, {
+      historyBefore: inputMsg.id,
+      stateOverride: baseState,
+    });
+
+    yield { type: 'prompt', report: prompt.report };
+    yield* this._streamAssistant({
+      chatId,
+      prompt,
+      settings,
+      spec,
+      prevState: baseState,
+      signal,
+      replaceTarget: { target, existingVariants },
+    });
+  }
+
+  /** 在一条助手消息的多个已生成分支间切换，同步重算会话状态。 */
+  selectVariant(chatId, messageId, index) {
+    const row = this.db.prepare('SELECT * FROM message WHERE id = ? AND chat_id = ?').get(Number(messageId), chatId);
+    if (!row) throw Object.assign(new Error('消息不存在'), { status: 404 });
+    const msg = messages.getMessage(this.db, Number(messageId));
+    const variants = msg?.meta?.variants;
+    if (!Array.isArray(variants) || !variants.length) {
+      throw Object.assign(new Error('这条消息还没有其他分支'), { status: 400 });
+    }
+    const idx = Number(index);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= variants.length) {
+      throw Object.assign(new Error(`分支序号超出范围：0–${variants.length - 1}`), { status: 400 });
+    }
+    const picked = variants[idx];
+    const updated = messages.updateMessage(this.db, msg.id, {
+      body: picked.body ?? msg.body,
+      raw: picked.raw ?? picked.body ?? null,
+      statePatch: picked.statePatch ?? null,
+      meta: { ...(msg.meta ?? {}), variantIndex: idx, model: picked.model ?? msg.meta?.model },
+    });
+    this._afterRollback(chatId, { stateOnly: true });
+    return {
+      message: publicMessage(updated),
+      state: chats.getChat(this.db, chatId)?.state ?? {},
+    };
+  }
+
+  /**
+   * 回滚之后收拾两件事：
+   *   1. 状态按剩下消息里的 state_patch 重放（否则会留着已删那一轮的好感度/时间）；
+   *   2. 压缩进度不能指到已删的消息上。
+   */
+  _afterRollback(chatId, { stateOnly = false } = {}) {
+    const { chat, state } = this._replayState(chatId);
+    if (!chat) return;
     chats.updateChat(this.db, chatId, { state });
     if (stateOnly) return;
 
@@ -360,9 +503,9 @@ export class ChatService {
     }
   }
 
-  /** 一轮生成的公共后半段：流式 → 剥状态块 → 落库。send / regenerate / continue 共用。 */
+  /** 一轮生成的公共后半段：流式 → 剥状态块 → 落库。send / regenerate / continue / branch 共用。 */
   async *_streamAssistant({
-    chatId, prompt, settings, spec, prevState, signal, appendTo = null,
+    chatId, prompt, settings, spec, prevState, signal, appendTo = null, replaceTarget = null,
   }) {
     const startedAt = Date.now();
     let raw = '';
@@ -427,7 +570,9 @@ export class ChatService {
       }
 
       const merged = mergeState(prevState, patch, spec);
-      if (Object.keys(merged.applied).length) {
+      if (replaceTarget) {
+        chats.updateChat(this.db, chatId, { state: merged.state });
+      } else if (Object.keys(merged.applied).length) {
         chats.mergeChatState(this.db, chatId, merged.applied);
       }
       body = parsed.body;
@@ -440,6 +585,8 @@ export class ChatService {
         warnings: merged.warnings,
         state: merged.state,
       };
+    } else if (replaceTarget) {
+      chats.updateChat(this.db, chatId, { state: prevState });
     }
 
     const meta = {
@@ -452,7 +599,35 @@ export class ChatService {
     };
 
     let assistant = null;
-    if (appendTo) {
+    if (replaceTarget) {
+      const hasOutput = !!(body || (stateInfo && Object.keys(stateInfo.applied).length));
+      if (hasOutput) {
+        const variants = [
+          ...replaceTarget.existingVariants,
+          {
+            body,
+            raw: raw.trim() || null,
+            statePatch: stateInfo ? stateInfo.applied : null,
+            model: settings.model,
+            ms: meta.ms,
+          },
+        ];
+        assistant = messages.updateMessage(this.db, replaceTarget.target.id, {
+          body,
+          raw: raw.trim() || null,
+          statePatch: stateInfo ? stateInfo.applied : null,
+          meta: {
+            ...(replaceTarget.target.meta ?? {}),
+            ...meta,
+            variants,
+            variantIndex: variants.length - 1,
+          },
+        });
+      } else {
+        this._afterRollback(chatId, { stateOnly: true });
+        assistant = replaceTarget.target;
+      }
+    } else if (appendTo) {
       // 续写：结果拼进同一条消息，正文与 raw 都往后接
       const combinedBody = `${appendTo.body ?? ''}${body}`;
       const combinedRaw = `${appendTo.raw ?? appendTo.body ?? ''}${raw.trim()}`;

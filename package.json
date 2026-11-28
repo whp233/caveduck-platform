@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node src/server.js",
     "start:fake": "node src/server.js --fake",
-    "test": "node tests/m0.mjs && node tests/m1.mjs && node tests/m2.mjs && node tests/m3.mjs && node tests/m4.mjs && node tests/m5.mjs && node tests/m6.mjs && node tests/providers.mjs && node tests/m7.mjs",
+    "test": "node tests/m0.mjs && node tests/m1.mjs && node tests/m2.mjs && node tests/m3.mjs && node tests/m4.mjs && node tests/m5.mjs && node tests/m6.mjs && node tests/providers.mjs && node tests/m7.mjs && node tests/m8.mjs",
     "test:m0": "node tests/m0.mjs",
     "test:m1": "node tests/m1.mjs",
     "test:m2": "node tests/m2.mjs",
@@ -24,6 +24,7 @@
     "test:m6": "node tests/m6.mjs",
     "test:providers": "node tests/providers.mjs && node tests/m7.mjs",
     "test:m5": "node tests/m5.mjs",
-    "test:m7": "node tests/m7.mjs"
+    "test:m7": "node tests/m7.mjs",
+    "test:m8": "node tests/m8.mjs"
   }
 }

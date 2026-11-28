@@ -81,5 +81,38 @@ export async function complete({ messages = [] } = {}) {
     };
   }
 
+  // 提卡归纳 / 向导写卡：返回确定性 JSON，保证 --fake 与离线测试可完整验收 M8
+  if (prompt.includes('【任务：角色卡归纳】') || prompt.includes('【任务：向导写卡】')) {
+    const targetName = /(?:目标角色|指定角色名)：([^\n]+)/.exec(prompt)?.[1]?.trim() || '试作角色';
+    const concept = /构思描述：([^\n]+)/.exec(prompt)?.[1]?.trim() || '旧街尽头带着秘密的人物';
+    return {
+      text: JSON.stringify({
+        name: targetName,
+        tags: ['本地归纳', '试作'],
+        fields: {
+          description: `${targetName}（由本地假模型归纳）：${concept}`,
+          personality: '沉静克制，表面疏离实则留心周围动静。',
+          scenario: '夜晚灯光微暗的室内，两人之间还有未说破的话题。',
+          first_mes: `门铃响了一声，${targetName}抬起眼看着你：「来得比我想象中早。」`,
+          mes_example: `<START>\n{{user}}：你一直在等我？\n{{char}}：「算不上等，只是还没关门。」`,
+        },
+        sections: {
+          basic: { identity: targetName, age: '25' },
+          appearance: { text: '神态沉静，视线停留时带着一点审视。' },
+          personality: { core: '外冷内细', detail: '不轻易表态，但记住每一句承诺。' },
+          speech: { style: '句子简短，留半拍余地', example: '「先坐下说。」' },
+          habits: { text: '思考时指尖轻点桌面。' },
+          secrets: { text: '手边抽屉里锁着一件与旧案有关的物件。', trigger: '建立初步信任后提及' },
+        },
+        lorebook: [
+          { name: '关键线索', keys: ['钥匙', '抽屉'], constant: false, content: `${targetName} 一直保管着一枚编号磨损的黄铜钥匙。` },
+        ],
+      }),
+      usage: null,
+      finishReason: 'stop',
+      raw: null,
+    };
+  }
+
   return { text: `（假补抽）${String(last).slice(0, 40)}`, usage: null, finishReason: 'stop', raw: null };
 }

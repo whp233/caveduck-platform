@@ -21,6 +21,7 @@ const state = {
   stickToBottom: true,
   heroCardId: null,      // 卡 → 对话的共享元素过渡用
   widgetOpen: undefined,
+  greetingIndex: 0,
 };
 
 const stage = $('#stage');
@@ -167,9 +168,11 @@ function withViewTransition(update) {
   const run = () => {
     try { update(); } catch (err) { console.error(err); }
   };
-  if (!document.startViewTransition || reduce) { run(); return Promise.resolve(); }
+  if (!state.hasRouted || !document.startViewTransition || reduce) { run(); return Promise.resolve(); }
   try {
     const t = document.startViewTransition(run);
+    t.updateCallbackDone?.catch(() => {});
+    t.ready?.catch(() => {});
     return t.finished.catch(() => {});
   } catch {
     run();
@@ -335,7 +338,7 @@ function renderCard(d, sessions, editorPayload) {
     portrait.textContent = (d.name || '?').slice(0, 1);
   }
 
-  $('#card-eyebrow').textContent = s.spec ? `角色卡 · ${s.spec}` : '角色卡';
+  $('#card-eyebrow').textContent = s.spec ? `角色卡 · ${s.spec}${d.worldId ? ' · 已绑世界' : ''}` : '角色卡';
   $('#card-name').textContent = d.name;
   $('#card-tags').replaceChildren(
     ...[...(s.tags ?? []), ...(s.creator ? [`by ${s.creator}`] : [])]
@@ -343,12 +346,48 @@ function renderCard(d, sessions, editorPayload) {
   );
   $('#card-excerpt').textContent = s.excerpt || '（这张卡没有写 description）';
 
+  // 多开场白选择（主开场白 + 备选开场白）
+  const greetingsBox = $('#card-greetings');
+  const firstMes = String(d.card?.data?.first_mes ?? '').trim();
+  const alts = Array.isArray(d.card?.data?.alternate_greetings) ? d.card.data.alternate_greetings : [];
+  const greetingItems = [
+    ...(firstMes ? [{ index: 0, label: '主开场白', text: firstMes }] : []),
+    ...alts.map((t, i) => ({ index: i + 1, label: `备选 ${i + 1}`, text: String(t ?? '').trim() })).filter((g) => g.text),
+  ];
+  state.greetingIndex = greetingItems.length ? greetingItems[0].index : null;
+  if (greetingItems.length) {
+    greetingsBox.hidden = false;
+    const previewEl = el('div', { class: 'greeting-preview', text: greetingItems[0].text });
+    const chipsRow = el('div', { class: 'chips wrap' });
+    const renderChips = () => {
+      chipsRow.replaceChildren(
+        el('span', { class: 'dim tiny', text: '开场白：' }),
+        ...greetingItems.map((g) => el('button', {
+          type: 'button',
+          class: 'chip',
+          'aria-pressed': state.greetingIndex === g.index ? 'true' : 'false',
+          text: g.label,
+          onclick: () => {
+            state.greetingIndex = g.index;
+            previewEl.textContent = g.text;
+            renderChips();
+          },
+        })),
+      );
+    };
+    renderChips();
+    greetingsBox.replaceChildren(chipsRow, previewEl);
+  } else {
+    greetingsBox.hidden = true;
+    greetingsBox.replaceChildren();
+  }
+
   const exportLink = (fmt, label) => el('a', {
     class: 'btn small', href: `/api/characters/${encodeURIComponent(d.id)}/export?format=${fmt}`, download: '', text: label,
   });
   $('#card-actions').replaceChildren(
     el('button', {
-      class: 'btn primary', type: 'button', text: '开始对话', onclick: () => startChat(d.id),
+      class: 'btn primary', type: 'button', text: '开始对话', onclick: () => startChat(d.id, state.greetingIndex),
     }),
     el('button', {
       class: 'btn', type: 'button', text: '编辑角色卡', onclick: () => { location.hash = `#/edit/${encodeURIComponent(d.id)}`; },
@@ -429,12 +468,14 @@ async function removeCard(id, name) {
   } catch (err) { say(err.message, true); }
 }
 
-async function startChat(characterId) {
+async function startChat(characterId, greetingIndex = null) {
   try {
+    const body = { characterId };
+    if (greetingIndex !== null && greetingIndex !== undefined) body.greetingIndex = greetingIndex;
     const chat = await api('/api/chats', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ characterId }),
+      body: JSON.stringify(body),
     });
     // 让角色页立绘和对话页头像共享一个 view-transition-name：点进去时是「同一张图长大」
     state.heroCardId = characterId;
@@ -520,7 +561,32 @@ function bubble(m, { last = false } = {}) {
 
   if (m.id) {
     const actions = [];
+    const variants = Array.isArray(m.meta?.variants) ? m.meta.variants : [];
+    const vIdx = Number.isInteger(m.meta?.variantIndex) ? m.meta.variantIndex : Math.max(0, variants.length - 1);
+    if (variants.length > 1) node.dataset.hasVariants = '1';
+
     if (role === 'assistant') {
+      if (variants.length > 1) {
+        actions.push(el('span', { class: 'variant-pager' },
+          el('button', {
+            class: 'link-btn',
+            type: 'button',
+            text: '◀',
+            'aria-label': '上一分支',
+            onclick: () => selectVariant(m.id, (vIdx - 1 + variants.length) % variants.length),
+          }),
+          el('span', { text: `${vIdx + 1}/${variants.length}` }),
+          el('button', {
+            class: 'link-btn',
+            type: 'button',
+            text: '▶',
+            'aria-label': '下一分支',
+            onclick: () => selectVariant(m.id, (vIdx + 1) % variants.length),
+          })));
+      }
+      if (last && (state.chat?.messages ?? []).some((x) => x.role === 'user')) {
+        actions.push(el('button', { class: 'link-btn', type: 'button', text: '新分支', onclick: () => branchReply(m.id) }));
+      }
       actions.push(el('button', { class: 'link-btn', type: 'button', text: '重生成', onclick: () => regenerate(m.id) }));
       if (last) actions.push(el('button', { class: 'link-btn', type: 'button', text: '续写', onclick: () => continueReply() }));
     } else {
@@ -688,6 +754,47 @@ async function regenerate(messageId, { fromUser = false } = {}) {
     if (failed) messagesEl.append(el('div', { class: 'notice', text: `出错了：${failed}` }));
     await refreshChat();
   }
+}
+
+/** 平行分支：保留原回答并生成新变体。 */
+async function branchReply(messageId) {
+  if (state.streaming || !state.chatId) return;
+  const target = $(`.msg.assistant[data-id="${messageId}"]`, messagesEl) ?? $$('.msg.assistant', messagesEl).at(-1);
+  const targetBubble = target?.querySelector('.bubble');
+  setStreaming(true);
+  let failed = null;
+  let text = '';
+  try {
+    await streamRequest(`/api/chats/${encodeURIComponent(state.chatId)}/messages/${messageId}/variant`, {}, (type, ev) => {
+      if (type === 'prompt') renderPromptReport(ev.report);
+      else if (type === 'delta') {
+        text += ev.text;
+        if (targetBubble) targetBubble.textContent = text;
+        target?.classList.add('streaming');
+        scrollToBottom();
+      } else if (type === 'error') failed = ev.message;
+    });
+  } catch (err) {
+    failed = err.name === 'AbortError' ? null : err.message;
+  } finally {
+    state.controller = null;
+    target?.classList.remove('streaming');
+    setStreaming(false);
+    if (failed) say(failed, true);
+    await refreshChat();
+  }
+}
+
+async function selectVariant(messageId, index) {
+  if (state.streaming || !state.chatId) return;
+  try {
+    await api(`/api/chats/${encodeURIComponent(state.chatId)}/messages/${messageId}/variant`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ index }),
+    });
+    await refreshChat();
+  } catch (err) { say(err.message, true); }
 }
 
 /** 续写：把增量接在最后一条助手气泡后面。 */
@@ -869,15 +976,23 @@ async function openPromptInspector() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ content: lastUser?.body ?? inputEl.value ?? '' }),
     });
+    const loreText = (j.lorebookHits ?? []).length
+      ? `命中世界书 ${j.lorebookHits.length} 条：${j.lorebookHits.map((h) => `${h.name}(${(h.matchedKeys ?? []).join(',')})`).join('；')}`
+      : '命中世界书：0 条';
+    const knobText = j.knobs
+      ? `偏好旋钮：正反馈=${j.knobs.positiveBiasLevel} · 防代演=${j.knobs.userImpersonationLevel} · 接力=${j.knobs.contextRelayMode}`
+      : '';
     const lines = [
       `模型：${j.model}（${j.provider}）· 估算 ${j.report.used}/${j.report.budget} tok`,
+      knobText,
+      loreText,
       '',
       '── 分段 ──',
       ...(j.segments ?? []).map((s) => `${s.kept ? '✔' : '✘'} ${s.key}  ${s.tokens} tok\n${s.text ? s.text : '（空）'}\n`),
       '── 最终 messages ──',
       ...j.messages.map((m, i) => `[${i}] ${m.role}（${m.content.length} 字）\n${m.content}`),
-    ];
-    $('#prompt-meta').textContent = `预算 ${j.report.budget} · 估算 ${j.report.used} · 历史 ${j.report.historyKept}/${j.report.historyTotal}`;
+    ].filter((x) => x !== '');
+    $('#prompt-meta').textContent = `预算 ${j.report.budget} · 估算 ${j.report.used} · 历史 ${j.report.historyKept}/${j.report.historyTotal} · ${loreText}`;
     $('#prompt-full').textContent = lines.join('\n\n');
   } catch (err) {
     $('#prompt-full').textContent = `组装失败：${err.message}`;
@@ -1018,8 +1133,15 @@ async function openEditor(cardId) {
   editor.active = 'basic';
   editor.dirty = false;
   editor.draft = {
+    name: payload.name ?? '',
+    worldId: payload.worldId ?? null,
     sections: structuredClone(payload.sections),
     fields: { ...payload.fields },
+    alternateGreetings: [...(payload.alternateGreetings ?? [])],
+    book: {
+      name: payload.book?.name ?? '',
+      entries: structuredClone(payload.book?.entries ?? []),
+    },
     widget: {
       template: payload.widget?.template ?? '',
       stateVars: [...(payload.widget?.state_vars ?? [])],
@@ -1035,8 +1157,10 @@ async function openEditor(cardId) {
 }
 
 function editorNavItems() {
-  const items = [{ key: 'fields', label: '基础字段', hint: '大口袋' }];
+  const items = [{ key: 'fields', label: '基础与预设', hint: '大口袋' }];
   for (const def of editor.payload.defs) items.push({ key: def.key, label: def.label });
+  items.push({ key: 'greetings', label: '开场白', hint: '多开场' });
+  items.push({ key: 'book', label: '世界书', hint: 'lorebook' });
   items.push({ key: 'widget', label: '状态栏', hint: 'widget' });
   return items;
 }
@@ -1054,18 +1178,28 @@ function renderEditor() {
   const pane = $('#editor-pane');
   pane.replaceChildren();
   if (editor.active === 'fields') renderFieldsPane(pane);
+  else if (editor.active === 'greetings') renderGreetingsPane(pane);
+  else if (editor.active === 'book') renderBookPane(pane);
   else if (editor.active === 'widget') renderWidgetPane(pane);
   else renderSectionPane(pane, editor.active);
 
   $('#editor-dirty').hidden = !editor.dirty;
   $('#editor-save').disabled = !editor.dirty;
-  $('#editor-sub').textContent = `${editor.payload.stats.filter((s) => s.filled).length}/12 段已填 · 保存后才进提示词`;
+  $('#editor-sub').textContent = `${editor.payload.stats.filter((s) => s.filled).length}/12 段已填 · ${editor.draft.book.entries.length} 条世界书`;
 }
 
 function editorCount(key) {
   if (key === 'fields') {
     const n = Object.values(editor.draft.fields).join('').length;
     return n ? `${n}字` : '';
+  }
+  if (key === 'greetings') {
+    const n = (editor.draft.fields.first_mes?.trim() ? 1 : 0) + editor.draft.alternateGreetings.length;
+    return n ? `${n}条` : '';
+  }
+  if (key === 'book') {
+    const n = editor.draft.book.entries.length;
+    return n ? `${n}条` : '';
   }
   if (key === 'widget') return editor.draft.widget.template ? '已启用' : '未启用';
   const stat = editor.payload.stats.find((s) => s.key === key);
@@ -1098,20 +1232,238 @@ function renderSectionPane(pane, key) {
 }
 
 function renderFieldsPane(pane) {
+  const nameInput = el('input', { type: 'text', value: editor.draft.name ?? '' });
+  nameInput.addEventListener('input', () => { editor.draft.name = nameInput.value; markDirty(); });
+
+  const worldSel = el('select', {});
+  worldSel.append(el('option', { value: '', text: '（不挂接共享世界观）' }));
+  for (const w of editor.payload.worlds ?? []) {
+    const opt = el('option', { value: w.id, text: `${w.name || '未命名世界'}${w.loreCount ? ` (${w.loreCount}条)` : ''}` });
+    if (w.id === editor.draft.worldId) opt.selected = true;
+    worldSel.append(opt);
+  }
+  worldSel.addEventListener('change', async () => {
+    try {
+      await api(`/api/characters/${encodeURIComponent(editor.id)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ worldId: worldSel.value || null }),
+      });
+      editor.draft.worldId = worldSel.value || null;
+      say(worldSel.value ? '已关联世界观' : '已取消世界观关联');
+    } catch (err) { say(err.message, true); }
+  });
+
+  const presetChips = (editor.payload.presets ?? []).map((p) => el('button', {
+    type: 'button',
+    class: 'chip',
+    text: `套用 ${p.name}`,
+    title: p.summary,
+    onclick: async () => {
+      try {
+        const nextPayload = await api(`/api/characters/${encodeURIComponent(editor.id)}/preset`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ presetId: p.id, overwrite: false }),
+        });
+        await openEditor(editor.id);
+        editor.payload = nextPayload;
+        say(`已把「${p.name}」填入空白段落`);
+      } catch (err) { say(err.message, true); }
+    },
+  }));
+
+  const aiExpandBtn = el('button', {
+    type: 'button',
+    class: 'btn small primary',
+    text: 'AI 构思扩写空白段',
+    onclick: async () => {
+      const concept = prompt('写一句角色设定/剧情核心（直接点确定也会按现有字段扩写）：', editor.draft.fields.description || editor.draft.name || '');
+      if (concept === null) return;
+      try {
+        say('生成中…');
+        await api(`/api/characters/${encodeURIComponent(editor.id)}/wizard`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ concept, name: editor.draft.name, presetId: 'caveduck', useLlm: true }),
+        });
+        await openEditor(editor.id);
+        await loadList();
+        say('已生成并填入 12 段与世界书');
+      } catch (err) { say(err.message, true); }
+    },
+  });
+
+  const newWorldBtn = el('button', {
+    type: 'button',
+    class: 'btn small',
+    text: '+ 新建世界观',
+    onclick: async () => {
+      const wName = prompt('新世界观名称：');
+      if (!wName || !wName.trim()) return;
+      const wDesc = prompt('世界背景简介（可留空）：') ?? '';
+      try {
+        const w = await api('/api/worlds', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name: wName.trim(), description: wDesc.trim() }),
+        });
+        await api(`/api/characters/${encodeURIComponent(editor.id)}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ worldId: w.id }),
+        });
+        await openEditor(editor.id);
+        say(`已创建并关联「${w.name}」`);
+      } catch (err) { say(err.message, true); }
+    },
+  });
+
   const labels = {
     description: '设定（description）',
     personality: '性格（personality）',
     scenario: '当前场景（scenario）',
-    first_mes: '开场白（first_mes）',
+    first_mes: '主开场白（first_mes）',
     mes_example: '示例对话（mes_example）',
   };
   pane.append(
-    el('h3', { text: '基础字段' }),
-    el('p', { class: 'hint', text: '这些是 chara_card_v3 的主字段，SillyTavern 直接读它们。' }),
+    el('h3', { text: '基础字段与写卡工具' }),
+    el('div', { class: 'editor-toolbar' },
+      el('div', { class: 'chips wrap' }, el('span', { class: 'dim tiny', text: '写卡预设（仅填空）：' }), ...presetChips),
+      aiExpandBtn),
+    el('div', { class: 'grid2' },
+      el('label', { class: 'field' }, el('span', { text: '角色名称（name）' }), nameInput),
+      el('label', { class: 'field' }, el('span', { text: '关联共享世界观' }),
+        el('div', { class: 'field-row' }, worldSel, newWorldBtn))),
+    el('p', { class: 'hint', text: '下面是 chara_card_v3 的主字段，SillyTavern 直接读它们；12 段和世界书在左侧栏切页编辑。' }),
     ...Object.entries(labels).map(([k, label]) => textField(
       label, editor.draft.fields[k], k === 'mes_example' ? 6 : 4,
       (v) => { editor.draft.fields[k] = v; markDirty(); },
     )),
+  );
+}
+
+function renderGreetingsPane(pane) {
+  const firstEl = textField(
+    '主开场白（first_mes）',
+    editor.draft.fields.first_mes,
+    5,
+    (v) => { editor.draft.fields.first_mes = v; markDirty(); },
+  );
+
+  const listBox = el('div', { class: 'derive-pane' });
+  const paintAlts = () => {
+    listBox.replaceChildren(...editor.draft.alternateGreetings.map((text, idx) => {
+      const ta = el('textarea', { rows: '3', class: 'mono' });
+      ta.value = text;
+      ta.addEventListener('input', () => { editor.draft.alternateGreetings[idx] = ta.value; markDirty(); });
+      return el('div', { class: 'entry-card' },
+        el('div', { class: 'entry-head' },
+          el('strong', { class: 'small', text: `备选开场白 #${idx + 1}` }),
+          el('button', {
+            type: 'button',
+            class: 'btn tiny danger-ghost',
+            text: '删除',
+            onclick: () => {
+              editor.draft.alternateGreetings.splice(idx, 1);
+              markDirty();
+              paintAlts();
+            },
+          })),
+        ta);
+    }));
+  };
+  paintAlts();
+
+  pane.append(
+    el('h3', { text: '多开场白管理' }),
+    el('p', { class: 'hint', text: '写好主开场白和备选开场白，在角色详情页点「开始对话」前可直接切换不同开局。' }),
+    firstEl,
+    el('div', { class: 'row' },
+      el('h4', { class: 'small', text: `备选开场白（${editor.draft.alternateGreetings.length}）` }),
+      el('button', {
+        type: 'button',
+        class: 'btn small',
+        text: '+ 添加备选开场白',
+        onclick: () => {
+          editor.draft.alternateGreetings.push('');
+          markDirty();
+          paintAlts();
+        },
+      })),
+    listBox,
+  );
+}
+
+function renderBookPane(pane) {
+  const bookName = el('input', { type: 'text', value: editor.draft.book.name ?? '', placeholder: '角色世界书名称（可选）' });
+  bookName.addEventListener('input', () => { editor.draft.book.name = bookName.value; markDirty(); });
+
+  const listBox = el('div', { class: 'derive-pane' });
+  const paintEntries = () => {
+    const entries = editor.draft.book.entries;
+    if (!entries.length) {
+      listBox.replaceChildren(el('p', { class: 'dim small', text: '还没有世界书条目。点下方「+ 新增条目」写设定锚点或附属 NPC 词条。' }));
+      return;
+    }
+    listBox.replaceChildren(...entries.map((e, idx) => {
+      const nameIn = el('input', { type: 'text', value: e.name ?? '', placeholder: '条目名称（例如：洗衣房芸香）' });
+      nameIn.addEventListener('input', () => { e.name = nameIn.value; markDirty(); });
+
+      const keysIn = el('input', { type: 'text', value: Array.isArray(e.keys) ? e.keys.join(', ') : '', placeholder: '关键词，逗号分隔（如：芸香, 洗衣房）' });
+      keysIn.addEventListener('input', () => {
+        e.keys = keysIn.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+        markDirty();
+      });
+
+      const constCb = el('input', { type: 'checkbox' });
+      constCb.checked = !!e.constant;
+      constCb.addEventListener('change', () => { e.constant = constCb.checked; markDirty(); });
+
+      const enCb = el('input', { type: 'checkbox' });
+      enCb.checked = e.enabled !== false;
+      enCb.addEventListener('change', () => { e.enabled = enCb.checked; markDirty(); });
+
+      const contentTa = el('textarea', { rows: '3', class: 'mono', placeholder: '命中关键词后自动注入世界设定的正文…' });
+      contentTa.value = e.content ?? '';
+      contentTa.addEventListener('input', () => { e.content = contentTa.value; markDirty(); });
+
+      return el('div', { class: 'entry-card' },
+        el('div', { class: 'entry-head' },
+          el('span', { class: 'small', text: `条目 #${idx + 1}` }),
+          el('div', { class: 'row' },
+            el('label', { class: 'field check' }, constCb, el('span', { text: '常驻 (Always)' })),
+            el('label', { class: 'field check' }, enCb, el('span', { text: '启用' })),
+            el('button', {
+              type: 'button',
+              class: 'btn tiny danger-ghost',
+              text: '删除',
+              onclick: () => { entries.splice(idx, 1); markDirty(); paintEntries(); },
+            }))),
+        el('div', { class: 'grid2' },
+          el('label', { class: 'field' }, el('span', { text: '名称' }), nameIn),
+          el('label', { class: 'field' }, el('span', { text: '触发关键词' }), keysIn)),
+        el('label', { class: 'field' }, el('span', { text: '内容' }), contentTa));
+    }));
+  };
+  paintEntries();
+
+  pane.append(
+    el('h3', { text: '世界书（Character Book / User Notes）' }),
+    el('p', { class: 'hint', text: '最近 4 轮对话或本轮输入命中触发关键词时自动注入提示词；勾选「常驻」则每轮固定注入。' }),
+    el('label', { class: 'field' }, el('span', { text: '世界书标题' }), bookName),
+    el('div', { class: 'row' },
+      el('button', {
+        type: 'button',
+        class: 'btn small',
+        text: '+ 新增词条',
+        onclick: () => {
+          editor.draft.book.entries.push({ name: '', keys: [], content: '', constant: false, enabled: true });
+          markDirty();
+          paintEntries();
+        },
+      })),
+    listBox,
   );
 }
 
@@ -1161,8 +1513,24 @@ function renderWidgetPane(pane) {
   labels.addEventListener('input', preview);
   preview();
 
+  const quickWidgetBtn = el('button', {
+    type: 'button',
+    class: 'btn small',
+    text: '填入默认状态栏模板（TIME/DATE/AFF_A/MEMO）',
+    onclick: () => {
+      if (w.template?.trim() && !confirm('覆盖当前未保存的状态栏草稿吗？')) return;
+      w.template = '<div class="status-card">\n  <div><strong>{{txt_time}}</strong> {{DATE}} {{TIME}}</div>\n  <div><strong>{{txt_aff}}</strong> {{AFF_A}}</div>\n  <div><strong>{{txt_memo}}</strong> {{MEMO}}</div>\n</div>';
+      w.stateVars = ['DATE', 'TIME', 'AFF_A', 'MEMO'];
+      w.labels = { txt_time: '时刻', txt_aff: '好感', txt_memo: '心迹' };
+      w.varDoc = { DATE: '日期', TIME: 'HH:MM 只进不退', AFF_A: '0-100好感整数', MEMO: '心理备忘' };
+      markDirty();
+      renderEditor();
+    },
+  });
+
   pane.append(
     el('h3', { text: '状态栏' }),
+    el('div', { class: 'row' }, quickWidgetBtn),
     el('p', { class: 'hint', text: '模板是作者 HTML，模型只填变量；{{txt_*}} 用下面的文案，{{VAR}} 用模型给的值。留空模板即关闭状态栏。' }),
     el('label', { class: 'field' }, el('span', { text: '模板（HTML）' }), template),
     el('label', { class: 'field' }, el('span', { text: '字段表（一行一个，模型可填）' }), vars),
@@ -1179,7 +1547,24 @@ async function saveEditor() {
     if (editor.active === 'fields') {
       editor.payload = await api(`/api/characters/${id}/fields`, {
         method: 'PATCH', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ fields: editor.draft.fields }),
+        body: JSON.stringify({ fields: { ...editor.draft.fields, name: editor.draft.name } }),
+      });
+      await loadList();
+    } else if (editor.active === 'greetings') {
+      editor.payload = await api(`/api/characters/${id}/greetings`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          first_mes: editor.draft.fields.first_mes,
+          alternate_greetings: editor.draft.alternateGreetings,
+        }),
+      });
+    } else if (editor.active === 'book') {
+      editor.payload = await api(`/api/characters/${id}/book`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: editor.draft.book.name,
+          entries: editor.draft.book.entries,
+        }),
       });
     } else if (editor.active === 'widget') {
       editor.payload = await api(`/api/characters/${id}/widget`, {
@@ -1430,9 +1815,145 @@ async function saveSettings() {
   } catch (err) { say(err.message, true); }
 }
 
+// ---------------------------------------------------------------- 提卡 / 建卡向导 & 会话旋钮
+function switchDeriveTab(tab) {
+  const isDerive = tab === 'derive';
+  $('#tab-derive').setAttribute('aria-pressed', isDerive ? 'true' : 'false');
+  $('#tab-wizard').setAttribute('aria-pressed', isDerive ? 'false' : 'true');
+  $('#pane-derive').hidden = !isDerive;
+  $('#pane-wizard').hidden = isDerive;
+}
+
+function openDeriveDialog(tab = 'derive') {
+  switchDeriveTab(tab);
+  $('#derive-preview').hidden = true;
+  $('#derive-status').textContent = '';
+  $('#derive-dialog').showModal();
+}
+
+async function runDerive({ save = false } = {}) {
+  const text = $('#derive-text').value;
+  if (!text.trim()) { say('先粘贴或选一个记录/JSON文件', true); return; }
+  const btn = save ? $('#derive-save-btn') : $('#derive-preview-btn');
+  btn.disabled = true;
+  try {
+    const out = await api('/api/characters/derive', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        name: $('#derive-name').value.trim(),
+        format: $('#derive-format').value,
+        presetId: $('#derive-preset').value || undefined,
+        useLlm: $('#derive-llm').checked ? 'auto' : 'never',
+        save,
+      }),
+    });
+    if (save && out.character) {
+      $('#derive-dialog').close();
+      await loadList();
+      say(`已提卡入库：${out.character.name}`);
+      location.hash = `#/edit/${encodeURIComponent(out.character.id)}`;
+      return;
+    }
+    const filled = (out.stats ?? []).filter((s) => s.filled).length;
+    const prev = $('#derive-preview');
+    prev.hidden = false;
+    prev.textContent = [
+      `识别格式：${out.sourceFormat} · 角色名：${out.card?.data?.name ?? '未命名'}`,
+      `12段已填：${filled}/12 · 世界书：${out.loreCount} 条 · 对话轮：${out.transcriptCount} · 状态轨迹：${out.stateTrajectory?.length ?? 0}`,
+      out.usedLlm ? '已调用当前模型补全归纳。' : '使用本地结构化直抽解析。',
+      ...(out.warnings?.length ? [`提示：${out.warnings.join('；')}`] : []),
+      '',
+      out.fields?.description ? `描述摘要：${out.fields.description.slice(0, 240)}` : '',
+    ].filter(Boolean).join('\n');
+    $('#derive-status').textContent = `解析完成（${out.sourceFormat}）`;
+  } catch (err) {
+    say(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function runWizard({ useLlm = false } = {}) {
+  const name = $('#wiz-name').value.trim();
+  const concept = $('#wiz-concept').value.trim();
+  const presetId = $('#wiz-preset').value;
+  if (useLlm && !concept && !name) { say('写一句角色名字或构思', true); return; }
+  const btn = useLlm ? $('#wiz-ai-btn') : $('#wiz-blank-btn');
+  btn.disabled = true;
+  try {
+    const out = await api('/api/characters/wizard', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, concept, presetId, useLlm, save: true }),
+    });
+    $('#derive-dialog').close();
+    await loadList();
+    say(`已建卡：${out.character?.name ?? '未命名'}`);
+    if (out.warnings?.length) setTimeout(() => say(out.warnings[0], true), 500);
+    if (out.character) location.hash = `#/edit/${encodeURIComponent(out.character.id)}`;
+  } catch (err) {
+    say(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function openPrefsDialog() {
+  if (!state.chatId || !state.chat) return;
+  const k = state.chat.knobs ?? {};
+  $('#pref-positive-bias').value = k.positiveBiasLevel ?? 'default';
+  $('#pref-impersonation').value = k.userImpersonationLevel ?? 'moderate';
+  $('#pref-context-relay').value = k.contextRelayMode ?? 'off';
+  $('#prefs-world').textContent = state.chat.world
+    ? `当前关联共享世界观：${state.chat.world.name}（${state.chat.world.loreCount} 条世界书会自动按关键词激活）`
+    : '当前角色未绑定共享世界观；仅角色自带 world/character_book 会参与关键词激活。';
+  $('#prefs-dialog').showModal();
+}
+
+async function savePrefs() {
+  if (!state.chatId) return;
+  try {
+    const updated = await api(`/api/chats/${encodeURIComponent(state.chatId)}/settings`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        positiveBiasLevel: $('#pref-positive-bias').value,
+        userImpersonationLevel: $('#pref-impersonation').value,
+        contextRelayMode: $('#pref-context-relay').value,
+      }),
+    });
+    state.chat = updated;
+    $('#prefs-dialog').close();
+    say('会话偏好已更新');
+  } catch (err) { say(err.message, true); }
+}
+
 // ---------------------------------------------------------------- 事件
 $('#import-btn').addEventListener('click', () => fileInput.click());
 $('#empty-import')?.addEventListener('click', () => fileInput.click());
+$('#open-derive')?.addEventListener('click', () => openDeriveDialog('derive'));
+$('#empty-derive')?.addEventListener('click', () => openDeriveDialog('wizard'));
+$('#derive-close')?.addEventListener('click', () => $('#derive-dialog').close());
+$('#tab-derive')?.addEventListener('click', () => switchDeriveTab('derive'));
+$('#tab-wizard')?.addEventListener('click', () => switchDeriveTab('wizard'));
+$('#derive-pick-file')?.addEventListener('click', () => $('#derive-file').click());
+$('#derive-file')?.addEventListener('change', async (e) => {
+  const f = e.target.files?.[0];
+  if (!f) return;
+  $('#derive-text').value = await f.text();
+  if (!$('#derive-name').value.trim()) $('#derive-name').value = f.name.replace(/\.[^.]+$/, '');
+  e.target.value = '';
+});
+$('#derive-preview-btn')?.addEventListener('click', () => runDerive({ save: false }));
+$('#derive-save-btn')?.addEventListener('click', () => runDerive({ save: true }));
+$('#wiz-blank-btn')?.addEventListener('click', () => runWizard({ useLlm: false }));
+$('#wiz-ai-btn')?.addEventListener('click', () => runWizard({ useLlm: true }));
+$('#open-prefs')?.addEventListener('click', openPrefsDialog);
+$('#prefs-close')?.addEventListener('click', () => $('#prefs-dialog').close());
+$('#prefs-cancel')?.addEventListener('click', () => $('#prefs-dialog').close());
+$('#prefs-save')?.addEventListener('click', savePrefs);
 fileInput.addEventListener('change', () => { importFiles(fileInput.files); fileInput.value = ''; });
 $('#back').addEventListener('click', () => { location.hash = '#/'; });
 $('#send').addEventListener('click', send);
@@ -1542,6 +2063,7 @@ async function route() {
     await showHome();
   }
   clearHeroNames();
+  state.hasRouted = true;
 }
 
 window.addEventListener('hashchange', () => { route().catch((err) => say(err.message, true)); });

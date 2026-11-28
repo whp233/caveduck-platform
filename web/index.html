@@ -30,10 +30,13 @@
       <nav id="rail-list" class="rail-list" aria-label="角色列表"></nav>
 
       <div class="rail-foot">
-        <button id="import-btn" class="btn block" type="button">
-          <svg viewBox="0 0 20 20" aria-hidden="true" class="i"><path d="M10 4v12M4 10h12" /></svg>
-          导入角色卡
-        </button>
+        <div class="rail-foot-btns">
+          <button id="import-btn" class="btn block" type="button">
+            <svg viewBox="0 0 20 20" aria-hidden="true" class="i"><path d="M10 4v12M4 10h12" /></svg>
+            导入卡
+          </button>
+          <button id="open-derive" class="btn block" type="button" title="从聊天记录提取，或用模板/AI快速建卡">提卡 / 新建</button>
+        </div>
         <div class="rail-foot-row">
           <button id="open-settings" class="btn ghost small" type="button">模型</button>
           <span class="rail-dot" aria-hidden="true"></span>
@@ -75,8 +78,11 @@
         <div id="empty" class="empty" hidden>
           <div class="empty-drop">
             <p class="empty-title">把角色卡拖到这里</p>
-            <p class="dim">PNG 角色卡、.charx 卡包、card.json 都认。<br>V2 / V3 会自动升级到 V3。</p>
-            <button class="btn" type="button" id="empty-import">选文件…</button>
+            <p class="dim">PNG 角色卡、.charx 卡包、card.json 都认。<br>也可以从其它平台的聊天记录 / 灵感一句话自动生成卡。</p>
+            <div class="row">
+              <button class="btn" type="button" id="empty-import">选卡文件…</button>
+              <button class="btn primary" type="button" id="empty-derive">从记录提卡 / 向导新建</button>
+            </div>
           </div>
           <p class="dim tiny">数据在 <code>data/platform.db</code>，立绘在 <code>data/assets/</code>。</p>
         </div>
@@ -93,6 +99,7 @@
             <h1 id="card-name" class="display">…</h1>
             <div id="card-tags" class="chips"></div>
             <p id="card-excerpt" class="lede"></p>
+            <div id="card-greetings" class="greeting-picker" hidden></div>
             <div id="card-actions" class="hero-actions"></div>
           </div>
         </header>
@@ -127,6 +134,7 @@
             <p id="chat-meta" class="dim tiny"></p>
           </div>
           <div class="chat-actions">
+            <button id="open-prefs" class="btn ghost small" type="button">偏好</button>
             <button id="open-memory" class="btn ghost small" type="button">记忆</button>
             <button id="new-chat" class="btn ghost small" type="button">新会话</button>
             <button id="open-settings-chat" class="btn ghost small" type="button">模型</button>
@@ -320,6 +328,155 @@
       </header>
       <p id="prompt-meta" class="dim small"></p>
       <pre id="prompt-full" class="prompt-full"></pre>
+    </div>
+  </dialog>
+
+  <!-- ══════════════════════════════ 提卡 / 建卡向导 ══════════════════════════════ -->
+  <dialog id="derive-dialog" closedby="any" aria-labelledby="derive-title" class="sheet">
+    <div class="sheet-body">
+      <header class="sheet-head">
+        <div>
+          <p class="eyebrow">入库</p>
+          <h2 id="derive-title">提卡 / 向导新建</h2>
+        </div>
+        <button class="icon-btn" type="button" id="derive-close" aria-label="关闭">×</button>
+      </header>
+
+      <div class="chips" role="tablist">
+        <button id="tab-derive" class="chip" type="button" aria-pressed="true">从聊天记录 / 导出提卡</button>
+        <button id="tab-wizard" class="chip" type="button" aria-pressed="false">模板 / AI 一句话建卡</button>
+      </div>
+
+      <div id="pane-derive" class="derive-pane">
+        <div class="grid2">
+          <label class="field">
+            <span>角色名（留空自动识别）</span>
+            <input id="derive-name" placeholder="例如：桃枝儿">
+          </label>
+          <label class="field">
+            <span>来源格式</span>
+            <select id="derive-format">
+              <option value="auto">自动识别（Caveduck / Eden / ST / DZMM / 文本）</option>
+              <option value="caveduck-debug">Caveduck debug / session JSON</option>
+              <option value="sillytavern-jsonl">SillyTavern .jsonl 记录</option>
+              <option value="eden-chat">Eden Chat JSON</option>
+              <option value="dzmm-doc">DZMM 分层设定文本</option>
+              <option value="raw-text">普通对话文本</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="field">
+          <span>粘贴导出 JSON / .jsonl / 聊天记录 / 设定文本，或选择文件</span>
+          <div class="row">
+            <input id="derive-file" type="file" accept=".json,.jsonl,.txt,.log" hidden>
+            <button id="derive-pick-file" class="btn small" type="button">选文件填入…</button>
+            <label class="field check">
+              <input type="checkbox" id="derive-llm" checked>
+              <span>对话记录不足时调模型自动归纳</span>
+            </label>
+          </div>
+          <textarea id="derive-text" rows="7" class="mono" placeholder="把 Caveduck /api/chat/debug 返回的 JSON、SillyTavern .jsonl、DZMM 分层文档或普通对话记录贴在这里…"></textarea>
+        </label>
+
+        <div class="grid2">
+          <label class="field">
+            <span>补齐预设骨架</span>
+            <select id="derive-preset">
+              <option value="">不叠加额外预设</option>
+              <option value="caveduck">Caveduck 互动剧本 + 状态栏</option>
+              <option value="dzmm">DZMM 分层设定风</option>
+              <option value="sillytavern">SillyTavern 标准叙事</option>
+            </select>
+          </label>
+        </div>
+
+        <div id="derive-preview" class="mem-summary" hidden></div>
+
+        <div class="sheet-foot">
+          <span class="dim tiny" id="derive-status"></span>
+          <div class="row">
+            <button id="derive-preview-btn" class="btn" type="button">解析预览</button>
+            <button id="derive-save-btn" class="btn primary" type="button">保存到卡库并编辑</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="pane-wizard" class="derive-pane" hidden>
+        <div class="grid2">
+          <label class="field">
+            <span>角色名字</span>
+            <input id="wiz-name" placeholder="例如：林雾">
+          </label>
+          <label class="field">
+            <span>写作预设风格</span>
+            <select id="wiz-preset">
+              <option value="caveduck">Caveduck 互动剧本 + 状态栏</option>
+              <option value="dzmm">DZMM 分层设定风（含附属 NPC 槽位）</option>
+              <option value="sillytavern">SillyTavern 标准叙事卡</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="field">
+          <span>一句话灵感 / 核心矛盾 / 场景氛围</span>
+          <textarea id="wiz-concept" rows="4" placeholder="例如：雨夜古董店店主，嘴上不饶人却偷偷留着玩家十年前寄来的挂号信，表面冷淡实则时刻注意你的动向…"></textarea>
+        </label>
+
+        <div class="sheet-foot">
+          <span class="dim tiny">AI 生成将调用当前设置的模型（--fake 可离线试用）</span>
+          <div class="row">
+            <button id="wiz-blank-btn" class="btn" type="button">套模板建空白卡</button>
+            <button id="wiz-ai-btn" class="btn primary" type="button">AI 一句话成卡</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ══════════════════════════════ 会话偏好（三旋钮） ══════════════════════════════ -->
+  <dialog id="prefs-dialog" closedby="any" aria-labelledby="prefs-title" class="sheet narrow">
+    <div class="sheet-body">
+      <header class="sheet-head">
+        <div>
+          <p class="eyebrow">提示词旋钮</p>
+          <h2 id="prefs-title">会话偏好</h2>
+        </div>
+        <button class="icon-btn" type="button" id="prefs-close" aria-label="关闭">×</button>
+      </header>
+      <p id="prefs-world" class="hint"></p>
+      <div class="prefs-grid">
+        <label class="field">
+          <span>正反馈倾向（Positive Bias）</span>
+          <select id="pref-positive-bias">
+            <option value="default">自然冲突（默认）—— 按人设真实反应，允许拒绝与冷淡</option>
+            <option value="medium">柔和倾听（medium）—— 适度软化对抗，更留心意图</option>
+            <option value="high">积极迎合（high）—— 优先朝信任与配合推进</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>防抢话 / 代演控制（User Impersonation）</span>
+          <select id="pref-impersonation">
+            <option value="limited">严禁代演（limited）—— 绝不替「你」说话、决定或写动作</option>
+            <option value="moderate">适度衔接（moderate·默认）—— 不改变玩家意图</option>
+            <option value="allowed">允许代写过渡（allowed）—— 叙事连贯时可轻量补写</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>上下文接力（Context Relay）</span>
+          <select id="pref-context-relay">
+            <option value="off">关闭（off·默认）</option>
+            <option value="auto">自动接力（auto）—— 末尾锚定上轮位置/物品/状态防跳戏</option>
+          </select>
+        </label>
+      </div>
+      <div class="sheet-foot">
+        <span class="dim tiny">只保存在当前会话，立即影响下一轮提示词</span>
+        <div class="row">
+          <button id="prefs-cancel" class="btn" type="button">取消</button>
+          <button id="prefs-save" class="btn primary" type="button">保存偏好</button>
+        </div>
+      </div>
     </div>
   </dialog>
 

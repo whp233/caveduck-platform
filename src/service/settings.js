@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { PROVIDERS } from '../providers/index.js';
+import { DEFAULT_KNOBS, normalizeKnobs } from '../core/knobs.js';
 
 export const DEFAULT_SETTINGS = {
   provider: 'openai',
@@ -36,6 +37,8 @@ export const DEFAULT_SETTINGS = {
   memoryThreshold: 24,      // 未压缩条数达到该值自动压缩
   memoryKeepRecent: 8,      // 最近多少条保留原文
   summaryMaxChars: 600,     // 摘要长度上限
+  // 会话三旋钮（M8，对齐 Caveduck）
+  ...DEFAULT_KNOBS,
 };
 
 const ENV_KEYS = {
@@ -110,7 +113,7 @@ export function hasHeaderAuth(headers = {}) {
 }
 
 // ---- 读写 -----------------------------------------------------------------
-function coerce(patch = {}) {
+export function normalizeSettingsPatch(patch = {}) {
   const out = {};
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return out;
   if (patch.provider !== undefined) {
@@ -134,6 +137,7 @@ function coerce(patch = {}) {
   if (patch.memoryThreshold !== undefined) out.memoryThreshold = Math.round(clamp(Number(patch.memoryThreshold) || 0, 6, 500));
   if (patch.memoryKeepRecent !== undefined) out.memoryKeepRecent = Math.round(clamp(Number(patch.memoryKeepRecent) || 0, 2, 40));
   if (patch.summaryMaxChars !== undefined) out.summaryMaxChars = Math.round(clamp(Number(patch.summaryMaxChars) || 0, 200, 2000));
+  Object.assign(out, normalizeKnobs(patch, { onError: (msg) => { throw new SettingsError(msg); } }));
   return out;
 }
 
@@ -167,7 +171,7 @@ export function loadSettings({ dataDir, demo = false } = {}) {
   try {
     raw = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch { /* 没配过 / 坏文件都按「没写过」处理 */ }
-  const stored = coerce(raw);
+  const stored = normalizeSettingsPatch(raw);
   const explicit = new Set(Object.keys(stored));
 
   const sources = {};
@@ -197,7 +201,7 @@ export function saveSettings({ dataDir, demo = false }, patch = {}) {
   // 注意：基底**不带** demo 层。演示模式只影响「读」，一旦把 fake 写进文件，
   // 下次正常启动就永远走假模型，而且界面上看不出是演示模式留下的。
   const cur = loadSettings({ dataDir, demo: false });
-  const coerced = coerce(patch);
+  const coerced = normalizeSettingsPatch(patch);
   const next = { ...cur, ...coerced };
   const sources = { ...settingSources(cur) };
   const explicit = settingExplicit(cur);
@@ -229,7 +233,7 @@ export function saveSettings({ dataDir, demo = false }, patch = {}) {
  * 这条曾经把「填了 key 还在走假模型」的 bug 从设置页搬到了真正发请求的那条路上。
  */
 export function mergeSettings(base, overrides = {}) {
-  const coerced = coerce(overrides);
+  const coerced = normalizeSettingsPatch(overrides);
   const out = { ...base, ...coerced };
   const sources = { ...settingSources(base) };
   const explicit = settingExplicit(base);
