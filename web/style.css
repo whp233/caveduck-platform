@@ -1297,3 +1297,75 @@ body.dragging::after {
   padding-top: 6px;
   border-top: 1px solid var(--line);
 }
+/* M15 扩展样式（延续 OKLCH 纸墨 + 单一黄铜强调 + 细线分层原则） */
+.chats-filter-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.chats-filter-bar input[type="search"] { flex: 1; min-width: 180px; }
+.chats-filter-bar select { width: auto; }
+
+.group-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 8px 14px; border-bottom: 1px solid var(--line);
+  background: color-mix(in oklch, var(--surface) 72%, var(--bg));
+}
+.group-bar select { width: auto; font-size: var(--fs-xs); padding: 4px 8px; }
+.group-member-chip { display: inline-flex; align-items: center; gap: 5px; }
+.group-member-chip[data-muted="1"] { opacity: 0.45; text-decoration: line-through; }
+.group-member-mute { font-size: 11px; padding: 0 4px; color: var(--ink-3); }
+.group-member-mute:hover { color: var(--brass); }
+
+.chat-sprite-badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 2px 8px 2px 2px; border: 1px solid var(--line); border-radius: var(--r-pill);
+  background: var(--surface);
+}
+.chat-sprite-badge img { width: 28px; height: 28px; object-fit: cover; border-radius: 50%; }
+
+.quick-replies-bar, .choice-deck-bar {
+  display: flex; flex-wrap: wrap; gap: 6px; padding: 0 2px 6px;
+}
+.choice-deck-bar { padding-bottom: 8px; }
+.attach-strip {
+  display: flex; flex-wrap: wrap; gap: 8px; padding: 6px 2px;
+}
+.attach-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 3px 8px; border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--surface); font-size: var(--fs-xs);
+}
+.attach-chip img { width: 28px; height: 28px; object-fit: cover; border-radius: 4px; }
+
+.msg-attachments { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
+.msg-attachments img {
+  max-width: 240px; max-height: 200px; border-radius: var(--r-sm);
+  border: 1px solid var(--line); object-fit: cover;
+}
+.msg-generated { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.msg-generated img { max-width: 320px; border-radius: var(--r-sm); border: 1px solid var(--line); }
+.msg-translation {
+  margin-top: 8px; padding: 8px 10px;
+  border-left: 2px solid var(--brass);
+  background: color-mix(in oklch, var(--surface-2) 60%, transparent);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  font-size: var(--fs-sm); color: var(--ink-2); white-space: pre-wrap;
+}
+.msg-extra-details {
+  margin-top: 6px; font-size: var(--fs-xs); color: var(--ink-3);
+}
+.msg-extra-details summary { cursor: pointer; }
+.msg-extra-details pre {
+  margin: 4px 0 0; padding: 6px 8px; border-radius: var(--r-sm);
+  background: var(--surface-2); white-space: pre-wrap; max-height: 160px; overflow: auto;
+}
+
+.expr-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-top: 10px; }
+.expr-card {
+  border: 1px solid var(--line); border-radius: var(--r-sm); padding: 8px;
+  background: var(--surface); display: flex; flex-direction: column; gap: 6px; align-items: center;
+}
+.expr-card img { width: 100%; height: 110px; object-fit: cover; border-radius: 6px; }
+.mem-item.flex {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+}
+.mem-item.flex > :first-child { flex: 1; min-width: 0; white-space: normal; word-break: break-word; }
+.mem-item.flex > .row,
+.mem-item.flex > button { flex-shrink: 0; }

@@ -7,6 +7,7 @@
 //
 // 纯函数，不碰库；既能在拼装每轮提示词时计算命中条目，也能在编辑器里直接规范化保存。
 import { isPlainObject } from './json.js';
+import { evaluateCondition } from './conditionExpr.js';
 
 export const LOREBOOK_DEFAULTS = {
   scanDepth: 4,
@@ -103,6 +104,8 @@ export function matchLorebook({
   world = null,
   input = '',
   history = [],
+  state = {},
+  vars = {},
   scanDepth = LOREBOOK_DEFAULTS.scanDepth,
   maxEntries = LOREBOOK_DEFAULTS.maxEntries,
   maxChars = LOREBOOK_DEFAULTS.maxChars,
@@ -116,9 +119,11 @@ export function matchLorebook({
     .filter(Boolean);
   const corpus = [...recent, String(input ?? '')].filter(Boolean).join('\n');
   const corpusLower = corpus.toLowerCase();
+  const condScope = { state: state ?? {}, vars: vars ?? {}, ...(state ?? {}), ...(vars ?? {}) };
 
   const matched = [];
   for (const e of entries) {
+    if (e.condition && !evaluateCondition(e.condition, condScope, { fallback: true })) continue;
     if (e.constant) {
       matched.push({ ...e, matchedKeys: ['*always'] });
       continue;

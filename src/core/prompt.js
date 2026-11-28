@@ -10,6 +10,8 @@ import { cardName } from './card.js';
 import { renderSectionsBlock } from './sections.js';
 import { applyMacros } from './macros.js';
 import { applyRegexRules } from './regex.js';
+import { renderDirectorBlock } from './director.js';
+import { renderGroupRosterBlock } from './group.js';
 
 /** 拼装顺序（也是检查器里的展示顺序）。 */
 export const SEGMENT_ORDER = [
@@ -26,6 +28,7 @@ export const PRIORITY = {
   // 召回的旧剧情比「历史窗口里最旧的那几条」更值钱：先保证它，再让 history 从新往旧拿。
   retrieval: 82,
   history: 80,
+  director: 72,
   persona: 70,
   memory: 65,
   world: 60,
@@ -124,13 +127,19 @@ export function renderRetrievalBlock(snippets = []) {
   return lines.length ? block('相关回忆', lines.join('\n')) : '';
 }
 
-function normalizeHistory(history = []) {
+function normalizeHistory(history = [], { showSpeaker = false } = {}) {
   const out = [];
   for (const m of history) {
     const role = m?.role === 'assistant' ? 'assistant' : m?.role === 'user' ? 'user' : null;
-    const content = String(m?.content ?? m?.body ?? '').trim();
-    if (!role || !content) continue;
-    out.push({ role, content });
+    const rawContent = String(m?.content ?? m?.body ?? '').trim();
+    if (!role || !rawContent) continue;
+    const speaker = showSpeaker && role === 'assistant' && m?.speakerName ? `[${m.speakerName}] ` : '';
+    const content = `${speaker}${rawContent}`;
+    out.push({
+      role,
+      content,
+      ...(Array.isArray(m?.attachments) && m.attachments.length ? { attachments: m.attachments } : {}),
+    });
   }
   return out;
 }
@@ -243,31 +252,46 @@ export function buildPrompt(ctx = {}, opts = {}) {
 
   const tailLore = lorebookPosition === 'after_history';
   const tailRetrieval = cacheFriendly;
-  const order = cacheFriendly
+  const directorRaw = ctx.directorPlan ? renderDirectorBlock(ctx.directorPlan) : String(ctx.directorText ?? '').trim();
+  const directorText = transform && directorRaw ? tf(directorRaw, 'all') : directorRaw;
+  const hasDirector = !!directorText;
+  let order = cacheFriendly
     ? ['system_base', 'writing_rules', 'world', 'character', 'persona', 'memory', 'history', 'lorebook', 'retrieval', 'post_history', 'input']
     : (tailLore
       ? ['system_base', 'writing_rules', 'world', 'character', 'persona', 'memory', 'retrieval', 'history', 'lorebook', 'post_history', 'input']
       : SEGMENT_ORDER);
+  if (hasDirector) {
+    const idx = order.indexOf('post_history');
+    order = [...order.slice(0, idx), 'director', ...order.slice(idx)];
+  }
 
   const segments = new Map();
-  segments.set('system_base', { ...seg(opts.systemBase ?? ctx.systemBase ?? SYSTEM_BASE, 'system_base'), required: true });
-  segments.set('writing_rules', seg(transform ? tf(ctx.writingRules ?? DEFAULT_RULES) : (ctx.writingRules ?? DEFAULT_RULES), 'writing_rules'));
+  const resolvedSystemBase = opts.systemBase ?? ctx.systemBase ?? SYSTEM_BASE;
+  const resolvedWritingRules = opts.writingRules ?? ctx.writingRules ?? DEFAULT_RULES;
+  segments.set('system_base', { ...seg(transform ? tf(resolvedSystemBase, 'all') : resolvedSystemBase, 'system_base'), required: true });
+  segments.set('writing_rules', seg(transform ? tf(resolvedWritingRules, 'all') : resolvedWritingRules, 'writing_rules'));
   segments.set('world', seg(renderWorldBlock(world, tailLore ? [] : lorebookHits), 'world'));
-  segments.set('character', seg(card ? renderCardBlock(card) : '', 'character'));
+  const groupRoster = ctx.group ? renderGroupRosterBlock(ctx.group) : '';
+  const charBlock = [card ? renderCardBlock(card) : '', groupRoster ? (transform ? tf(groupRoster, 'all') : groupRoster) : '']
+    .filter(Boolean).join('\n\n');
+  segments.set('character', seg(charBlock, 'character'));
   segments.set('persona', seg(renderPersonaBlock(persona), 'persona'));
   segments.set('memory', seg(renderMemoryBlock(memory), 'memory'));
   segments.set('retrieval', seg(renderRetrievalBlock(retrieval), 'retrieval'));
+  segments.set('director', seg(directorText, 'director'));
   if (tailLore) segments.set('lorebook', seg(renderLorebookBlock(lorebookHits), 'lorebook'));
   const stateProtocolRaw = ctx.stateProtocol ?? opts.stateProtocol ?? '';
   const postHistoryInstructions = String(card?.data?.post_history_instructions ?? card?.post_history_instructions ?? '').trim();
+  const presetPostHistory = String(opts.postHistoryAppend ?? ctx.postHistoryAppend ?? '').trim();
   const postHistoryText = [
     transform ? tf(stateProtocolRaw) : stateProtocolRaw,
     postHistoryInstructions,
+    presetPostHistory ? (transform ? tf(presetPostHistory, 'all') : presetPostHistory) : '',
   ].filter(Boolean).join('\n\n');
   segments.set('post_history', { ...seg(postHistoryText, 'post_history'), required: true });
   segments.set('input', { ...seg(finalInput, 'input'), required: true });
 
-  const historyAll = normalizeHistory(ctx.history).map((m) => (
+  const historyAll = normalizeHistory(ctx.history, { showSpeaker: !!ctx.group }).map((m) => (
     transform ? { ...m, content: tf(m.content, m.role === 'user' ? 'user' : 'char') } : m
   ));
   const historySeg = {
@@ -295,6 +319,7 @@ export function buildPrompt(ctx = {}, opts = {}) {
   }
 
   const optionalKeys = ['character', 'history', 'persona', 'memory', 'world', 'retrieval', 'writing_rules'];
+  if (hasDirector) optionalKeys.push('director');
   if (tailLore) optionalKeys.push('lorebook');
   const optional = optionalKeys.sort((a, b) => (PRIORITY[b] ?? 62) - (PRIORITY[a] ?? 62));
 
@@ -332,10 +357,12 @@ export function buildPrompt(ctx = {}, opts = {}) {
   // ---- 按固定顺序拼装 -----------------------------------------------------
   const systemParts = [];
   const reportSegs = [];
-  const isTailKey = (k) => k === 'history' || k === 'post_history' || k === 'input' || k === 'lorebook' || (tailRetrieval && k === 'retrieval');
+  const isTailKey = (k) => k === 'history' || k === 'post_history' || k === 'input' || k === 'lorebook'
+    || (tailRetrieval && k === 'retrieval') || (cacheFriendly && k === 'director');
   for (const key of order) {
     const s = segments.get(key);
-    const cacheZone = (key === 'lorebook' || (tailRetrieval && key === 'retrieval') || key === 'post_history' || key === 'input')
+    if (key === 'director' && !s.text) continue;
+    const cacheZone = (key === 'lorebook' || key === 'director' || (tailRetrieval && key === 'retrieval') || key === 'post_history' || key === 'input')
       ? 'dynamic'
       : 'static';
     if (isTailKey(key)) {
@@ -347,7 +374,7 @@ export function buildPrompt(ctx = {}, opts = {}) {
           ? (s.picked ?? []).reduce((n, m) => n + estimateMessage(m), 0)
           : s.tokens,
         kept: kept.has(key),
-        reason: (key === 'history' || key === 'lorebook' || key === 'retrieval') ? (reasons.get(key) ?? 'empty') : 'required',
+        reason: (key === 'history' || key === 'lorebook' || key === 'retrieval' || key === 'director') ? (reasons.get(key) ?? 'empty') : 'required',
         ...(opts.withText ? { text: key === 'history' ? '' : s.text } : {}),
       });
       continue;
@@ -367,8 +394,16 @@ export function buildPrompt(ctx = {}, opts = {}) {
   const system = systemParts.join('\n\n');
   const lorebookTail = tailLore && kept.has('lorebook') ? segments.get('lorebook').text : '';
   const retrievalTail = tailRetrieval && kept.has('retrieval') ? segments.get('retrieval').text : '';
+  const directorTail = cacheFriendly && kept.has('director') ? segments.get('director').text : '';
   const postHistory = kept.has('post_history') ? segments.get('post_history').text : '';
   const history = kept.has('history') ? historySeg.picked : [];
+
+  const inputAttachments = Array.isArray(ctx.inputAttachments) && ctx.inputAttachments.length ? ctx.inputAttachments : null;
+  const finalUserMsg = (content) => ({
+    role: 'user',
+    content,
+    ...(inputAttachments ? { attachments: inputAttachments } : {}),
+  });
 
   const messages = [];
   if (system) messages.push({ role: 'system', content: system });
@@ -377,21 +412,23 @@ export function buildPrompt(ctx = {}, opts = {}) {
     messages.push(...history.slice(0, -1));
     if (lorebookTail) messages.push({ role: 'system', content: lorebookTail });
     if (retrievalTail) messages.push({ role: 'system', content: retrievalTail });
+    if (directorTail) messages.push({ role: 'system', content: directorTail });
     if (postHistory) messages.push({ role: 'system', content: postHistory });
     messages.push(history.at(-1));
   } else {
     messages.push(...history);
     if (lorebookTail) messages.push({ role: 'system', content: lorebookTail });
     if (retrievalTail) messages.push({ role: 'system', content: retrievalTail });
+    if (directorTail) messages.push({ role: 'system', content: directorTail });
     if (postHistory) {
       if (placement === 'inline' && finalInput) {
-        messages.push({ role: 'user', content: `${postHistory}\n\n${finalInput}` });
+        messages.push(finalUserMsg(`${postHistory}\n\n${finalInput}`));
       } else {
         messages.push({ role: 'system', content: postHistory });
-        if (finalInput) messages.push({ role: 'user', content: finalInput });
+        if (finalInput || inputAttachments) messages.push(finalUserMsg(finalInput || '（附带图片）'));
       }
-    } else if (finalInput) {
-      messages.push({ role: 'user', content: finalInput });
+    } else if (finalInput || inputAttachments) {
+      messages.push(finalUserMsg(finalInput || '（附带图片）'));
     }
   }
 

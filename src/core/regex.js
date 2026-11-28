@@ -11,6 +11,36 @@ export const REGEX_FLAGS = 'gimsuy';
 export const REGEX_PHASES = ['prompt', 'display', 'both'];
 export const REGEX_SCOPES = ['all', 'user', 'char', 'reasoning', 'lorebook'];
 
+// 灾难性回溯（ReDoS）启发式守卫（移植自 tavern-home/src/shared/regexSafety.ts）：
+// 拦截 (X+)+ 等嵌套量词与 (a|aa)+ / (a|a?)+ 等歧义量化分支，防止导入卡把事件循环卡死。
+const UNBOUNDED_QUANT = String.raw`(?:[+*]|\{\d+,\})`;
+const NESTED_QUANT_RE = new RegExp(String.raw`\([^()]*${UNBOUNDED_QUANT}\)${UNBOUNDED_QUANT}`);
+const QUANTIFIED_ALT_GROUP_RE = new RegExp(String.raw`\(([^()]*)\)${UNBOUNDED_QUANT}`, 'g');
+
+function isAmbiguousAlternation(groupContent) {
+  const alts = groupContent.split('|').map((s) => s.trim()).filter(Boolean);
+  if (alts.length < 2) return false;
+  if (alts.some((a) => a.length >= 2 && /[?*+]$/.test(a))) return true;
+  for (let i = 0; i < alts.length; i++) {
+    for (let j = i + 1; j < alts.length; j++) {
+      if (alts[i].startsWith(alts[j]) || alts[j].startsWith(alts[i])) return true;
+    }
+  }
+  return false;
+}
+
+export function isPatternUnsafe(find) {
+  const s = String(find || '');
+  if (s.length > 2000) return true;
+  if (NESTED_QUANT_RE.test(s)) return true;
+  QUANTIFIED_ALT_GROUP_RE.lastIndex = 0;
+  let m;
+  while ((m = QUANTIFIED_ALT_GROUP_RE.exec(s))) {
+    if (m[1].includes('|') && isAmbiguousAlternation(m[1])) return true;
+  }
+  return false;
+}
+
 const ST_PLACEMENT_TO_SCOPE = {
   1: 'user',
   2: 'char',
@@ -208,6 +238,7 @@ export function applyRegexRules(text, rules, phase = 'prompt', scope = 'all') {
   for (const rule of rules) {
     if (!rule?.enabled || !rule.find) continue;
     if (rule.applyTo !== 'both' && rule.applyTo !== phase) continue;
+    if (isPatternUnsafe(rule.find)) continue;
     const scopes = Array.isArray(rule.scopes) && rule.scopes.length ? rule.scopes : ['all'];
     if (targetScope !== 'all' && !scopes.includes('all') && !scopes.includes(targetScope)) continue;
     try {
@@ -233,6 +264,7 @@ export function applyRegexRules(text, rules, phase = 'prompt', scope = 'all') {
 /** 把规则安全地序列化给前端/设置文件（丢掉无法编译的）。 */
 export function serializeRegexRules(rules = []) {
   return normalizeRegexRules(rules).filter((r) => {
+    if (isPatternUnsafe(r.find)) return false;
     try {
       new RegExp(r.find, r.flags);
       return true;

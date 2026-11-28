@@ -1,13 +1,13 @@
-# 交接 · M14 收口（缓存优化 + 辅助路由 + 正则四作用域 + 世界书向量 + 备份/克隆/导出/导入）
+# 交接 · M15 全量对齐（预设/快捷回复/群聊/导演/多模态/生图/TTS/翻译/通用URL/MCP/.tpg/tavern-home加固）
 
 ## 状态
 
-M0–M13 ✅ · **M14 收口 ✅**（包含原工作区未提交的 Batch 1+2 审查修复、持久测试固化，以及 M14 补齐项）
+M0–M14 ✅ · **M15 收口 ✅**（含 Group 1–4 全部 Tavo 对齐能力、`tavern-home` 工程加固移植、`choice-deck-1.0.0.tpg` 兼容验证及无头 Edge 全链路回归）
 
-未做（P1/P2 远期）：群聊 / 预设包（ST Preset）导入切换 / 通用卡站 URL（Chub/JanitorAI）/ 快捷回复库 / 图片输入多模态与生图 / 表情图切换 / 消息翻译 / 导演层 / 工具调用与 JS API（见 `docs/13-tavo-parity.md`）。
+仍故意未做：`web/style.css` 外部自定义主题 CSS 注入（保留 OKLCH/单黄铜固定 token，支持自动/亮/暗三档）；千条以上长历史虚拟滚动（已有分页向上加载）。
 
 ```
-npm test            → 480 项全绿（M0–M14：42 + 71 + 58 + 38 + 43 + 28 + 19 + 14 + 38 + 15 + 13 + 5 + 44 + 11 + 24 + 17）
+npm test            → 491 项全绿（M0–M15 + providers：42 + 71 + 58 + 38 + 43 + 28 + 19 + 14 + 38 + 15 + 13 + 5 + 44 + 11 + 24 + 17 + 11）
 npm run start:fake  → 演示模式（默认 8787，占用时自动顺延 8788..8798，支持 --port）
 npm start           → 真模型（已导入 OpenCode Go，默认 glm-5.3，支持单会话切 muse-spark-1.3-contributor）
 node src/cli/import.js --pull <url|platform:id> --with-logs
@@ -17,7 +17,28 @@ npm run shot -- --url http://127.0.0.1:8788/ --out docs/shots/x.png
 远端：`https://github.com/whp233/caveduck-platform`（private，提交后 `git push` 即可）。
 文档：使用说明 `docs/07-usage.md` · 界面取舍 `docs/08-ui-pass.md` · M7 `docs/11-m7-report.md` · 界面重做 `docs/12-ui2-report.md` · Tavo 对标 `docs/13-tavo-parity.md` · M11–M13 `docs/14-m11-m13-report.md` · 红队报告 `docs/notes/m7-review.md`。
 
-## 这一轮做了什么（Batch 1+2 收口 + M14）
+## 这一轮做了什么（M15）
+
+### 1. `tavern-home` 加固移植与 TavoJS 兼容性
+- **ReDoS 护栏 & 零 eval 条件求值**：`src/core/regex.js` 新增 `isPatternUnsafe()` 拦截危险嵌套量词回溯规则；`src/core/conditionExpr.js` 实现零 `eval` 白名单比较与逻辑求值器（阻止 `__proto__` 访问）；`src/core/lorebook.js` 支持词条 `condition` 字段；`src/core/macros.js` 新增 `{{group}}` / `{{getvar::}}` / `{{getglobalvar::}}` / `{{random::}}` / `{{roll::}}` / `{{#if}}`（且修复 `applyMacros` 扩散丢非枚举内部状态问题）。
+- **流式协议韧性与重试**：`src/core/text.js` 提供 `isPlaceholderKey()`、`scrubLoneSurrogates()`、`createLiteralThinkingSplitter()`（跨 chunk 精确拆分 `<thinking>`/`<think>` 标签，覆盖 OpenAI / Anthropic / Gemini）；`src/providers/openai.js` 容忍 `[DONE]` 之后的 DeepSeek/OpenRouter 尾包 `usage`/`cost` 统计块，并用 `finish_reason === 'length'` 标注截断；`src/core/retry.js` 为瞬态 429/5xx/网络抖动提供指数退避重试（默认上限 2 次）。
+
+### 2. 数据迁移 v5 · 预设包 · 快捷回复 · 全局会话 · 群聊 · 导演层
+- **SQLite 迁移 v5（`src/store/db.js`、`src/store/extras.js`、`src/service/backup.js`）**：扩展 `chat.is_group`、`chat.group_mode`、`message.character_id`、`message.speaker_name`，新增 `chat_member`、`prompt_preset`、`quick_reply`、`variable`、`mcp_server`、`plugin` 表，`restoreBackupZip` 全表原子恢复同步覆盖 v5。
+- **ST 预设包与快捷回复**：`src/core/promptPresets.js` 解析 SillyTavern `prompts[]` + `prompt_order[]`，内置 `builtin-default` 与 `builtin-novel-direct`（「默认·小说直写」），支持会话级切换；扩展中心管理快捷回复并在输入框上方展示 `#quick-replies-bar` 与 `/命令` 触发。
+- **全局会话管理（`#/chats`）**：支持按关键词、角色、单聊/群聊类型与置顶筛选全部会话。
+- **群聊与导演层**：`src/core/group.js` + `src/store/chats.js` 支持 `natural` / `all` / `manual` / `smart` 四种回复挑选模式、静音过滤、`@点名` 与 `/turn` 接话（至少保留 1 名成员保护）；`src/core/director.js` + `src/service/director.js` 支持 `hold` / `balanced` / `push` 节奏的 JSON 节拍规划与启发式回退（关闭时不改变 M14 的 10 段基准 `SEGMENT_ORDER`）。
+
+### 3. 多模态输入 · 表情差分 · 生图 · 翻译 · 独立 TTS
+- **多模态与视觉转述**：`POST /api/uploads` 存本地图片与文本附件，三家 provider（OpenAI `image_url` / Anthropic `image` / Gemini `inlineData`）统一投递，并支持 `visionMode: auto | native | caption`。
+- **表情差分与生图/翻译/TTS**：`src/core/expressions.js` + `src/service/library.js` 在导入 CHARX 时自动提取 `expressions/` 差分立绘并在对话头部与气泡 `[mood:...]` 间切换（编辑器新增「表情差分」「音色设置」页签）；`src/service/image.js` 实现 `/imagine` 本地 SVG 预览与 OpenAI Images；`src/service/translate.js` 提供消息内联翻译；`src/service/tts.js` 按对白引号/代码块/标签规则清洗后调用 `/api/tts/speak` 并绑定角色音色。
+
+### 4. 通用 URL 导入 · 工具调用 · MCP · `.tpg` JS 插件沙箱
+- **通用 URL 卡站导入**：`src/core/universalImport.js` + `src/service/puller.js` 在不破坏裸 UUID 报错的前提下识别 Chub API、JanitorAI/网页 `__NEXT_DATA__` 与 OpenGraph 元数据、直接 `.png`/`.charx`/`.json` 链接，遇到 Cloudflare/CAPTCHA 时原样透传阻断状态而不做任何绕过。
+- **工具调用与 MCP**：`src/service/tools.js` + `src/service/mcp.js` 为三家模型提供统一 function calling 循环（含骰子/记忆/世界书/状态/变量/受控公网 `web_fetch`/可选 Tavily 搜索，最多 4 轮），支持外部 HTTP JSON-RPC / Stdio MCP Server，并暴露本地 MCP Server（`POST /mcp`）。
+- **`.tpg` 插件沙箱**：`src/service/plugins.js` 基于 `node:vm` 隔离运行脚本（500ms 超时、无 `fs`/`process`/`require`），实测通过原生包 [choice-deck-1.0.0.tpg](file:///C:/Users/whp18/dev/choice-deck-1.0.0.tpg) 导入、`zh-CN` 本地化解析及前端 `#choice-deck-bar` 选项渲染。
+
+## 这一轮之前（Batch 1+2 + M14）
 
 ### Batch 1+2 审查修复与基线固化
 - **分页与安全**：`GET /api/chats/:id/messages?beforeId=&limit=` 历史向上分页（修复无 `beforeId` 时跳过首条）；`askConfirm()` 替换原生 `confirm()`；`sanitizeWidgetHtml()` 阻断外部状态栏 XSS；轻量安全 Markdown + RP 对白渲染；`streamSse` 传递 `AbortSignal` 与 `!res.destroyed` 守卫；`/api/decision/test` 与 `/api/settings` 跨源凭据/打码保护（含 `auxApiKey`）。

@@ -1,7 +1,7 @@
 # caveduck-platform
 
-类 Caveduck / EdenChat / DZMM 的本地 AI 角色扮演平台。**M0–M14 全部跑通**：数据层 / 卡系统 / 对话管线 / 状态栏 / 记忆压缩 / 12 段卡编辑器 / 重生成与平行分支 / 世界书与玩家人设 / 内嵌三平台拉卡中心（`#/pull`）/ **向量记忆（含世界书语义召回）+ 决策模型** / **Caveduck 一键抓卡与历史搬运** / **宏、四作用域正则、KV-Cache 双区段提示词、辅助模型路由、聊天记录导入导出与克隆统计、应用内完整备份恢复**。
-当前版本 **0.14.0**。
+类 Caveduck / EdenChat / DZMM 的本地 AI 角色扮演平台。**M0–M15 全部跑通**：数据层（Migration v5）/ 卡系统 / 9–10 段动态提示词管线 / 状态栏 / 分层与向量记忆 / 14 项卡编辑器（含表情差分与音色）/ 群聊 4 模式与导演层 / ST 预设包与快捷回复 / 多模态附图、`/imagine` 生图、内联翻译、独立 TTS / 通用 URL 导入 / 工具调用 + MCP（Client & Server）+ `.tpg` VM 插件沙箱。
+当前版本 **0.15.0**。
 
 ```
 docs/01-research.md     调研：先例 / 原站功能面 / 技术点实测 / DZMM 方法论
@@ -20,15 +20,15 @@ docs/13-tavo-parity.md  Tavo 功能对标：31 条已证实能力 + 缺口矩阵
 docs/14-m11-m13-report.md M11–M13 报告：向量/决策真机数据 / Caveduck 抓卡 / P0 补齐
 docs/notes/m7-review.md 红队审查：3 个致命 + 8 个严重 + 7 个存疑，带探针脚本输出
 docs/shots/ui2-*.png    界面截图（亮暗 × 首页/角色页/对话/设置/编辑器/记忆/提示词/移动端）
-src/core/               crc32 / png / charx / card / cardio / tokens / prompt / state / memory / vector / macros / regex —— 纯逻辑
+src/core/               crc32 / png / charx / card / cardio / tokens / prompt / state / memory / vector / macros / regex / conditionExpr / text / retry / promptPresets / director / group / expressions / universalImport
 src/providers/          openai / anthropic / gemini / fake / embeddings / decisions / auth / models / gateways
-src/service/            library / chat / settings / memory / derive / puller / platformAuth / vector / decision / logImport / chatIO / backup
-src/store/              db(迁移v4) / characters / chats / messages / memories / search(FTS) / embeddings
-src/server/app.js       node:http 路由 + API + SSE + 静态文件
+src/service/            library / chat / settings / memory / derive / puller / platformAuth / vector / decision / logImport / chatIO / backup / director / image / translate / tts / tools / mcp / plugins
+src/store/              db(迁移v5) / characters / chats / messages / memories / search(FTS) / embeddings / extras
+src/server/app.js       node:http 路由 + API + SSE + 本地 /mcp + 静态文件
 src/cli/import.js       命令行：导入 / 在线拉取(--pull) / 提卡(--derive) / 列表 / 导出 / 删除
 tools/shot.mjs          零依赖无头截图 + 控制台回归（npm run shot）
-web/                    五视图界面（原生 ES 模块，无构建：index.html / style.css / app.js，含 #/pull 拉卡中心）
-tests/                  m0 42 · m1 71 · m2 58 · m3 38 · m4 43 · m5 28 · m6 19 · providers 14 · m7 38 · m8 15 · m9 13 · m10 5 · m11 44 · m12 11 · m13 24 · m14 17 = 480
+web/                    五视图界面（含 #/chats 全局会话筛选 / 群聊栏 / 扩展中心弹窗）
+tests/                  m0 42 · m1 71 · m2 58 · m3 38 · m4 43 · m5 28 · m6 19 · providers 14 · m7 38 · m8 15 · m9 13 · m10 5 · m11 44 · m12 11 · m13 24 · m14 17 · m15 11 = 491
 ```
 
 ## 跑起来
@@ -38,7 +38,7 @@ tests/                  m0 42 · m1 71 · m2 58 · m3 38 · m4 43 · m5 28 · m6
 ```bash
 npm run start:fake     # 不用 key，先把界面跑通 → http://127.0.0.1:8787（占用时自动顺延 8788+）
 npm start              # 真模型（先在界面「模型」里填 Base URL / 模型 / key；支持 --port 8788）
-npm test               # 480 项验收（M0–M14）
+npm test               # 491 项验收（M0–M15）
 ```
 
 第一次用：点左下角 **「模型」**（手机上是右上角齿轮）填 Base URL（如 `https://api.deepseek.com/v1`）、模型名、API key。保存即生效，存在 `data/settings.json`。
@@ -98,9 +98,19 @@ node src/cli/import.js --derive session.json --save
 | GET | `/api/characters/:id/export?format=png\|charx\|json&spec=v3\|v2` | 导出 |
 | GET/PUT | `/api/settings` | 模型设置（key 打码回显，带 `sources` / `notes` / `gateways` / `demoMode`） |
 | GET/POST | `/api/models` | 拉网关的模型列表；`POST` 可带未保存的草稿 `provider/baseUrl/apiKey/headers` |
-| GET/POST | `/api/chats?characterId=` | 会话列表 / 新建（可选 `greetingIndex` / `personalId`） |
-| GET/PATCH/DELETE | `/api/chats/:id` | 会话详情 / 改标题置顶 / 切换 `personalId` 与偏好 / 删除 |
-| PATCH | `/api/chats/:id/settings` | 三旋钮（`positiveBiasLevel` / `userImpersonationLevel` / `contextRelayMode`）与 `lorebookPosition` |
+| GET/POST | `/api/chats?characterId=&q=&pinned=&isGroup=` | 会话列表与筛选 / 新建（支持单聊、群聊 `memberIds`、`greetingIndex`、`personalId`） |
+| GET/PATCH/DELETE | `/api/chats/:id` | 会话详情 / 改标题置顶、切 `groupMode` / 切换 `personalId` 与偏好 / 删除 |
+| PATCH | `/api/chats/:id/settings` | 三旋钮 / `lorebookPosition` / `promptPresetId` / 导演层开关与节奏 / 工具开关 |
+| POST/PATCH/DELETE | `/api/chats/:id/members`、`/members/:characterId` | 群聊成员拉入、静音切换、移出（至少保留 1 人） |
+| POST | `/api/chats/:id/turn` | **SSE**：群聊 `/turn` 让下一位（或指定成员）不新增玩家消息直接接话 |
+| POST | `/api/chats/:id/imagine`、`/api/images/generate` | 对话内 `/imagine` 插画生成并可选注入助手附图 |
+| POST | `/api/chats/:id/messages/:mid/translate` | 消息内联翻译（复用辅助模型或独立 `translateModel`） |
+| POST | `/api/uploads` | 上传图片（多模态 `image_url`/`image`/`inlineData`）与文本附件 |
+| POST | `/api/tts/speak` | 独立 TTS 语音合成（OpenAI / 自定义 HTTP / 模拟流） |
+| GET/POST/PATCH/DELETE | `/api/prompt-presets*`、`/api/quick-replies*` | ST Preset 导入（`prompts[]`/`prompt_order[]`）与预设切换、快捷回复库 |
+| GET/POST/PUT/DELETE | `/api/tools`、`/api/variables`、`/api/mcp/servers*`、`POST /mcp` | 内置工具、会话/全局变量、外部 MCP Server（HTTP/Stdio）与本地 MCP 服务 |
+| GET/POST/PATCH/DELETE | `/api/plugins*` | `.tpg` 压缩包或纯 JS 钩子插件导入、试运行（`node:vm` 沙箱）、启用与卸载 |
+| GET/POST/DELETE | `/api/characters/:id/expressions`、`/voice` | 表情差分立绘列表/上传/删除与角色独立音色绑定 |
 | POST/PATCH | `/api/chats/:id/messages/:mid/variant` | 生成平行分支变体 / 切换当前选中分支 |
 | POST | `/api/chats/:id/messages` | **SSE**：`{content}` → user / prompt / reasoning / delta / usage / state / message / error / done |
 | POST | `/api/chats/:id/prompt?text=1` | 只组装不发送；带全文分段（检查器） |
@@ -290,11 +300,18 @@ state_vars    模型每轮只能填这些字段
 
 对齐 Tavo / SillyTavern 的四个 P0（`docs/13-tavo-parity.md`）：
 
-- **宏**：`{{char}}` `{{user}}` `{{description}}` `{{personality}}` `{{scenario}}` `{{persona}}` `{{input}}` `{{lastMessage}}` `{{time}}` `{{date}}` `{{weekday}}` `{{isotime}}`；未知宏原样保留（`src/core/macros.js`）。
+- **宏**：`{{char}}` `{{user}}` `{{description}}` `{{personality}}` `{{scenario}}` `{{persona}}` `{{input}}` `{{lastMessage}}` `{{time}}` `{{date}}` `{{weekday}}` `{{isotime}}`，以及 M15 新增 `{{group}}` `{{getvar::}}` `{{getglobalvar::}}` `{{random::}}` `{{roll::}}` `{{#if ...}}...{{/if}}`（`src/core/macros.js`、`src/core/conditionExpr.js`）。
 - **卡级 `post_history_instructions`**：拼在状态协议之后、历史末尾（`src/core/prompt.js`）。
-- **正则改写**：设置面板一行一条 `查找 => 替换`，prompt 侧生效；卡自带 `extensions.regex_scripts` 一起套用；非法正则跳过（`src/core/regex.js`）。
+- **正则改写**：设置面板一行一条 `查找 => 替换`，prompt 侧生效；卡自带 `extensions.regex_scripts` 一起套用；内置 ReDoS 回溯启发式拦截危险规则（`src/core/regex.js`）。
 - **聊天记录**：`GET /api/chats/:id/export` 导出 JSONL（同时写 `mes` 与 `body`，SillyTavern 直接能读）；`POST /api/chats/import` 回灌，兼容 ST 的 `is_user`/`mes`/`send_date`。对话页右上角「导出」直接下载。
 
-## 下一步
+## 群聊 / 扩展中心 / 多模态与沙箱（M15）
 
-群聊 / 表情图 / TTS / 导演层；Tavo P1 缺口（语音连接、翻译、JS API、工具调用）见 `docs/13-tavo-parity.md`。已完成的里程碑与交接细节在 `HANDOFF.md`。
+- **预设包与快捷回复**：导入 SillyTavern `.json` Preset，内置「默认·小说直写」，可在会话「偏好」按聊切换；扩展中心管理快捷回复，`#quick-replies-bar` 与 `/命令` 触发。
+- **群聊与导演层**：左栏「建群聊」创建 2+ 人群聊，对话顶部展示 `#group-bar`（`natural`/`all`/`manual`/`smart` 4 模式、静音开关、「下位接话」`POST /turn`）；可选开启导演层，生成结构化节拍引导剧情节奏（`hold`/`balanced`/`push`）。
+- **多模态 / 表情差分 / 生图 / 翻译 / TTS**：输入框「附图」/粘贴图片直传三家多模态模型（或自动转述），支持 `/imagine` 生图、CHARX 表情差分自动拆解、消息「翻译」与角色绑定音色朗读。
+- **通用 URL 导入 / 工具 / MCP / `.tpg` 沙箱**：`puller` 支持 Chub / JanitorAI / 直链 PNG·CHARX·JSON（遇到 Cloudflare/CAPTCHA 直接透传阻断），内置工具 + MCP + `node:vm` 沙箱运行 Tavo `.tpg` 插件（如 `choice-deck`）。
+
+## 已完成与规划
+
+M0–M15 全部交付项与 Tavo 功能对标表见 `docs/13-tavo-parity.md`；交接明细与测试账本见 `HANDOFF.md`。

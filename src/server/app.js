@@ -18,8 +18,13 @@ import { publicPlatformAuth, savePlatformAuth } from '../service/platformAuth.js
 import { importCaveduckTurns } from '../service/logImport.js';
 import { exportChatJsonl, exportChatTxt, importChatJsonl } from '../service/chatIO.js';
 import { exportBackupZip, restoreBackupZip } from '../service/backup.js';
+import { handleLocalMcpRpc } from '../service/mcp.js';
+import { BUILTIN_PROMPT_PRESETS, parsePromptPreset } from '../core/promptPresets.js';
+import { isZip } from '../core/charx.js';
+import * as extrasStore from '../store/extras.js';
 import * as charsStore from '../store/characters.js';
 import * as chatsStore from '../store/chats.js';
+import * as messagesStore from '../store/messages.js';
 import { listProviders, listModels, GATEWAYS } from '../providers/index.js';
 import { embed, embeddingsEndpoint } from '../providers/embeddings.js';
 import { deriveDecisionBase, systemOneEndpoint } from '../providers/decisions.js';
@@ -354,6 +359,14 @@ export function createServer({ library, chatService, deriveService, puller: cust
         return sendJson(res, 201, out);
       }
 
+      const exprDelMatch = /^\/api\/characters\/([^/]+)\/expressions\/([^/]+)$/.exec(pathname);
+      if (exprDelMatch && method === 'DELETE') {
+        const cid = decodeURIComponent(exprDelMatch[1]);
+        const emo = decodeURIComponent(exprDelMatch[2]);
+        const out = library.deleteExpression(cid, emo);
+        return out ? sendJson(res, 200, { expressions: out }) : sendError(res, 404, '角色不存在');
+      }
+
       const apiMatch = /^\/api\/characters\/([^/]+)(\/[a-z-]+)?$/.exec(pathname);
       if (apiMatch) {
         const id = decodeURIComponent(apiMatch[1]);
@@ -420,6 +433,34 @@ export function createServer({ library, chatService, deriveService, puller: cust
           const body = await readJson(req);
           const out = await derive.wizard({ ...body, characterId: id });
           return sendJson(res, 200, out);
+        }
+        if (sub === '/expressions' && method === 'GET') {
+          const out = library.listExpressions(id);
+          return out ? sendJson(res, 200, { expressions: out }) : sendError(res, 404, '角色不存在');
+        }
+        if (sub === '/expressions' && method === 'POST') {
+          const ct = String(req.headers['content-type'] ?? '').toLowerCase();
+          let emotion = url.searchParams.get('emotion') || '';
+          let ext = 'png';
+          let buf;
+          if (ct.includes('application/json')) {
+            const body = await readJson(req);
+            emotion = body.emotion || emotion;
+            const m = /^data:image\/([^;]+);base64,(.+)$/i.exec(String(body.dataUrl || ''));
+            if (!m) return sendError(res, 400, '需要有效的 data:image/...;base64 数据');
+            ext = m[1].toLowerCase().replace('jpeg', 'jpg');
+            buf = Buffer.from(m[2], 'base64');
+          } else {
+            buf = await readBody(req);
+            ext = ct.includes('webp') ? 'webp' : ct.includes('jpeg') ? 'jpg' : 'png';
+          }
+          const out = library.setExpression(id, emotion, { data: buf, ext });
+          return out ? sendJson(res, 200, { expressions: out }) : sendError(res, 404, '角色不存在');
+        }
+        if (sub === '/voice' && method === 'PATCH') {
+          const body = await readJson(req);
+          const out = library.updateVoice(id, body.voice ?? body);
+          return out ? sendJson(res, 200, out) : sendError(res, 404, '角色不存在');
         }
         if (sub === '/export' && method === 'GET') {
           const format = url.searchParams.get('format') || 'png';
@@ -520,7 +561,7 @@ export function createServer({ library, chatService, deriveService, puller: cust
       if (pathname === '/api/settings' && method === 'PUT') {
         const patch = await readJson(req);
         // 前端把打码后的 key 原样回传时不要覆盖真实 key
-        for (const k of ['apiKey', 'embeddingApiKey', 'decisionApiKey', 'auxApiKey']) {
+        for (const k of ['apiKey', 'embeddingApiKey', 'decisionApiKey', 'auxApiKey', 'imageApiKey', 'translateApiKey', 'ttsApiKey', 'tavilyApiKey']) {
           if (isMaskedKey(patch[k])) delete patch[k];
         }
         const saved = saveSettings({ dataDir, demo }, patch);
@@ -757,13 +798,279 @@ export function createServer({ library, chatService, deriveService, puller: cust
 
       // ------------------------------------------------------------- chats
       if (pathname === '/api/chats' && method === 'GET') {
-        const items = chats.listChats({ characterId: url.searchParams.get('characterId') || undefined });
+        const isGroupParam = url.searchParams.get('kind') === 'group' ? true
+          : (url.searchParams.get('kind') === 'solo' ? false : undefined);
+        const pinnedParam = url.searchParams.get('pinned') === '1' ? true
+          : (url.searchParams.get('pinned') === '0' ? false : undefined);
+        const items = chats.listChats({
+          characterId: url.searchParams.get('characterId') || undefined,
+          q: url.searchParams.get('q') || undefined,
+          pinned: pinnedParam,
+          isGroup: isGroupParam,
+        });
         return sendJson(res, 200, { items, total: items.length });
       }
 
       if (pathname === '/api/chats' && method === 'POST') {
         const body = await readJson(req);
         return sendJson(res, 201, chats.createChat(body));
+      }
+
+      // -------------------------------------------------- M15 预设 / 快捷回复
+      if (pathname === '/api/prompt-presets' && method === 'GET') {
+        const builtins = Object.values(BUILTIN_PROMPT_PRESETS).map((p) => ({
+          id: p.id, name: p.name, description: p.description, isDefault: false, builtIn: true, preset: p,
+        }));
+        const custom = extrasStore.listPromptPresets(library.store.db).map((p) => ({ ...p, builtIn: false }));
+        return sendJson(res, 200, { items: [...builtins, ...custom] });
+      }
+      if ((pathname === '/api/prompt-presets' || pathname === '/api/prompt-presets/import') && method === 'POST') {
+        const body = await readJson(req);
+        const raw = body.data ?? body.preset ?? body;
+        let parsed;
+        try {
+          parsed = parsePromptPreset(raw, { fallbackName: body.name || '导入预设' });
+        } catch (err) {
+          return sendError(res, 400, err.message);
+        }
+        const created = extrasStore.createPromptPreset(library.store.db, {
+          name: body.name || parsed.name,
+          description: body.description ?? parsed.description,
+          preset: parsed,
+          isDefault: !!body.isDefault,
+        });
+        return sendJson(res, 201, created);
+      }
+      const ppMatch = /^\/api\/prompt-presets\/([^/]+)$/.exec(pathname);
+      if (ppMatch) {
+        const pid = decodeURIComponent(ppMatch[1]);
+        if (method === 'PATCH') {
+          const body = await readJson(req);
+          const updated = extrasStore.updatePromptPreset(library.store.db, pid, body);
+          return updated ? sendJson(res, 200, updated) : sendError(res, 404, '预设不存在');
+        }
+        if (method === 'DELETE') {
+          return extrasStore.deletePromptPreset(library.store.db, pid)
+            ? sendJson(res, 200, { ok: true })
+            : sendError(res, 404, '预设不存在');
+        }
+        return sendError(res, 405, `不支持 ${method}`);
+      }
+
+      if (pathname === '/api/quick-replies' && method === 'GET') {
+        const scope = url.searchParams.get('scope') || undefined;
+        return sendJson(res, 200, { items: extrasStore.listQuickReplies(library.store.db, { scope }) });
+      }
+      if (pathname === '/api/quick-replies' && method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 201, extrasStore.createQuickReply(library.store.db, body));
+      }
+      const qrMatch = /^\/api\/quick-replies\/([^/]+)$/.exec(pathname);
+      if (qrMatch) {
+        const qid = decodeURIComponent(qrMatch[1]);
+        if (method === 'PATCH') {
+          const body = await readJson(req);
+          const updated = extrasStore.updateQuickReply(library.store.db, qid, body);
+          return updated ? sendJson(res, 200, updated) : sendError(res, 404, '快捷回复不存在');
+        }
+        if (method === 'DELETE') {
+          return extrasStore.deleteQuickReply(library.store.db, qid)
+            ? sendJson(res, 200, { ok: true })
+            : sendError(res, 404, '快捷回复不存在');
+        }
+        return sendError(res, 405, `不支持 ${method}`);
+      }
+
+      // --------------------------------------------- M15 多模态上传 / 生图 / TTS
+      if (pathname === '/api/uploads' && method === 'POST') {
+        const ct = String(req.headers['content-type'] ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const body = await readJson(req);
+          if (typeof body.textContent === 'string') {
+            return sendJson(res, 201, {
+              id: `txt_${Date.now()}`,
+              name: String(body.filename || 'attachment.txt'),
+              mime: 'text/plain',
+              textContent: body.textContent.slice(0, 500_000),
+              size: body.textContent.length,
+            });
+          }
+          const m = /^data:(image\/[^;]+);base64,(.+)$/i.exec(String(body.dataUrl || ''));
+          if (!m) return sendError(res, 400, '需要有效的 data:image/...;base64 数据或 textContent');
+          const mime = m[1].toLowerCase();
+          const ext = mime.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+          const buf = Buffer.from(m[2], 'base64');
+          const rel = library.saveAsset('uploads', `up_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, { data: buf, ext });
+          return sendJson(res, 201, {
+            id: rel.split('/').pop(),
+            name: String(body.filename || rel.split('/').pop()),
+            mime,
+            path: rel,
+            url: `/assets/${rel.replace(/^assets\//, '')}`,
+            size: buf.length,
+          });
+        }
+        const buf = await readBody(req, 16 * 1024 * 1024);
+        const filename = url.searchParams.get('filename') || decodeURIComponent(req.headers['x-filename'] ?? 'upload.png');
+        const ext = (path.extname(filename).slice(1) || (ct.includes('webp') ? 'webp' : ct.includes('jpeg') ? 'jpg' : 'png')).toLowerCase();
+        if (/\.(txt|md|json|csv|log)$/i.test(filename) || ct.startsWith('text/')) {
+          const text = buf.toString('utf8');
+          return sendJson(res, 201, { id: `txt_${Date.now()}`, name: filename, mime: 'text/plain', textContent: text.slice(0, 500_000), size: buf.length });
+        }
+        const rel = library.saveAsset('uploads', `up_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, { data: buf, ext });
+        return sendJson(res, 201, {
+          id: rel.split('/').pop(),
+          name: filename,
+          mime: `image/${ext === 'jpg' ? 'jpeg' : ext}`,
+          path: rel,
+          url: `/assets/${rel.replace(/^assets\//, '')}`,
+          size: buf.length,
+        });
+      }
+
+      if (pathname === '/api/images/generate' && method === 'POST') {
+        const body = await readJson(req);
+        const chatRow = body.chatId ? chatsStore.getChat(library.store.db, body.chatId) : null;
+        const rt = chats.runtime(chatRow);
+        const out = await chats.images.generate({ prompt: body.prompt, size: body.size, settings: rt });
+        return sendJson(res, 200, out);
+      }
+
+      if (pathname === '/api/tts/speak' && method === 'POST') {
+        const body = await readJson(req);
+        const charRow = body.characterId ? charsStore.getCharacter(library.store.db, body.characterId) : null;
+        const chatRow = body.chatId ? chatsStore.getChat(library.store.db, body.chatId) : null;
+        const rt = chats.runtime(chatRow);
+        const out = await chats.tts.speak({
+          text: body.text ?? '',
+          character: charRow,
+          voice: body.voice,
+          speed: body.speed,
+          settings: rt,
+        });
+        if (out.mode === 'browser') return sendJson(res, 200, out);
+        res.writeHead(200, {
+          'content-type': out.mime || 'audio/wav',
+          'content-length': out.data.length,
+          'cache-control': 'no-store',
+        });
+        return res.end(out.data);
+      }
+
+      // --------------------------------------------- M15 工具 / 变量 / MCP / 插件
+      if (pathname === '/api/tools' && method === 'GET') {
+        const chatId = url.searchParams.get('chatId') || null;
+        const chatRow = chatId ? chatsStore.getChat(library.store.db, chatId) : null;
+        const rt = chats.runtime(chatRow);
+        const items = chats.tools.listTools({
+          chatId,
+          characterId: url.searchParams.get('characterId') || chatRow?.character_id || null,
+          settings: rt,
+          chatState: chatRow?.state ?? {},
+        }).map(({ execute, ...meta }) => meta);
+        return sendJson(res, 200, { items });
+      }
+
+      if (pathname === '/api/variables') {
+        const scope = url.searchParams.get('scope') || 'global';
+        if (method === 'GET') {
+          return sendJson(res, 200, { scope, variables: extrasStore.listVariables(library.store.db, { scope }) });
+        }
+        if (method === 'PUT') {
+          const body = await readJson(req);
+          const s = body.scope || scope;
+          const v = extrasStore.setVariable(library.store.db, { scope: s, key: body.key, value: body.value });
+          return sendJson(res, 200, { scope: s, key: body.key, value: v });
+        }
+        if (method === 'DELETE') {
+          const key = url.searchParams.get('key');
+          if (key) extrasStore.deleteVariable(library.store.db, { scope, key });
+          else extrasStore.clearVariables(library.store.db, { scope });
+          return sendJson(res, 200, { ok: true });
+        }
+        return sendError(res, 405, `不支持 ${method}`);
+      }
+
+      if (pathname === '/api/mcp/servers' && method === 'GET') {
+        return sendJson(res, 200, { items: chats.mcp.listServers() });
+      }
+      if (pathname === '/api/mcp/servers' && method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 201, extrasStore.createMcpServer(library.store.db, body));
+      }
+      const mcpSyncMatch = /^\/api\/mcp\/servers\/([^/]+)\/sync$/.exec(pathname);
+      if (mcpSyncMatch && method === 'POST') {
+        const sid = decodeURIComponent(mcpSyncMatch[1]);
+        return sendJson(res, 200, await chats.mcp.syncServer(sid));
+      }
+      const mcpMatch = /^\/api\/mcp\/servers\/([^/]+)$/.exec(pathname);
+      if (mcpMatch) {
+        const sid = decodeURIComponent(mcpMatch[1]);
+        if (method === 'PATCH') {
+          const body = await readJson(req);
+          const out = extrasStore.updateMcpServer(library.store.db, sid, body);
+          return out ? sendJson(res, 200, out) : sendError(res, 404, 'MCP 服务不存在');
+        }
+        if (method === 'DELETE') {
+          return extrasStore.deleteMcpServer(library.store.db, sid)
+            ? sendJson(res, 200, { ok: true })
+            : sendError(res, 404, 'MCP 服务不存在');
+        }
+        return sendError(res, 405, `不支持 ${method}`);
+      }
+
+      if (pathname === '/mcp') {
+        if (method !== 'POST') return sendError(res, 405, 'MCP 只接受 POST JSON-RPC');
+        const rt = runtimeSettings(loadSettings({ dataDir, demo }));
+        if (!rt.mcpServerEnabled) return sendError(res, 403, '本地 MCP 服务未开启（请在扩展与工具面板勾选启用）');
+        const body = await readJson(req);
+        const rpcRes = handleLocalMcpRpc(body, { library, chatService: chats });
+        if (rpcRes.status === 202) {
+          res.writeHead(202);
+          return res.end();
+        }
+        return sendJson(res, rpcRes.status, rpcRes.body);
+      }
+
+      if (pathname === '/api/plugins' && method === 'GET') {
+        return sendJson(res, 200, { items: chats.plugins.list() });
+      }
+      if (pathname === '/api/plugins' && method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 201, chats.plugins.install(body));
+      }
+      if (pathname === '/api/plugins/import' && method === 'POST') {
+        const ct = String(req.headers['content-type'] ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const body = await readJson(req);
+          return sendJson(res, 201, chats.plugins.install(body));
+        }
+        const buf = await readBody(req);
+        if (isZip(buf)) return sendJson(res, 201, chats.plugins.importTpg(buf));
+        const filename = url.searchParams.get('filename') || decodeURIComponent(req.headers['x-filename'] ?? 'plugin.js');
+        return sendJson(res, 201, chats.plugins.install({
+          name: filename.replace(/\.[^.]+$/, '') || '导入插件',
+          code: buf.toString('utf8'),
+        }));
+      }
+      const plgTestMatch = /^\/api\/plugins\/([^/]+)\/test$/.exec(pathname);
+      if (plgTestMatch && method === 'POST') {
+        const pid = decodeURIComponent(plgTestMatch[1]);
+        const body = await readJson(req).catch(() => ({}));
+        return sendJson(res, 200, await chats.plugins.testPlugin(pid, body));
+      }
+      const plgMatch = /^\/api\/plugins\/([^/]+)$/.exec(pathname);
+      if (plgMatch) {
+        const pid = decodeURIComponent(plgMatch[1]);
+        if (method === 'PATCH') {
+          const body = await readJson(req);
+          const out = chats.plugins.update(pid, body);
+          return out ? sendJson(res, 200, out) : sendError(res, 404, '插件不存在');
+        }
+        if (method === 'DELETE') {
+          return chats.plugins.remove(pid) ? sendJson(res, 200, { ok: true }) : sendError(res, 404, '插件不存在');
+        }
+        return sendError(res, 405, `不支持 ${method}`);
       }
 
       // 聊天记录导入：SillyTavern JSONL 或本平台导出的 JSONL 都吃
@@ -791,6 +1098,44 @@ export function createServer({ library, chatService, deriveService, puller: cust
         if (method === 'PATCH') {
           const body = await readJson(req);
           return sendJson(res, 200, chats.selectVariant(chatId, messageId, body.index));
+        }
+        return sendError(res, 405, `不支持 ${method}`);
+      }
+
+      // 消息翻译
+      const transMatch = /^\/api\/chats\/([^/]+)\/messages\/(\d+)\/translate$/.exec(pathname);
+      if (transMatch && method === 'POST') {
+        const chatId = decodeURIComponent(transMatch[1]);
+        const messageId = Number(transMatch[2]);
+        const body = await readJson(req).catch(() => ({}));
+        const out = await chats.translate.translateMessage({
+          chatId,
+          messageId,
+          targetLang: body.targetLang,
+          force: !!body.force,
+        });
+        return sendJson(res, 200, out);
+      }
+
+      // 群成员管理（必须放在 chatMatch 之前）
+      const memMgrMatch = /^\/api\/chats\/([^/]+)\/members(?:\/([^/]+))?$/.exec(pathname);
+      if (memMgrMatch) {
+        const chatId = decodeURIComponent(memMgrMatch[1]);
+        const charId = memMgrMatch[2] ? decodeURIComponent(memMgrMatch[2]) : null;
+        if (!charId && method === 'GET') {
+          const detail = chats.detail(chatId);
+          return detail ? sendJson(res, 200, { members: detail.members, groupMode: detail.groupMode }) : sendError(res, 404, '会话不存在');
+        }
+        if (!charId && method === 'POST') {
+          const body = await readJson(req);
+          return sendJson(res, 200, chats.addMember(chatId, body));
+        }
+        if (charId && method === 'PATCH') {
+          const body = await readJson(req);
+          return sendJson(res, 200, chats.updateMember(chatId, charId, body));
+        }
+        if (charId && method === 'DELETE') {
+          return sendJson(res, 200, chats.removeMember(chatId, charId));
         }
         return sendError(res, 405, `不支持 ${method}`);
       }
@@ -827,6 +1172,7 @@ export function createServer({ library, chatService, deriveService, puller: cust
           if (body.title !== undefined) ok = !!chats.rename(chatId, body.title) || ok;
           if (body.pinned !== undefined) ok = !!chats.pin(chatId, body.pinned) || ok;
           if (body.personalId !== undefined) ok = !!chats.setPersonal(chatId, body.personalId) || ok;
+          if (body.groupMode !== undefined) ok = !!chats.setGroupMode(chatId, body.groupMode) || ok;
           if (body.settings !== undefined) ok = !!chats.updateSettings(chatId, body.settings) || ok;
           if (!ok) return sendError(res, 404, '会话不存在');
           return sendJson(res, 200, chats.detail(chatId));
@@ -921,8 +1267,44 @@ export function createServer({ library, chatService, deriveService, puller: cust
         if (sub === '/messages' && method === 'POST') {
           const body = await readJson(req);
           const content = String(body.content ?? body.input ?? '').trim();
-          if (!content) return sendError(res, 400, '消息不能为空');   // 先校验再开流，别让 200 里塞个错误事件
-          return streamSse(res, req, (signal) => chats.send({ chatId, input: content, signal }));
+          const attachments = Array.isArray(body.attachments) ? body.attachments : [];
+          if (!content && !attachments.length) return sendError(res, 400, '消息不能为空');   // 先校验再开流，别让 200 里塞个错误事件
+          return streamSse(res, req, (signal) => chats.send({
+            chatId,
+            input: content,
+            attachments,
+            speakerId: body.speakerId || null,
+            groupMode: body.groupMode || null,
+            manualDirectorNote: body.manualDirectorNote || '',
+            signal,
+          }));
+        }
+        if (sub === '/turn' && method === 'POST') {
+          const body = await readJson(req).catch(() => ({}));
+          return streamSse(res, req, (signal) => chats.triggerGroupTurn({
+            chatId,
+            speakerId: body.speakerId || null,
+            signal,
+          }));
+        }
+        if (sub === '/imagine' && method === 'POST') {
+          const body = await readJson(req);
+          const chatRow = chatsStore.getChat(library.store.db, chatId);
+          if (!chatRow) return sendError(res, 404, '会话不存在');
+          const rt = chats.runtime(chatRow);
+          const img = await chats.images.generate({ prompt: body.prompt, size: body.size, settings: rt });
+          const injectText = String(rt.imageInjectTemplate || '[场景插画：{{prompt}}]').replaceAll('{{prompt}}', img.prompt);
+          const msg = body.inject !== false
+            ? messagesStore.appendMessage(library.store.db, {
+              chatId,
+              role: 'assistant',
+              characterId: chatRow.character_id,
+              speakerName: body.speakerName || '',
+              body: `${injectText}\n\n![${img.prompt}](${img.url})`,
+              meta: { generatedImages: [img] },
+            })
+            : null;
+          return sendJson(res, 200, { image: img, message: msg });
         }
         if (sub === '/regenerate' && method === 'POST') {
           const body = await readJson(req).catch(() => ({}));

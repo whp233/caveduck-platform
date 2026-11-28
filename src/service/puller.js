@@ -6,6 +6,7 @@
 // 严禁利用越权或绕过验证码门；DZMM 默认保持低频纪律并透传 418 captcha 状态提示。
 import { DeriveService } from './derive.js';
 import { htmlToText } from '../core/derive.js';
+import { classifyUniversalUrl, chubApiUrl, parseUniversalResponse } from '../core/universalImport.js';
 import { normalizePlatform, resolvePlatformAuth } from './platformAuth.js';
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -69,6 +70,13 @@ export function parsePlatformTarget(target = '', platformHint = 'auto') {
   }
 
   const hint = String(platformHint || 'auto').toLowerCase();
+  const explicitHttpUrl = /^https?:\/\//i.test(raw) || (url && url.hostname.includes('.'));
+  if (explicitHttpUrl && (hint === 'auto' || hint === 'universal' || hint === 'chub' || hint === 'janitorai')) {
+    const uInfo = classifyUniversalUrl(url.toString());
+    if (uInfo) {
+      return { platform: 'universal', kind: hint === 'auto' ? uInfo.kind : hint, id: uInfo.url, urlInfo: uInfo, raw };
+    }
+  }
   const id = UUID_RE.exec(raw)?.[0] || raw;
   if (hint === 'caveduck' || hint === 'caveduck-public') return { platform: 'caveduck', kind: 'character', id, raw };
   if (hint === 'caveduck-session') return { platform: 'caveduck', kind: 'session', id, raw };
@@ -76,7 +84,7 @@ export function parsePlatformTarget(target = '', platformHint = 'auto') {
   if (hint === 'eden-conv' || hint === 'eden-chat') return { platform: 'eden', kind: 'conversation', id, raw };
   if (hint === 'dzmm') return { platform: 'dzmm', kind: 'chat', id, raw };
 
-  throw new PullError('只贴了 UUID 时请在下拉框选好所属平台（Caveduck / EdenChat / DZMM）', { status: 400 });
+  throw new PullError('只贴了 UUID 时请在下拉框选好所属平台（Caveduck / EdenChat / DZMM），或直接贴入完整 HTTPS 角色卡链接', { status: 400 });
 }
 
 async function fetchJson(url, { headers = {}, method = 'GET', body, fetchImpl = fetch } = {}) {
@@ -766,11 +774,94 @@ export class PlatformPuller {
     };
   }
 
+  async _pullUniversalUrl(targetUrl, urlInfo = null, { cookie = '', token = '' } = {}) {
+    const info = urlInfo || classifyUniversalUrl(targetUrl) || { kind: 'generic', url: targetUrl };
+    const headers = {
+      'user-agent': BROWSER_UA,
+      accept: 'application/json, image/png, application/zip, text/html, */*',
+      ...makeAuthHeaders({ cookie, token }),
+    };
+
+    const fetchRaw = async (u) => {
+      const res = await this.fetch(u, { headers });
+      const buf = Buffer.from(await res.arrayBuffer());
+      const contentType = res.headers?.get?.('content-type') || '';
+      return { ok: res.ok, status: res.status, buf, contentType, url: u };
+    };
+
+    // Chub 网页链接优先走 Chub API，抓不到再退回原 URL（如直接 PNG/JSON）
+    if (info.kind === 'chub' && info.fullPath && !/\.(png|json|charx)(\?|$)/i.test(info.url)) {
+      const apiUrl = chubApiUrl(info.fullPath);
+      const r = await fetchRaw(apiUrl);
+      if (r.ok) {
+        const parsed = parseUniversalResponse(r);
+        return {
+          sourceFormat: parsed.format || 'chub-api',
+          payload: parsed.card,
+          avatar: parsed.avatar,
+          avatarUrl: parsed.avatarUrl,
+        };
+      }
+    }
+
+    const r = await fetchRaw(info.url);
+    if (r.status === 403 || r.status === 418 || r.status === 429) {
+      const preview = r.buf.toString('utf8');
+      if (/cloudflare|turnstile|captcha|verify you are human/i.test(preview) || r.status === 418) {
+        throw new PullError('目标站点触发人机验证门禁（Cloudflare / CAPTCHA），请先在浏览器导出 PNG/JSON 后拖入导入。', {
+          status: 403, platform: 'universal', code: 'captcha_required',
+        });
+      }
+    }
+    if (!r.ok) {
+      throw new PullError(`拉取通用角色链接失败（HTTP ${r.status}）`, {
+        status: r.status >= 400 ? r.status : 502, platform: 'universal',
+      });
+    }
+    const parsed = parseUniversalResponse(r);
+    return {
+      sourceFormat: parsed.format || 'universal-url',
+      payload: parsed.card,
+      avatar: parsed.avatar,
+      avatarUrl: parsed.avatarUrl,
+    };
+  }
+
   /**
    * 统一入口：拉取远端 → 解析/可选 LLM 归纳 → 可选存头像/人设入库。
    */
   async pull(opts = {}) {
     const parsedTarget = parsePlatformTarget(opts.target ?? opts.url ?? opts.id, opts.platform ?? 'auto');
+    if (parsedTarget.platform === 'universal') {
+      const pulled = await this._pullUniversalUrl(parsedTarget.id, parsedTarget.urlInfo, opts);
+      let avatar = pulled.avatar || null;
+      if (!avatar && opts.save && opts.includeAvatar !== false && pulled.avatarUrl) {
+        avatar = await fetchAvatar(pulled.avatarUrl, { fetchImpl: this.fetch });
+      }
+      const card = structuredClone(pulled.payload);
+      if (opts.name && String(opts.name).trim()) card.data.name = String(opts.name).trim();
+      let saved = null;
+      if (opts.save) {
+        saved = this.derive.library.create({ name: card.data.name, card, avatar });
+      }
+      return {
+        character: saved,
+        card,
+        preview: {
+          name: card.data.name,
+          tags: card.data.tags ?? [],
+          excerpt: String(card.data.description ?? '').slice(0, 180),
+          greetings: [card.data.first_mes, ...(card.data.alternate_greetings ?? [])].filter(Boolean).length,
+          loreCount: card.data.character_book?.entries?.length ?? 0,
+          avatarUrl: pulled.avatarUrl || '',
+        },
+        sourceFormat: pulled.sourceFormat,
+        platform: 'universal',
+        targetKind: parsedTarget.kind,
+        targetId: parsedTarget.id,
+        authSource: 'none',
+      };
+    }
     const auth = resolvePlatformAuth(this.library.dataDir, parsedTarget.platform, opts);
     const pullOpts = { ...opts, cookie: auth.cookie, token: auth.token };
 

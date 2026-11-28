@@ -17,11 +17,17 @@ import * as chars from '../store/characters.js';
 import * as messages from '../store/messages.js';
 import * as memories from '../store/memories.js';
 import * as search from '../store/search.js';
+import * as extras from '../store/extras.js';
 import { withTx } from '../store/db.js';
 import { buildPrompt, DEFAULT_RULES } from '../core/prompt.js';
 import { normalizeRegexRules, dedupeRegexRules, applyRegexRules } from '../core/regex.js';
 import { matchLorebook, LOREBOOK_DEFAULTS } from '../core/lorebook.js';
 import { buildKnobDirectives, normalizeKnobs, KNOB_CATALOG } from '../core/knobs.js';
+import { resolveBuiltinPreset } from '../core/promptPresets.js';
+import { buildGroupSelectMessages, parseGroupSelection, selectGroupSpeakers } from '../core/group.js';
+import { extractExpressionMap, extractMood, buildExpressionDirective } from '../core/expressions.js';
+import { classifyError, decideRetry } from '../core/retry.js';
+import { scrubLoneSurrogates } from '../core/text.js';
 import {
   widgetSpec, splitState, mergeState, buildStateProtocol,
   buildExtractMessages, parseExtractResult, stateSummary,
@@ -31,14 +37,26 @@ import { loadSettings, runtimeSettings, mergeSettings, normalizeSettingsPatch, r
 import { MemoryService } from './memory.js';
 import { VectorService } from './vector.js';
 import { DecisionService } from './decision.js';
+import { DirectorService } from './director.js';
+import { TranslateService } from './translate.js';
+import { ImageService } from './image.js';
+import { TtsService } from './tts.js';
+import { McpClientService } from './mcp.js';
+import { PluginService } from './plugins.js';
+import { ToolService } from './tools.js';
 import { rrfFuse } from '../core/vector.js';
 
-function publicMessage(m) {
+function publicMessage(m, memberAvatars = null) {
   if (!m) return null;
+  const charId = m.character_id ?? null;
+  const avatarPath = charId && memberAvatars ? memberAvatars.get(charId) : null;
   return {
     id: m.id,
     chatId: m.chat_id,
     role: m.role,
+    characterId: charId,
+    speakerName: m.speaker_name ?? '',
+    speakerAvatarUrl: avatarPath ? `/assets/${avatarPath.split('/').pop()}` : null,
     body: m.body,
     raw: m.raw,
     statePatch: m.state_patch,
@@ -96,6 +114,14 @@ export class ChatService {
     // M11：向量召回与决策规划。都允许失败，失败时 prepare 退回 FTS。
     this.vectors = new VectorService(this);
     this.decisions = new DecisionService(this);
+    // M15：导演层 / 翻译 / 生图 / TTS / MCP / 插件与工具调用
+    this.director = new DirectorService(this);
+    this.translate = new TranslateService(this);
+    this.images = new ImageService({ dataDir: this.dataDir });
+    this.tts = new TtsService();
+    this.mcp = new McpClientService({ db: this.db });
+    this.plugins = new PluginService({ db: this.db });
+    this.tools = new ToolService({ db: this.db, mcp: this.mcp, plugins: this.plugins });
     this.lastRetrieval = null;
   }
 
@@ -130,24 +156,52 @@ export class ChatService {
   }
 
   // -------------------------------------------------------------------------
-  // 会话 CRUD
+  // 会话 CRUD（含单聊 + 群聊）
   // -------------------------------------------------------------------------
-  createChat({ characterId, personalId = null, title = '', settings = {}, greetingIndex = null } = {}) {
-    const character = chars.getCharacter(this.db, characterId);
+  createChat({
+    characterId, characterIds = null, isGroup = false, groupMode = 'natural', members = null,
+    personalId = null, title = '', settings = {}, greetingIndex = null,
+  } = {}) {
+    const idList = Array.isArray(characterIds) && characterIds.length
+      ? [...new Set(characterIds.filter(Boolean))]
+      : (Array.isArray(members) && members.length
+        ? [...new Set(members.map((m) => (typeof m === 'string' ? m : m?.characterId)).filter(Boolean))]
+        : (characterId ? [characterId] : []));
+    const primaryId = characterId || idList[0];
+    if (!primaryId) throw Object.assign(new Error('请至少选择一个角色'), { status: 400 });
+    const character = chars.getCharacter(this.db, primaryId);
     if (!character) throw Object.assign(new Error('角色不存在'), { status: 404 });
+    for (const mid of idList) {
+      if (!chars.getCharacter(this.db, mid)) throw Object.assign(new Error(`群成员角色不存在：${mid}`), { status: 404 });
+    }
     const resolvedPersonal = personalId || chars.getDefaultPersonal(this.db)?.id || null;
     const coercedSettings = Object.keys(settings ?? {}).length ? normalizeSettingsPatch(settings) : {};
-    const chat = chats.createChat(this.db, { characterId, personalId: resolvedPersonal, title, settings: coercedSettings });
+    const groupTitle = title || ((isGroup || idList.length > 1)
+      ? `${idList.map((id) => chars.getCharacter(this.db, id)?.name).filter(Boolean).slice(0, 3).join('、')} 群聊`
+      : '');
+    const chat = chats.createChat(this.db, {
+      characterId: primaryId,
+      characterIds: idList,
+      members,
+      isGroup: isGroup || idList.length > 1,
+      groupMode,
+      personalId: resolvedPersonal,
+      title: groupTitle || title,
+      settings: coercedSettings,
+    });
     if (greetingIndex !== null && greetingIndex !== undefined && greetingIndex !== '') {
       const idx = Math.max(0, Number(greetingIndex) || 0);
+      const groupOnly = Array.isArray(character.card?.data?.group_only_greetings) ? character.card.data.group_only_greetings : [];
       const alts = Array.isArray(character.card?.data?.alternate_greetings) ? character.card.data.alternate_greetings : [];
-      const body = idx === 0
-        ? String(character.card?.data?.first_mes ?? '').trim()
-        : String(alts[idx - 1] ?? '').trim();
+      const body = chat.is_group && groupOnly.length && idx === 0
+        ? String(groupOnly[0] ?? character.card?.data?.first_mes ?? '').trim()
+        : (idx === 0 ? String(character.card?.data?.first_mes ?? '').trim() : String(alts[idx - 1] ?? '').trim());
       if (body) {
         messages.appendMessage(this.db, {
           chatId: chat.id,
           role: 'assistant',
+          characterId: character.id,
+          speakerName: character.name,
           body,
           meta: { greetingIndex: idx },
         });
@@ -156,23 +210,69 @@ export class ChatService {
     return this.detail(chat.id);
   }
 
-  listChats({ characterId } = {}) {
-    return chats.listChats(this.db, { characterId }).map((c) => ({
+  listChats({ characterId, q, pinned, isGroup } = {}) {
+    return chats.listChats(this.db, { characterId, q, pinned, isGroup }).map((c) => ({
       id: c.id,
       characterId: c.character_id,
+      characterName: c.character_name ?? '',
+      avatarUrl: c.character_avatar_path ? `/assets/${c.character_avatar_path.split('/').pop()}` : null,
       title: c.title,
       pinned: c.pinned,
+      isGroup: !!c.is_group,
+      groupMode: c.group_mode ?? 'natural',
+      memberCount: Number(c.member_count ?? (c.is_group ? 1 : 1)),
       summary: c.summary,
       messageCount: c.message_count ?? 0,
       lastMessageAt: c.last_message_at ?? null,
+      lastMessageBody: String(c.last_message_body ?? '').replace(/\s+/g, ' ').slice(0, 80),
       updatedAt: c.updated_at,
     }));
+  }
+
+  addMember(chatId, opts = {}) {
+    const ch = chars.getCharacter(this.db, opts.characterId);
+    if (!ch) throw Object.assign(new Error('角色不存在'), { status: 404 });
+    const res = chats.addChatMember(this.db, chatId, opts);
+    if (!res) throw Object.assign(new Error('会话不存在'), { status: 404 });
+    return this.detail(chatId);
+  }
+
+  updateMember(chatId, characterId, patch = {}) {
+    const res = chats.updateChatMember(this.db, chatId, characterId, patch);
+    if (!res) throw Object.assign(new Error('群成员不存在'), { status: 404 });
+    return this.detail(chatId);
+  }
+
+  removeMember(chatId, characterId) {
+    const res = chats.removeChatMember(this.db, chatId, characterId);
+    if (!res) throw Object.assign(new Error('群成员或会话不存在'), { status: 404 });
+    return this.detail(chatId);
+  }
+
+  setGroupMode(chatId, groupMode) {
+    const chat = chats.getChat(this.db, chatId);
+    if (!chat) return null;
+    chats.updateChat(this.db, chatId, { groupMode });
+    return this.detail(chatId);
   }
 
   detail(id, { limit = 200 } = {}) {
     const chat = chats.getChat(this.db, id);
     if (!chat) return null;
     const character = chars.getCharacter(this.db, chat.character_id);
+    const rawMembers = chat.is_group ? chats.listChatMembers(this.db, id) : [];
+    const memberAvatars = new Map();
+    if (character) memberAvatars.set(character.id, character.avatar_path);
+    const members = rawMembers.map((m) => {
+      if (m.avatarPath) memberAvatars.set(m.characterId, m.avatarPath);
+      const mc = chars.getCharacter(this.db, m.characterId);
+      return {
+        ...m,
+        avatarUrl: m.avatarPath ? `/assets/${m.avatarPath.split('/').pop()}` : null,
+        expressions: mc ? extractExpressionMap(mc.card) : {},
+        voice: mc?.card?.data?.extensions?.caveduck?.voice ?? null,
+      };
+    });
     const msgs = messages.recentMessages(this.db, id, limit);
     const totalMessages = messages.countMessages(this.db, id);
     const spec = widgetSpec(character?.card);
@@ -191,13 +291,18 @@ export class ChatService {
       characterId: chat.character_id,
       characterName: character?.name ?? '',
       avatarUrl: character?.avatar_path ? `/assets/${character.avatar_path.split('/').pop()}` : null,
+      expressions: character ? extractExpressionMap(character.card) : {},
+      voice: character?.card?.data?.extensions?.caveduck?.voice ?? null,
+      isGroup: !!chat.is_group,
+      groupMode: chat.group_mode ?? 'natural',
+      members,
       title: chat.title,
       pinned: chat.pinned,
       summary: chat.summary,
       personalId: personal?.id ?? null,
       personal: personal ? { id: personal.id, name: personal.name, persona: personal.persona, isDefault: personal.is_default } : null,
       personals: personals.map((p) => ({ id: p.id, name: p.name, persona: p.persona, isDefault: p.is_default })),
-      state: chat.state ?? {},                       // hydrate 后的对象，不是 state_json 字符串
+      state: chat.state ?? {},
       stateSummary: stateSummary(spec, chat.state ?? {}),
       widget: spec ? {
         template: spec.template,
@@ -216,14 +321,28 @@ export class ChatService {
         first_mes: character?.card?.data?.first_mes ?? '',
         alternate_greetings: Array.isArray(character?.card?.data?.alternate_greetings)
           ? character.card.data.alternate_greetings : [],
+        group_only_greetings: Array.isArray(character?.card?.data?.group_only_greetings)
+          ? character.card.data.group_only_greetings : [],
       },
       knobs: normalizeKnobs(rt),
       lorebookPosition: rt.lorebookPosition ?? 'before_char',
       promptCacheMode: rt.promptCacheMode ?? 'off',
+      promptPresetId: rt.promptPresetId ?? '',
+      director: {
+        enabled: !!rt.directorEnabled,
+        pacing: rt.directorPacing ?? 'balanced',
+        model: rt.directorModel ?? '',
+      },
+      toolsEnabled: !!rt.toolsEnabled,
+      tts: {
+        provider: rt.ttsProvider ?? 'browser',
+        autoPlay: !!rt.ttsAutoPlay,
+        readMode: rt.ttsReadMode ?? 'all',
+      },
       knobCatalog: KNOB_CATALOG,
       settings: chat.settings ?? {},
       updatedAt: chat.updated_at,
-      messages: msgs.map(publicMessage),
+      messages: msgs.map((m) => publicMessage(m, memberAvatars)),
       totalMessages,
       hasMoreMessages: totalMessages > msgs.length,
       displayRegexRules,
@@ -338,6 +457,7 @@ export class ChatService {
     const rows = messages.listMessages(this.db, chatId, { limit: 100_000 })
       .filter((m) => cutoff == null || m.id <= cutoff);
     const memRows = this.db.prepare('SELECT * FROM memory WHERE chat_id = ? ORDER BY id').all(chatId);
+    const memberRows = src.is_group ? chats.listChatMembers(this.db, chatId) : [];
 
     const clonedState = cutoff != null
       ? this._replayState(chatId, { beforeId: cutoff + 1 }).state
@@ -347,6 +467,9 @@ export class ChatService {
     const created = withTx(this.db, () => {
       const next = chats.createChat(this.db, {
         characterId: src.character_id,
+        members: memberRows,
+        isGroup: !!src.is_group,
+        groupMode: src.group_mode ?? 'natural',
         personalId: src.personal_id,
         title: cloneTitle,
         state: clonedState,
@@ -360,6 +483,8 @@ export class ChatService {
         const inserted = messages.appendMessage(this.db, {
           chatId: next.id,
           role: m.role,
+          characterId: m.character_id ?? null,
+          speakerName: m.speaker_name ?? '',
           body: m.body,
           raw: m.raw,
           statePatch: m.state_patch,
@@ -394,16 +519,73 @@ export class ChatService {
    *    allowEmptyInput  续写模式：输入为空，最后一条历史就是模型自己的半截回复
    *    skipStateProtocol 续写时不注入状态协议（插在末尾会破坏 prefill）
    */
+  _resolvePreset(settings = {}) {
+    const pid = String(settings.promptPresetId ?? '').trim();
+    if (pid) {
+      const builtin = resolveBuiltinPreset(pid);
+      if (builtin) return builtin;
+      const row = extras.getPromptPreset(this.db, pid);
+      if (row) return { id: row.id, name: row.name, ...(row.preset ?? {}) };
+    }
+    const def = extras.getDefaultPromptPreset(this.db);
+    return def ? { id: def.id, name: def.name, ...(def.preset ?? {}) } : null;
+  }
+
+  _resolveAttachments(rawList = []) {
+    if (!Array.isArray(rawList) || !rawList.length) return [];
+    const out = [];
+    for (const a of rawList) {
+      if (!a || typeof a !== 'object') continue;
+      let base64 = a.base64 ? String(a.base64) : '';
+      let dataUrl = a.dataUrl ? String(a.dataUrl) : '';
+      let mime = String(a.mime || 'image/png');
+      if (!base64 && !dataUrl && a.path) {
+        const buf = this.library.readAvatar(a.path);
+        if (buf) {
+          base64 = buf.toString('base64');
+          dataUrl = `data:${mime};base64,${base64}`;
+        }
+      }
+      if (dataUrl && !base64) {
+        const hit = /^data:([^;]+);base64,(.+)$/.exec(dataUrl);
+        if (hit) { mime = hit[1]; base64 = hit[2]; }
+      }
+      if (base64 || a.textContent) {
+        out.push({
+          id: a.id || '',
+          name: a.name || '',
+          mime,
+          url: a.url || '',
+          path: a.path || '',
+          ...(base64 ? { base64, dataUrl: dataUrl || `data:${mime};base64,${base64}` } : {}),
+          ...(a.caption ? { caption: String(a.caption) } : {}),
+          ...(a.textContent ? { textContent: String(a.textContent) } : {}),
+        });
+      }
+    }
+    return out;
+  }
+
   prepare(chatId, input, {
     settingsOverride = {}, historyBefore = null, allowEmptyInput = false, skipStateProtocol = false,
     withText = false, stateOverride = null, retrievalHits = null, retrievalNote = '', semanticLoreHits = [],
+    speakerId = null, directorPlan = null, inputAttachments = null,
   } = {}) {
     const chat = chats.getChat(this.db, chatId);
     if (!chat) throw Object.assign(new Error('会话不存在'), { status: 404 });
-    const character = chars.getCharacter(this.db, chat.character_id);
+    const members = chat.is_group ? chats.listChatMembers(this.db, chatId) : [];
+    const targetCharId = speakerId || chat.character_id;
+    const character = chars.getCharacter(this.db, targetCharId) ?? chars.getCharacter(this.db, chat.character_id);
     if (!character) throw Object.assign(new Error('角色不存在'), { status: 404 });
 
-    const settings = { ...this.runtime(chat), ...settingsOverride };
+    let settings = { ...this.runtime(chat), ...settingsOverride };
+    const preset = this._resolvePreset(settings);
+    if (preset && !chat.settings?.model) {
+      if (preset.temperature !== undefined && chat.settings?.temperature === undefined) settings.temperature = preset.temperature;
+      if (preset.maxTokens !== undefined && chat.settings?.maxTokens === undefined) settings.maxTokens = preset.maxTokens;
+      if (preset.budget !== undefined && chat.settings?.budget === undefined) settings.budget = preset.budget;
+    }
+
     const personal = chat.personal_id
       ? chars.getPersonal(this.db, chat.personal_id)
       : chars.getDefaultPersonal(this.db);
@@ -414,10 +596,13 @@ export class ChatService {
       ? allRecent
       : allRecent.filter((m) => m.id < historyBefore);
     const historyIds = new Set(historyRows.map((m) => m.id));
-    const history = historyRows.map((m) => ({ role: m.role, content: m.body || m.raw || '' }));
+    const history = historyRows.map((m) => ({
+      role: m.role,
+      speakerName: m.speaker_name || (m.role === 'user' ? (personal?.name ?? '你') : character.name),
+      content: m.body || m.raw || '',
+      attachments: this._resolveAttachments(m.meta?.attachments),
+    }));
 
-    // 召回：外面已经算好（向量 + 决策规划）就直接用；否则退回纯 FTS。
-    // 两条路都要排掉「本来就在历史窗口里」的消息，避免同一段话进两次提示词。
     const hits = Array.isArray(retrievalHits)
       ? retrievalHits.filter((r) => !historyIds.has(r.id)).slice(0, settings.retrievalLimit)
       : (settings.retrieval
@@ -425,7 +610,11 @@ export class ChatService {
           .filter((r) => !historyIds.has(r.id))
         : []);
 
-    const lore = matchLorebook({ card: character.card, world, input, history: historyRows });
+    const chatVars = extras.listVariables(this.db, { scope: `chat:${chatId}` });
+    const globalVars = extras.listVariables(this.db, { scope: 'global' });
+    const state = stateOverride ?? chat.state ?? {};
+
+    const lore = matchLorebook({ card: character.card, world, input, history: historyRows, state, vars: chatVars });
     if (Array.isArray(semanticLoreHits) && semanticLoreHits.length) {
       const seenLore = new Set(lore.hits.map((h) => String(h.content ?? '').trim()));
       for (const sh of semanticLoreHits) {
@@ -437,9 +626,7 @@ export class ChatService {
       }
     }
     const spec = widgetSpec(character.card);
-    const state = stateOverride ?? chat.state ?? {};   // 注意用 hydrate 后的对象，不要拿 state_json 字符串
     const knobDir = buildKnobDirectives(settings, { history: historyRows, state });
-    // 宏上下文：角色卡字段 + 玩家人设 + 当前输入。{{char}} / {{user}} / {{time}} 都从这来。
     const macroCtx = {
       char: {
         name: character.name,
@@ -448,10 +635,13 @@ export class ChatService {
         scenario: character.card?.data?.scenario ?? '',
       },
       user: { name: personal?.name ?? '你', persona: personal?.persona ?? {} },
+      group: members.length > 1 ? members.map((m) => m.name) : '',
+      vars: chatVars,
+      globalVars,
+      state,
       input,
       lastMessage: historyRows.length ? (historyRows[historyRows.length - 1].body ?? '') : '',
     };
-    // 正则规则：卡自带（extensions.regex_scripts）+ 全局设置，合并去重
     const cardRules = character.card?.data?.extensions?.regex_scripts
       ?? character.card?.extensions?.regex_scripts ?? [];
     const regexRules = dedupeRegexRules([
@@ -459,14 +649,31 @@ export class ChatService {
       ...(Array.isArray(settings.regexRules) ? settings.regexRules : []),
     ]);
 
-    // 显式配了 stateProtocol 就用配置的，否则按卡的 widget 生成；再叠加接力锚点
+    const exprMap = extractExpressionMap(character.card);
+    const exprDirective = skipStateProtocol ? '' : buildExpressionDirective(exprMap);
     const stateProtocolBase = skipStateProtocol
       ? ''
       : (String(settings.stateProtocol ?? '').trim()
         ? settings.stateProtocol
         : buildStateProtocol(spec, state));
-    const stateProtocol = [stateProtocolBase, knobDir.postHistoryAppend].filter(Boolean).join('\n\n');
-    const writingRules = knobDir.rulesAppend ? `${DEFAULT_RULES}\n\n${knobDir.rulesAppend}` : undefined;
+    const stateProtocol = [stateProtocolBase, knobDir.postHistoryAppend, exprDirective].filter(Boolean).join('\n\n');
+
+    const presetRules = preset?.writingRules !== undefined && preset.writingRules !== ''
+      ? preset.writingRules
+      : DEFAULT_RULES;
+    const writingRules = knobDir.rulesAppend ? `${presetRules}\n\n${knobDir.rulesAppend}` : (preset?.writingRules || undefined);
+
+    const resolvedInputAtts = this._resolveAttachments(inputAttachments);
+    const memberCards = new Map();
+    if (members.length > 1) {
+      for (const m of members) {
+        const mc = chars.getCharacter(this.db, m.characterId);
+        if (mc) memberCards.set(m.characterId, mc);
+      }
+    }
+    const groupCtx = members.length > 1
+      ? { speaker: members.find((m) => m.characterId === character.id) ?? { characterId: character.id, name: character.name }, members, memberCards }
+      : null;
 
     const prompt = buildPrompt({
       card: character.card,
@@ -476,12 +683,18 @@ export class ChatService {
       memory: memoryForPrompt(this.db, chat, chatId),
       retrieval: hits,
       history,
+      group: groupCtx,
+      directorPlan,
       writingRules,
       stateProtocol,
       input,
-      allowEmptyInput,
+      inputAttachments: resolvedInputAtts.filter((a) => !a.textContent && (a.base64 || a.dataUrl)),
+      allowEmptyInput: allowEmptyInput || resolvedInputAtts.length > 0,
     }, {
       budget: settings.budget,
+      systemBase: preset?.systemBase || undefined,
+      writingRules,
+      postHistoryAppend: preset?.postHistory || '',
       lorebookPosition: settings.lorebookPosition,
       promptCacheMode: settings.promptCacheMode,
       withText,
@@ -492,6 +705,8 @@ export class ChatService {
     return {
       chat, character, personal, world, settings, prompt, retrieval: hits,
       lorebookHits: lore.hits, knobs: knobDir.knobs, spec, state,
+      expressions: exprMap,
+      preset: preset ? { id: preset.id, name: preset.name } : null,
       retrievalNote: retrievalNote || (settings.retrieval ? 'fts' : 'off'),
       regexRules,
     };
@@ -621,28 +836,210 @@ export class ChatService {
   // -------------------------------------------------------------------------
   // 发送 / 重生成 / 续写 / 编辑
   // -------------------------------------------------------------------------
-  async *send({ chatId, input, signal, settingsOverride = {} }) {
-    const text = String(input ?? '').trim();
-    if (!text) throw Object.assign(new Error('消息不能为空'), { status: 400 });
+  async _pickSmartGroupIds({ chat, members, history, input, settings }) {
+    try {
+      const aux = resolveAuxSettings(settings);
+      const res = await this.providerFor(aux).complete({
+        baseUrl: aux.baseUrl,
+        apiKey: aux.apiKey,
+        model: aux.model,
+        headers: aux.headers,
+        messages: buildGroupSelectMessages({
+          members, history, input, customPrompt: settings.groupSelectPrompt || '',
+        }),
+        temperature: 0.2,
+        maxTokens: 160,
+      });
+      return parseGroupSelection(res?.text, members).speakerIds;
+    } catch {
+      return [];
+    }
+  }
 
-    const retrieval = await this.planRetrieval(chatId, text, settingsOverride);
-    const { settings, prompt, spec, state: prevState } = this.prepare(chatId, text, {
-      settingsOverride,
-      retrievalHits: retrieval.hits,
-      retrievalNote: retrieval.note,
-      semanticLoreHits: retrieval.loreHits,
-    });
+  async _captionImageAttachments(attachments = [], settings = {}) {
+    const out = [];
+    for (const a of attachments) {
+      if (!a || !a.base64 || a.caption || a.textContent) { out.push(a); continue; }
+      try {
+        const res = await this.providerFor(settings).complete({
+          baseUrl: settings.baseUrl,
+          apiKey: settings.apiKey,
+          model: settings.model,
+          headers: settings.headers,
+          messages: [{
+            role: 'user',
+            content: '【任务：图片描述】请客观、简明描述图片里的主要画面、人物神态与场景细节（≤120字）。',
+            attachments: [a],
+          }],
+          maxTokens: 200,
+        });
+        out.push({ ...a, caption: String(res?.text ?? '').trim() });
+      } catch {
+        out.push(a);
+      }
+    }
+    return out;
+  }
 
-    // 先落用户消息：即使后面挂了，用户这条也在，不会出现「发了但没记录」
+  async *send({
+    chatId, input = '', attachments = [], speakerId = null, groupMode = null, manualDirectorNote = '', signal, settingsOverride = {},
+  }) {
+    const rawInput = String(input ?? '').trim();
+    const resolvedAtts = this._resolveAttachments(attachments);
+    if (!rawInput && !resolvedAtts.length) throw Object.assign(new Error('消息不能为空'), { status: 400 });
+
+    const chat = chats.getChat(this.db, chatId);
+    if (!chat) throw Object.assign(new Error('会话不存在'), { status: 404 });
+    const baseRuntime = { ...this.runtime(chat), ...settingsOverride };
+
+    // 文本附件直入当轮输入；图像附件如在 caption 模式下先做描述归纳
+    const textAttNotes = resolvedAtts.filter((a) => a.textContent).map((a) => `\n\n[附件 ${a.name || 'file'}]\n${a.textContent.slice(0, 4000)}`);
+    let combinedInput = rawInput + textAttNotes.join('');
+    let finalAtts = resolvedAtts.filter((a) => !a.textContent);
+    if (finalAtts.length && baseRuntime.visionMode === 'caption') {
+      finalAtts = await this._captionImageAttachments(finalAtts, baseRuntime);
+      const desc = finalAtts.map((a) => (a.caption ? `[附图说明：${a.caption}]` : '[用户发送了一张图片]')).join(' ');
+      if (desc) combinedInput = [combinedInput, desc].filter(Boolean).join('\n');
+    }
+
+    const hookRes = await this.plugins.runHook('before:send', { content: combinedInput, chatId }, { chatId, characterId: chat.character_id });
+    if (typeof hookRes.payload?.content === 'string' && hookRes.payload.content.trim()) {
+      combinedInput = hookRes.payload.content.trim();
+    }
+
+    const userMeta = finalAtts.length ? { attachments: finalAtts.map(({ base64, dataUrl, ...rest }) => rest) } : {};
     const userMsg = messages.appendMessage(this.db, {
-      chatId, role: 'user', body: text,
+      chatId, role: 'user', body: combinedInput || '[图片]', meta: userMeta,
     });
-    // 首条话给会话当标题；用户自己改过标题就不再动
-    chats.maybeAutoTitle(this.db, chatId, text);
+    chats.maybeAutoTitle(this.db, chatId, combinedInput || '图片消息');
     yield { type: 'user', message: publicMessage(userMsg) };
-    yield { type: 'prompt', report: prompt.report, retrieval: retrievalInfo(retrieval) };
 
-    yield* this._streamAssistant({ chatId, prompt, settings, spec, prevState, signal });
+    const members = chat.is_group ? chats.listChatMembers(this.db, chatId) : [];
+    const activeMembers = members.filter((m) => !m.muted);
+    let speakers = [{ characterId: chat.character_id, name: chars.getCharacter(this.db, chat.character_id)?.name ?? '角色' }];
+
+    if (chat.is_group) {
+      if (!activeMembers.length) throw Object.assign(new Error('群里所有角色都被静音了，请先取消至少一位成员的静音'), { status: 400 });
+      const mode = groupMode || chat.group_mode || 'natural';
+      const historyRows = messages.recentMessages(this.db, chatId, 16);
+      const smartIds = mode === 'smart'
+        ? await this._pickSmartGroupIds({ chat, members, history: historyRows, input: combinedInput, settings: baseRuntime })
+        : null;
+      speakers = selectGroupSpeakers({
+        mode, members, input: combinedInput, history: historyRows, preferredSpeakerId: speakerId, smartPickedIds: smartIds,
+      });
+    }
+
+    const retrieval = await this.planRetrieval(chatId, combinedInput, settingsOverride);
+
+    for (let idx = 0; idx < speakers.length; idx++) {
+      if (signal?.aborted) break;
+      const sp = speakers[idx];
+      const spChar = chars.getCharacter(this.db, sp.characterId);
+      if (chat.is_group) {
+        yield {
+          type: 'turn_start',
+          characterId: sp.characterId,
+          speakerName: sp.name,
+          avatarUrl: spChar?.avatar_path ? `/assets/${spChar.avatar_path.split('/').pop()}` : null,
+        };
+      }
+
+      const historyRows = messages.recentMessages(this.db, chatId, 10);
+      const dirPlan = (baseRuntime.directorEnabled || manualDirectorNote)
+        ? await this.director.plan({
+          characterName: sp.name,
+          scenario: spChar?.card?.data?.scenario ?? '',
+          summary: chat.summary ?? '',
+          history: historyRows,
+          input: combinedInput,
+          settings: baseRuntime,
+          manualNote: manualDirectorNote,
+          groupMembers: members,
+          signal,
+        })
+        : null;
+      if (dirPlan) yield { type: 'director', plan: dirPlan, characterId: sp.characterId };
+
+      // 群聊第二位起把前面的回复已经放进 history，所以用 allowEmptyInput；第一位带上用户本轮附件与输入
+      const isFollowTurn = idx > 0;
+      const prepared = this.prepare(chatId, isFollowTurn ? '' : combinedInput, {
+        settingsOverride,
+        historyBefore: isFollowTurn ? null : userMsg.id,
+        allowEmptyInput: isFollowTurn,
+        retrievalHits: retrieval.hits,
+        retrievalNote: retrieval.note,
+        semanticLoreHits: retrieval.loreHits,
+        speakerId: sp.characterId,
+        directorPlan: dirPlan,
+        inputAttachments: isFollowTurn ? [] : finalAtts,
+      });
+      yield {
+        type: 'prompt',
+        report: prepared.prompt.report,
+        retrieval: retrievalInfo(retrieval),
+        characterId: sp.characterId,
+        speakerName: sp.name,
+      };
+      yield* this._streamAssistant({
+        chatId,
+        characterId: sp.characterId,
+        speakerName: chat.is_group ? sp.name : (spChar?.name ?? ''),
+        expressions: prepared.expressions,
+        directorPlan: dirPlan,
+        prompt: prepared.prompt,
+        settings: prepared.settings,
+        spec: prepared.spec,
+        prevState: prepared.state,
+        signal,
+      });
+    }
+  }
+
+  /** 群聊点名 / 推进下一位发言（不需要用户输入新消息）。 */
+  async *triggerGroupTurn({ chatId, speakerId = null, signal, settingsOverride = {} }) {
+    const chat = chats.getChat(this.db, chatId);
+    if (!chat) throw Object.assign(new Error('会话不存在'), { status: 404 });
+    const members = chat.is_group ? chats.listChatMembers(this.db, chatId) : [];
+    const baseRuntime = { ...this.runtime(chat), ...settingsOverride };
+    const historyRows = messages.recentMessages(this.db, chatId, 16);
+
+    let chosen = { characterId: chat.character_id, name: chars.getCharacter(this.db, chat.character_id)?.name ?? '' };
+    if (chat.is_group) {
+      const picked = selectGroupSpeakers({
+        mode: speakerId ? 'manual' : (chat.group_mode === 'all' ? 'natural' : chat.group_mode),
+        members,
+        history: historyRows,
+        preferredSpeakerId: speakerId,
+      });
+      if (!picked.length) throw Object.assign(new Error('没有可发言的未静音群成员'), { status: 400 });
+      chosen = picked[0];
+    }
+    const ch = chars.getCharacter(this.db, chosen.characterId);
+    yield {
+      type: 'turn_start',
+      characterId: chosen.characterId,
+      speakerName: chosen.name,
+      avatarUrl: ch?.avatar_path ? `/assets/${ch.avatar_path.split('/').pop()}` : null,
+    };
+    const prepared = this.prepare(chatId, '', {
+      settingsOverride,
+      allowEmptyInput: true,
+      skipStateProtocol: false,
+      speakerId: chosen.characterId,
+    });
+    yield { type: 'prompt', report: prepared.prompt.report, characterId: chosen.characterId, speakerName: chosen.name };
+    yield* this._streamAssistant({
+      chatId,
+      characterId: chosen.characterId,
+      speakerName: chat.is_group ? chosen.name : (ch?.name ?? ''),
+      expressions: prepared.expressions,
+      prompt: prepared.prompt,
+      settings: prepared.settings,
+      spec: prepared.spec,
+      prevState: prepared.state,
+      signal,
+    });
   }
 
   /**
@@ -872,47 +1269,116 @@ export class ChatService {
     }
   }
 
-  /** 一轮生成的公共后半段：流式 → 剥状态块 → 落库。send / regenerate / continue / branch 共用。 */
+  /** 一轮生成的公共后半段：瞬时重试 + 工具调用循环 + 流式输出 + 表情/状态提取 + 落库。 */
   async *_streamAssistant({
-    chatId, prompt, settings, spec, prevState, signal, appendTo = null, replaceTarget = null,
+    chatId, characterId = null, speakerName = '', expressions = null, directorPlan = null,
+    prompt, settings, spec, prevState, signal, appendTo = null, replaceTarget = null,
   }) {
     const startedAt = Date.now();
     let raw = '';
     let reasoning = '';
     let usage = null;
     let aborted = false;
+    let truncated = false;
     let failure = null;
+    const toolTrace = [];
     const activeProvider = this.providerFor(settings);
+    const availableTools = settings.toolsEnabled
+      ? this.tools.listTools({ chatId, characterId, settings, chatState: prevState })
+      : [];
 
-    try {
-      for await (const ev of activeProvider.stream({
-        baseUrl: settings.baseUrl,
-        apiKey: settings.apiKey,
-        model: settings.model,
-        temperature: settings.temperature,
-        maxTokens: settings.maxTokens,
-        headers: settings.headers,
-        promptCache: settings.promptCacheMode === 'auto',
-        messages: prompt.messages,
-        signal,
-      })) {
-        if (ev.type === 'delta') {
-          raw += ev.text;
-          yield { type: 'delta', text: ev.text };
-        } else if (ev.type === 'reasoning') {
-          if (reasoning.length < 16_000) reasoning += ev.text;
-          yield { type: 'reasoning', text: ev.text };
-        } else if (ev.type === 'usage') {
-          usage = ev.usage;
-          yield { type: 'usage', usage: ev.usage };
+    let workingMessages = prompt.messages;
+    const maxToolRounds = 4;
+
+    for (let toolRound = 0; toolRound <= maxToolRounds; toolRound++) {
+      let attempt = 0;
+      let pendingCalls = [];
+      let roundDone = false;
+
+      while (!roundDone) {
+        let roundTextEmitted = false;
+        try {
+          for await (const ev of activeProvider.stream({
+            baseUrl: settings.baseUrl,
+            apiKey: settings.apiKey,
+            model: settings.model,
+            temperature: settings.temperature,
+            maxTokens: settings.maxTokens,
+            headers: settings.headers,
+            promptCache: settings.promptCacheMode === 'auto',
+            tools: availableTools.length ? availableTools : undefined,
+            messages: workingMessages,
+            signal,
+          })) {
+            if (ev.type === 'delta') {
+              const clean = scrubLoneSurrogates(ev.text);
+              if (clean) {
+                roundTextEmitted = true;
+                raw += clean;
+                yield { type: 'delta', text: clean };
+              }
+            } else if (ev.type === 'reasoning') {
+              if (reasoning.length < 16_000) reasoning += ev.text;
+              yield { type: 'reasoning', text: ev.text };
+            } else if (ev.type === 'tool_calls' && Array.isArray(ev.calls)) {
+              pendingCalls.push(...ev.calls);
+            } else if (ev.type === 'usage') {
+              usage = ev.usage;
+              yield { type: 'usage', usage: ev.usage };
+            } else if (ev.type === 'done' && ev.truncated) {
+              truncated = true;
+            }
+          }
+          roundDone = true;
+        } catch (err) {
+          aborted = signal?.aborted === true || err?.name === 'AbortError' || /中止/.test(err?.message ?? '');
+          if (!aborted && settings.retryOnFailure !== false && !roundTextEmitted && toolRound === 0) {
+            attempt += 1;
+            const kind = classifyError(err, { aborted });
+            const decision = decideRetry(kind, attempt);
+            if (decision.action === 'retry') {
+              yield { type: 'retry', attempt, delayMs: decision.delayMs, reason: decision.reason };
+              await new Promise((r) => setTimeout(r, decision.delayMs));
+              if (signal?.aborted) { aborted = true; failure = err; break; }
+              continue;
+            }
+          }
+          failure = err;
+          break;
         }
       }
-    } catch (err) {
-      aborted = signal?.aborted === true || err?.name === 'AbortError' || /中止/.test(err?.message ?? '');
-      failure = err;
+
+      if (failure || aborted || !pendingCalls.length || toolRound >= maxToolRounds) break;
+
+      // 执行模型请求的工具并把结果回填下一轮上下文
+      yield { type: 'tool', phase: 'call', calls: pendingCalls };
+      const toolMsgs = [];
+      for (const tc of pendingCalls) {
+        const result = await this.tools.execute(tc, { chatId, characterId, settings, chatState: prevState });
+        const serialized = JSON.stringify(result);
+        toolTrace.push({
+          id: tc.id,
+          name: tc.function?.name ?? '',
+          arguments: tc.function?.arguments ?? '{}',
+          result,
+        });
+        toolMsgs.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          name: tc.function?.name ?? '',
+          content: serialized,
+        });
+      }
+      yield { type: 'tool', phase: 'result', results: toolTrace.slice(-pendingCalls.length) };
+      workingMessages = [
+        ...workingMessages,
+        { role: 'assistant', content: raw || '', tool_calls: pendingCalls },
+        ...toolMsgs,
+      ];
+      raw = '';
     }
 
-    // ---- 状态块：先剥再存；模型漏写就非流式补抽一次 -------------------------
+    // ---- 状态块 + 表情标签提取 --------------------------------------------
     let body = raw.trim();
     let stateInfo = null;
     let stateFound = false;
@@ -963,6 +1429,12 @@ export class ChatService {
       chats.updateChat(this.db, chatId, { state: prevState });
     }
 
+    const exprResult = extractMood(body, expressions ?? {});
+    if (exprResult.body !== body) body = exprResult.body;
+    if (exprResult.mood) {
+      yield { type: 'mood', mood: exprResult.mood, url: exprResult.url, characterId };
+    }
+
     const estTotal = prompt?.report?.estimatedTokens || 0;
     const actualPrompt = Number(usage?.prompt_tokens ?? usage?.input_tokens ?? 0);
     const segmentBreakdown = (actualPrompt > 0 && estTotal > 0 && Array.isArray(prompt?.report?.segments))
@@ -978,8 +1450,12 @@ export class ChatService {
       ...(segmentBreakdown ? { segmentBreakdown } : {}),
       ms: Date.now() - startedAt,
       aborted,
+      ...(truncated ? { truncated: true } : {}),
       ...(reasoning.trim() ? { reasoning: reasoning.trim() } : {}),
       ...(spec ? { stateFound, stateExtracted } : {}),
+      ...(exprResult.mood ? { mood: exprResult.mood } : {}),
+      ...(directorPlan ? { director: directorPlan } : {}),
+      ...(toolTrace.length ? { toolCalls: toolTrace } : {}),
       ...(failure && !aborted ? { error: failure.message } : {}),
     };
 
@@ -1013,7 +1489,6 @@ export class ChatService {
         assistant = replaceTarget.target;
       }
     } else if (appendTo) {
-      // 续写：结果拼进同一条消息，正文与 raw 都往后接
       const combinedBody = `${appendTo.body ?? ''}${body}`;
       const combinedRaw = `${appendTo.raw ?? appendTo.body ?? ''}${raw.trim()}`;
       assistant = messages.updateMessage(this.db, appendTo.id, {
@@ -1025,15 +1500,20 @@ export class ChatService {
         meta: { ...(appendTo.meta ?? {}), ...meta, continued: true },
       });
     } else if (body || (stateInfo && Object.keys(stateInfo.applied).length)) {
-      // 只有状态块、没有正文时也存：状态本身是有用信息，但 body 为空不参与检索
       assistant = messages.appendMessage(this.db, {
         chatId,
         role: 'assistant',
+        characterId: characterId || null,
+        speakerName: speakerName || '',
         body,
         raw: raw.trim() || null,
         statePatch: stateInfo ? stateInfo.applied : null,
         meta,
       });
+    }
+
+    if (assistant) {
+      this.plugins.runHook('message:added', { message: publicMessage(assistant), chatId }, { chatId, characterId }).catch(() => {});
     }
 
     if (failure && !aborted) {
@@ -1042,13 +1522,10 @@ export class ChatService {
     if (stateInfo) yield { type: 'state', ...stateInfo };
     yield { type: 'message', message: publicMessage(assistant), aborted };
 
-    // 记忆压缩在 done 之前「启动」、在响应结束后继续跑：不占这一轮的响应时间，
-    // 失败也不影响已生成内容。要等它完成用 chatService.memory.flush()。
     this.memory.maybeCompact(chatId);
-    // 向量索引同样后台补：同一个会话上一轮没建完的，这一轮接着建。
     this.scheduleVectorIndex(chatId);
 
-    yield { type: 'done', aborted, usage };
+    yield { type: 'done', aborted, truncated, usage };
   }
 }
 

@@ -12,7 +12,8 @@ import { touchChat, maybeAutoTitle } from './chats.js';
 const HYDRATE = { json: { state_patch_json: {}, meta_json: {} } };
 
 export function appendMessage(db, {
-  chatId, role, body = '', raw = null, statePatch = null, meta = {}, createdAt,
+  chatId, role, body = '', raw = null, statePatch = null, meta = {},
+  characterId = null, speakerName = '', createdAt,
 } = {}) {
   if (!chatId) throw new Error('appendMessage 需要 chatId');
   if (!['user', 'assistant', 'system'].includes(role)) {
@@ -22,12 +23,15 @@ export function appendMessage(db, {
   const ts = createdAt ?? now();
   return withTx(db, () => {
     const res = db.prepare(`
-      INSERT INTO message (chat_id, role, body, raw, state_patch_json, meta_json, created_at)
-      VALUES (?,?,?,?,?,?,?)
+      INSERT INTO message (chat_id, role, body, raw, state_patch_json, meta_json, character_id, speaker_name, created_at)
+      VALUES (?,?,?,?,?,?,?,?,?)
     `).run(
       chatId, role, body, raw,
       statePatch == null ? null : toJson(statePatch, {}),
-      toJson(meta, {}), ts,
+      toJson(meta, {}),
+      characterId || null,
+      String(speakerName ?? ''),
+      ts,
     );
     const id = Number(res.lastInsertRowid);
     indexMessage(db, { id, chatId, body });
@@ -79,7 +83,7 @@ export function updateMessage(db, id, patch = {}) {
   const body = patch.body ?? cur.body;
   return withTx(db, () => {
     db.prepare(`
-      UPDATE message SET role = ?, body = ?, raw = ?, state_patch_json = ?, meta_json = ?
+      UPDATE message SET role = ?, body = ?, raw = ?, state_patch_json = ?, meta_json = ?, character_id = ?, speaker_name = ?
        WHERE id = ?
     `).run(
       patch.role ?? cur.role,
@@ -89,6 +93,8 @@ export function updateMessage(db, id, patch = {}) {
         ? (patch.statePatch == null ? null : toJson(patch.statePatch, {}))
         : cur.state_patch_json,
       patch.meta !== undefined ? toJson(patch.meta, {}) : cur.meta_json,
+      patch.characterId !== undefined ? patch.characterId : cur.character_id,
+      patch.speakerName !== undefined ? String(patch.speakerName ?? '') : (cur.speaker_name ?? ''),
       id,
     );
     if (body !== cur.body) indexMessage(db, { id, chatId: cur.chat_id, body });

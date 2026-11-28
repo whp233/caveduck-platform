@@ -1,36 +1,101 @@
 // Anthropic 原生 provider（Messages API）。
 //
-// 与 OpenAI 的两处硬差异，都在适配层里消化：
-//   1. system 是顶层字段，且只认一条 —— 我们把 messages 里所有 system 合并后传顶层；
-//   2. 角色只有 user / assistant，模型侧叫 assistant（和 OpenAI 一致），但要显式删掉空消息。
-// 事件契约与 openai.js 完全一致：delta / reasoning / usage / done。
+// 与 OpenAI 的硬差异都在适配层消化：
+//   1. system 是顶层字段，支持 promptCache ephemeral 断点；
+//   2. 多模态图片（base64 content block）与 tool_use / tool_result；
+//   3. 续写（assistant prefill）模式下，tailSystem 并入前一条 user，保持 assistant 在末位。
 import { ProviderError } from './openai.js';
 import { buildHeaders, hasAuthHeader } from './auth.js';
+import { createLiteralThinkingSplitter, isPlaceholderKey } from '../core/text.js';
 
 const DEFAULT_BASE = 'https://api.anthropic.com/v1';
 const API_VERSION = '2023-06-01';
 
-/** 把统一 messages 拆成 Anthropic 的 { system, messages }。
- * promptCache=true 时：
- * 1. 只把前置稳定 system 放进顶层 system 并加 cache_control: ephemeral；
- * 2. 历史之后的动态 system（世界书/召回/状态协议）并入最后一条 user，不污染缓存前缀；
- * 3. 历史末尾再打一个 ephemeral 断点，让整段历史前缀一起命中缓存。
- */
+function buildAnthropicContent(m) {
+  const text = String(m?.content ?? '');
+  if (m?.role === 'tool') {
+    return [{
+      type: 'tool_result',
+      tool_use_id: m.tool_call_id ?? m.toolCallId ?? '',
+      content: text || '{}',
+    }];
+  }
+  if (m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+    const blocks = [];
+    if (text) blocks.push({ type: 'text', text });
+    for (const tc of m.tool_calls) {
+      let inputObj = {};
+      try { inputObj = JSON.parse(tc.function?.arguments || '{}'); } catch { inputObj = {}; }
+      blocks.push({ type: 'tool_use', id: tc.id, name: tc.function?.name, input: inputObj });
+    }
+    return blocks;
+  }
+  const atts = Array.isArray(m?.attachments) ? m.attachments.filter((a) => a?.base64 || a?.dataUrl) : [];
+  if (!atts.length) return text;
+  const blocks = atts.map((a) => {
+    let mediaType = a.mime || 'image/png';
+    let b64 = a.base64 || '';
+    if (!b64 && a.dataUrl) {
+      const match = /^data:([^;]+);base64,(.+)$/.exec(a.dataUrl);
+      if (match) { mediaType = match[1]; b64 = match[2]; }
+    }
+    return { type: 'image', source: { type: 'base64', media_type: mediaType, data: b64 } };
+  });
+  if (text) blocks.push({ type: 'text', text });
+  return blocks;
+}
+
+function appendTextToAnthropicContent(curContent, extraText) {
+  if (!extraText) return curContent;
+  if (typeof curContent === 'string') return `${curContent}\n\n${extraText}`;
+  if (Array.isArray(curContent)) {
+    const cloned = [...curContent];
+    const lastTextIdx = cloned.findLastIndex((b) => b.type === 'text');
+    if (lastTextIdx >= 0) {
+      cloned[lastTextIdx] = { ...cloned[lastTextIdx], text: `${cloned[lastTextIdx].text}\n\n${extraText}` };
+    } else {
+      cloned.push({ type: 'text', text: extraText });
+    }
+    return cloned;
+  }
+  return extraText;
+}
+
+function prependTextToAnthropicContent(extraText, curContent) {
+  if (!extraText) return curContent;
+  if (typeof curContent === 'string') return `${extraText}\n\n${curContent}`;
+  if (Array.isArray(curContent)) return [{ type: 'text', text: extraText }, ...curContent];
+  return extraText;
+}
+
+/** 把统一 messages 拆成 Anthropic 的 { system, messages }。 */
 export function toAnthropicMessages(messages = [], { promptCache = false } = {}) {
+  const pushOrMerge = (out, role, content) => {
+    const hasStructured = Array.isArray(content);
+    if (out.length && out[out.length - 1].role === role) {
+      if (typeof out[out.length - 1].content === 'string' && !hasStructured) {
+        out[out.length - 1].content += `\n\n${content}`;
+      } else {
+        const prev = Array.isArray(out[out.length - 1].content)
+          ? out[out.length - 1].content
+          : [{ type: 'text', text: out[out.length - 1].content }];
+        const next = hasStructured ? content : [{ type: 'text', text: content }];
+        out[out.length - 1].content = [...prev, ...next];
+      }
+    } else {
+      out.push({ role, content });
+    }
+  };
+
   if (!promptCache) {
     const systemParts = [];
     const out = [];
     for (const m of messages) {
-      const content = String(m?.content ?? '');
-      if (!content) continue;
-      if (m.role === 'system') { systemParts.push(content); continue; }
+      const content = buildAnthropicContent(m);
+      if (!content || (Array.isArray(content) && !content.length)) continue;
+      if (m.role === 'system') { systemParts.push(String(m.content ?? '')); continue; }
       const role = m.role === 'assistant' ? 'assistant' : 'user';
-      if (out.length && out[out.length - 1].role === role) {
-        // Anthropic 要求 user/assistant 交替：相邻同角色就合并，别硬塞空消息
-        out[out.length - 1].content += `\n\n${content}`;
-      } else {
-        out.push({ role, content });
-      }
+      pushOrMerge(out, role, content);
     }
     return { system: systemParts.join('\n\n'), messages: out };
   }
@@ -40,32 +105,27 @@ export function toAnthropicMessages(messages = [], { promptCache = false } = {})
   const out = [];
   let seenTurn = false;
   for (const m of messages) {
-    const content = String(m?.content ?? '');
-    if (!content) continue;
+    const content = buildAnthropicContent(m);
+    if (!content || (Array.isArray(content) && !content.length)) continue;
     if (m.role === 'system') {
-      if (!seenTurn) leadingSystem.push(content);
-      else tailSystem.push(content);
+      if (!seenTurn) leadingSystem.push(String(m.content ?? ''));
+      else tailSystem.push(String(m.content ?? ''));
       continue;
     }
     seenTurn = true;
     const role = m.role === 'assistant' ? 'assistant' : 'user';
-    if (out.length && out[out.length - 1].role === role) {
-      out[out.length - 1].content += `\n\n${content}`;
-    } else {
-      out.push({ role, content });
-    }
+    pushOrMerge(out, role, content);
   }
 
   if (tailSystem.length) {
     const tailText = tailSystem.join('\n\n');
     const last = out.at(-1);
     if (last && last.role === 'user') {
-      last.content = `${tailText}\n\n${last.content}`;
+      last.content = prependTextToAnthropicContent(tailText, last.content);
     } else if (last && last.role === 'assistant') {
-      // 续写（assistant prefill）必须保持最后一条是 assistant，把动态系统提示并入前面最近的 user（或插在 assistant 前）
       const lastUserIdx = out.findLastIndex((m) => m.role === 'user');
       if (lastUserIdx >= 0) {
-        out[lastUserIdx].content = `${out[lastUserIdx].content}\n\n${tailText}`;
+        out[lastUserIdx].content = appendTextToAnthropicContent(out[lastUserIdx].content, tailText);
       } else {
         out.splice(out.length - 1, 0, { role: 'user', content: tailText });
       }
@@ -79,13 +139,18 @@ export function toAnthropicMessages(messages = [], { promptCache = false } = {})
     ? [{ type: 'text', text: systemText, cache_control: { type: 'ephemeral' } }]
     : '';
 
-  // 在最后一条完整消息上打缓存断点（普通模式是最后一条 user 前的历史；prefill 模式是 assistant 前的 user）
   const anchorIdx = out.length >= 2 && (out.at(-1).role === 'user' || out.at(-1).role === 'assistant')
     ? out.length - 2
     : -1;
-  const cachedMessages = out.map((m, i) => (i === anchorIdx
-    ? { role: m.role, content: [{ type: 'text', text: m.content, cache_control: { type: 'ephemeral' } }] }
-    : m));
+  const cachedMessages = out.map((m, i) => {
+    if (i !== anchorIdx) return m;
+    if (Array.isArray(m.content)) {
+      const cloned = [...m.content];
+      if (cloned.length) cloned[cloned.length - 1] = { ...cloned[cloned.length - 1], cache_control: { type: 'ephemeral' } };
+      return { role: m.role, content: cloned };
+    }
+    return { role: m.role, content: [{ type: 'text', text: m.content, cache_control: { type: 'ephemeral' } }] };
+  });
 
   return { system, messages: cachedMessages };
 }
@@ -99,9 +164,21 @@ function sseEventsFor(line, state) {
     try { obj = JSON.parse(payload); } catch { return null; }
     const out = [];
     switch (obj.type) {
+      case 'content_block_start':
+        if (obj.content_block?.type === 'tool_use') {
+          state.toolBlocks.set(obj.index, {
+            id: obj.content_block.id || `call_${obj.index}`,
+            type: 'function',
+            function: { name: obj.content_block.name || '', arguments: '' },
+          });
+        }
+        break;
       case 'content_block_delta':
         if (obj.delta?.type === 'text_delta') out.push({ type: 'delta', text: obj.delta.text });
         else if (obj.delta?.type === 'thinking_delta') out.push({ type: 'reasoning', text: obj.delta.thinking });
+        else if (obj.delta?.type === 'input_json_delta' && state.toolBlocks.has(obj.index)) {
+          state.toolBlocks.get(obj.index).function.arguments += obj.delta.partial_json ?? '';
+        }
         break;
       case 'message_start':
         if (obj.message?.usage) out.push({ type: 'usage', usage: obj.message.usage });
@@ -130,6 +207,7 @@ export async function* streamChat(opts) {
     messages = [],
     temperature = 1,
     maxTokens = 1024,
+    tools,
     signal,
     extra = {},
     headers = {},
@@ -138,9 +216,18 @@ export async function* streamChat(opts) {
     timeoutMs = 180_000,
   } = opts ?? {};
 
-  if (!apiKey && !hasAuthHeader(headers)) throw new ProviderError('缺少 API key（Anthropic 用 x-api-key）');
+  const usableKey = isPlaceholderKey(apiKey) ? '' : apiKey;
+  if (!usableKey && !hasAuthHeader(headers)) throw new ProviderError('缺少 API key（Anthropic 用 x-api-key）');
   const { system, messages: msgs } = toAnthropicMessages(messages, { promptCache });
   if (!msgs.length) throw new ProviderError('messages 不能为空');
+
+  const toolDefs = Array.isArray(tools) && tools.length
+    ? tools.map((t) => ({
+      name: t.name,
+      description: t.description ?? '',
+      input_schema: t.parameters ?? { type: 'object', properties: {} },
+    }))
+    : null;
 
   const url = `${String(baseUrl).replace(/\/+$/, '')}/messages`;
   const body = {
@@ -150,6 +237,7 @@ export async function* streamChat(opts) {
     temperature,
     stream: true,
     ...(system ? { system } : {}),
+    ...(toolDefs ? { tools: toolDefs } : {}),
     ...extra,
   };
 
@@ -162,7 +250,7 @@ export async function* streamChat(opts) {
       method: 'POST',
       headers: buildHeaders({
         provider: 'anthropic',
-        apiKey,
+        apiKey: usableKey,
         custom: headers,
         base: { 'content-type': 'application/json', accept: 'text/event-stream', 'anthropic-version': API_VERSION },
       }),
@@ -182,8 +270,13 @@ export async function* streamChat(opts) {
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
-  const state = { data: [], finishReason: null };
+  const state = { data: [], finishReason: null, toolBlocks: new Map() };
   let buf = '';
+  const pendingOut = [];
+  const splitter = createLiteralThinkingSplitter(
+    (text) => pendingOut.push({ type: 'delta', text }),
+    (text) => pendingOut.push({ type: 'reasoning', text }),
+  );
 
   try {
     while (true) {
@@ -198,10 +291,29 @@ export async function* streamChat(opts) {
         const evs = sseEventsFor(line, state);
         if (evs) pending.push(...evs);
       }
-      for (const ev of pending) yield ev;
+      for (const ev of pending) {
+        if (ev.type === 'delta') {
+          splitter.feed(ev.text);
+          for (const outEv of pendingOut.splice(0, pendingOut.length)) yield outEv;
+        } else {
+          yield ev;
+        }
+      }
     }
-    if (state.data.length) for (const ev of sseEventsFor('', state) ?? []) yield ev;
-    yield { type: 'done', finishReason: state.finishReason ?? 'end_turn' };
+    if (state.data.length) {
+      for (const ev of sseEventsFor('', state) ?? []) {
+        if (ev.type === 'delta') splitter.feed(ev.text);
+        else yield ev;
+      }
+    }
+    splitter.flush();
+    for (const outEv of pendingOut.splice(0, pendingOut.length)) yield outEv;
+    if (state.toolBlocks.size) {
+      const calls = [...state.toolBlocks.values()].filter((c) => c.function?.name);
+      if (calls.length) yield { type: 'tool_calls', calls };
+    }
+    const fr = state.finishReason ?? 'end_turn';
+    yield { type: 'done', finishReason: fr, truncated: fr === 'max_tokens' };
   } finally {
     try { await reader.cancel(); } catch { /* 已结束 */ }
   }
@@ -221,7 +333,8 @@ export async function complete(opts) {
     fetchImpl = globalThis.fetch,
     timeoutMs = 120_000,
   } = opts ?? {};
-  if (!apiKey && !hasAuthHeader(headers)) throw new ProviderError('缺少 API key');
+  const usableKey = isPlaceholderKey(apiKey) ? '' : apiKey;
+  if (!usableKey && !hasAuthHeader(headers)) throw new ProviderError('缺少 API key');
 
   const { system, messages: msgs } = toAnthropicMessages(messages);
   const url = `${String(baseUrl).replace(/\/+$/, '')}/messages`;
@@ -232,7 +345,7 @@ export async function complete(opts) {
     method: 'POST',
     headers: buildHeaders({
       provider: 'anthropic',
-      apiKey,
+      apiKey: usableKey,
       custom: headers,
       base: { 'content-type': 'application/json', accept: 'application/json', 'anthropic-version': API_VERSION },
     }),

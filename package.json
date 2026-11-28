@@ -1,16 +1,16 @@
 {
   "name": "caveduck-platform",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "private": true,
   "type": "module",
-  "description": "本地运行的 AI 角色扮演平台：分层提示词 + 分层记忆 + 结构化状态栏",
+  "description": "本地运行的 AI 角色扮演平台：分层提示词 + 分层记忆 + 结构化状态栏 + 群聊/导演/多模态/MCP/插件",
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
     "start": "node src/server.js",
     "start:fake": "node src/server.js --fake",
-    "test": "node tests/m0.mjs && node tests/m1.mjs && node tests/m2.mjs && node tests/m3.mjs && node tests/m4.mjs && node tests/m5.mjs && node tests/m6.mjs && node tests/providers.mjs && node tests/m7.mjs && node tests/m8.mjs && node tests/m9.mjs && node tests/m10.mjs && node tests/m11.mjs && node tests/m12.mjs && node tests/m13.mjs && node tests/m14.mjs",
+    "test": "node tests/m0.mjs && node tests/m1.mjs && node tests/m2.mjs && node tests/m3.mjs && node tests/m4.mjs && node tests/m5.mjs && node tests/m6.mjs && node tests/providers.mjs && node tests/m7.mjs && node tests/m8.mjs && node tests/m9.mjs && node tests/m10.mjs && node tests/m11.mjs && node tests/m12.mjs && node tests/m13.mjs && node tests/m14.mjs && node tests/m15.mjs",
     "test:m0": "node tests/m0.mjs",
     "test:m1": "node tests/m1.mjs",
     "test:m2": "node tests/m2.mjs",
@@ -31,6 +31,7 @@
     "test:m11": "node tests/m11.mjs",
     "test:m12": "node tests/m12.mjs",
     "test:m13": "node tests/m13.mjs",
-    "test:m14": "node tests/m14.mjs"
+    "test:m14": "node tests/m14.mjs",
+    "test:m15": "node tests/m15.mjs"
   }
 }

@@ -59,7 +59,7 @@ Tavo 是 Bitbear 做的**本地优先 AI 角色扮演前端**：Android / iOS Ap
 | 卡导出（PNG / CHARX / JSON，v2/v3） | ✅ 已有 | `src/service/library.js:363`；`tests/m1.mjs` §4 |
 | 12 段卡编辑器 + 世界书/开场白/状态栏编辑 | ✅ 已有 | `src/core/sections.js:11-66`；`web/app.js:1198`（renderEditor）；`tests/m5.mjs` §1 |
 | 卡库搜索（名/昵称）/ 标签展示 / 复制 / 删除 | ✅ 已有 | `src/service/library.js:75-148`；`src/store/characters.js:48-68`；`tests/m1.mjs` §5 |
-| 三平台在线拉卡（Caveduck / Eden / DZMM） | ⚠️ 部分 | `src/service/puller.js`；`tests/m9.mjs` §1–2、`tests/m12.mjs` §2–5；`README.md:56-58`（仅这三站，不是通用 URL 导入） |
+| 三平台 + 通用卡站 URL 导入 | ✅ 已有 | `src/service/puller.js` + `src/core/universalImport.js`（M9/M12/M15）：Caveduck / Eden / DZMM 全功能抓卡 + Chub API / JanitorAI `__NEXT_DATA__`/OG / 直链 PNG·CHARX·JSON（遇到 Cloudflare/CAPTCHA 阻断如实透传，不绕过） |
 | Persona 多套 / 默认 / 会话切换 | ✅ 已有 | `src/service/library.js:311-327`；`web/app.js:2262`（refreshPersonals）/`2327`（openPersonaDialog）；`tests/m9.mjs:453` |
 | 世界 / 世界书关键词激活（常驻、次级键、预算） | ✅ 已有 | `src/core/lorebook.js:101-161`；`src/service/library.js:291-307`；`tests/m8.mjs:47` |
 | 多开场白 | ✅ 已有 | `src/service/library.js:275`；`web/app.js:1382`；`tests/m8.mjs:341` |
@@ -81,22 +81,23 @@ Tavo 是 Bitbear 做的**本地优先 AI 角色扮演前端**：Android / iOS Ap
 | 宏替换（`{{char}}` / `{{user}}` / 变量） | ✅ 已有 | `src/core/macros.js`（M13）；`buildPrompt({macros})`；`tests/m13.mjs` §1/§3 |
 | 卡级 `post_history_instructions` 进提示词 | ✅ 已有 | `src/core/prompt.js`（M13，拼在状态协议之后）；`tests/m13.mjs` §3 |
 | 正则规则（作用域 / 时机 / 替换 / 裁剪） | ✅ 已有 | `src/core/regex.js`（M13/M14）：prompt/display/both + `user/char/reasoning/lorebook/all` 作用域 + `trimStrings` + ST `placement` 映射 |
-| 群聊 | ❌ 缺 | `HANDOFF.md:7` 明列未做；`src/store/chats.js` 无成员表 |
-| TTS | ⚠️ 部分 | 浏览器 Web Speech 原生「朗读」按钮（M14，`web/app.js`）；缺独立 TTS 服务商与角色音色绑定 |
-| 生图 | ❌ 缺 | `HANDOFF.md:7`；`docs/02-plan.md:54` 列为 P2；`src/` 无 image generation 模块 |
-| 图片输入 / 多模态 | ❌ 缺 | `src/providers/openai.js` / `anthropic.js` / `gemini.js` 只发文本 `content`，没有 `image_url` / `inlineData` 分支 |
-| 消息翻译 | ❌ 缺 | `src/` 无 translate 模块；`src/server/app.js` 无翻译路由 |
+| 群聊 | ✅ 已有 | `src/store/chats.js`（`chat_member` 表）+ `src/core/group.js` + `src/service/chat.js`（M15）：`natural`/`all`/`manual`/`smart` 4 模式、成员静音、`@点名`、`/turn` |
+| TTS | ✅ 已有 | `src/service/tts.js` + `POST /api/tts/speak`（M15）：浏览器朗读 / OpenAI `/audio/speech` / 自定义 HTTP，含引号对白/代码块/标签过滤与 `/api/characters/:id/voice` 音色绑定 |
+| 生图 | ✅ 已有 | `src/service/image.js` + `/imagine` + `POST /api/chats/:id/imagine`（M15）：OpenAI Images API 与本地 SVG 预览图，支持下载与同词重画 |
+| 图片输入 / 多模态 | ✅ 已有 | `POST /api/uploads` + OpenAI `image_url` / Anthropic `image` / Gemini `inlineData`（M15），支持 `visionMode: auto|native|caption` |
+| 消息翻译 | ✅ 已有 | `src/service/translate.js` + `POST /api/chats/:id/messages/:messageId/translate`（M15）：复用辅助模型或独立翻译配置 |
 | 聊天记录导入导出 | ✅ 已有 | `src/service/chatIO.js`（M13/M14）：JSONL + `.txt` 导出、兼容 ST 字段、角色页「导入记录」与窗口拖入导入 |
-| 预设包导入 / 按会话切换 | ⚠️ 部分 | `src/core/presets.js:1-6` 只有 3 套写卡预设；没有 ST Preset 包导入、没有按会话切 main prompt/post-history |
-| 主题定制 / CSS / 导入导出 | ❌ 缺 | `web/app.js` 只有亮/暗与思考过程开关；`web/style.css` 是固定设计 token |
-| 会话克隆 / 统计 / 全局会话筛选 | ⚠️ 部分 | `src/service/chat.js`（M14）：已实现 `cloneChat` / `stats` 与偏好弹窗展示；缺全局会话列表独立视图 |
-| 快捷回复库 | ❌ 缺 | `docs/02-plan.md:43` 列为 P1，但源码无快捷回复表/路由 |
-| 应用内备份 / 恢复 | ✅ 已有 | `src/service/backup.js`（M14）：支持界面一键打包 `.zip` 备份与在线原子恢复（含 DB/立绘/可选设置） |
+| 预设包导入 / 按会话切换 | ✅ 已有 | `src/core/promptPresets.js` + `src/store/extras.js` + `/api/prompt-presets*`（M15）：导入 ST `prompts[]`/`prompt_order[]`，内置 `builtin-novel-direct` 并支持按会话切换 |
+| 主题定制 / CSS / 导入导出 | ❌ 缺 | `web/app.js` 支持自动/亮/暗与思考过程开关；`web/style.css` 有意保留固定 OKLCH/单黄铜设计 token，不注入外部 CSS |
+| 会话克隆 / 统计 / 全局会话筛选 | ✅ 已有 | `src/service/chat.js`（M14）+ `#/chats` `#view-chats` + `GET /api/chats?q=&characterId=&pinned=&isGroup=`（M15） |
+| 快捷回复库 | ✅ 已有 | `quick_reply` 表 + `/api/quick-replies*` + `#quick-replies-bar` + `/命令`（M15） |
+| 应用内备份 / 恢复 | ✅ 已有 | `src/service/backup.js`（M14/M15，schema v5）：支持界面一键打包 `.zip` 备份与在线原子恢复（含 v5 新表与立绘/可选设置） |
 | 世界书条目向量化 | ✅ 已有 | `src/service/vector.js`（M14，schema v4）：非恒常世界书条目语义索引与召回 + `POST /api/vector/prune` 清理旧模型 |
-| 工具调用 / MCP / 插件 / JS 沙箱 | ❌ 缺 | `src/server/app.js` 无 tools/MCP/plugin 路由；`src/providers/*.js` 无 tool schema |
-| 表情图 / 立绘切换 | ❌ 缺 | `HANDOFF.md:7`；`docs/02-plan.md:52` 列为 P2 |
+| 工具调用 / MCP / 插件 / JS 沙箱 | ✅ 已有 | `src/service/tools.js` + `src/service/mcp.js`（HTTP/Stdio + 本地 `POST /mcp`）+ `src/service/plugins.js`（`node:vm` 沙箱与真实 `choice-deck-1.0.0.tpg` 兼容验证） |
+| 表情图 / 立绘切换 | ✅ 已有 | `src/core/expressions.js` + `src/service/library.js`（M15）：CHARX 自动解包 `expressions/`、编辑器管理页与 `[mood:...]` 角标切换 |
+| `tavern-home` 加固移植（加分项） | ✅ 已有 | `src/core/regex.js` ReDoS 护栏、`src/core/conditionExpr.js` 零 eval 求值器、`src/core/text.js` 流式 `<thinking>` 分流、`src/providers/openai.js` `[DONE]` 后尾包容错与截断标记、`src/core/retry.js` 瞬态退避重试 |
 
-测试口径：`package.json` 已串联 m0–m14 + providers，`npm test` 共 **480 项**（42 + 71 + 58 + 38 + 43 + 28 + 19 + 14 + 38 + 15 + 13 + 5 + 44 + 11 + 24 + 17），全绿。
+测试口径：`package.json` 已串联 `m0`–`m15` + `providers`，`npm test` 共 **491 项**（42 + 71 + 58 + 38 + 43 + 28 + 19 + 14 + 38 + 15 + 13 + 5 + 44 + 11 + 24 + 17 + 11），全绿。
 
 ## 4. 缺口矩阵
 
@@ -136,32 +137,32 @@ Tavo 是 Bitbear 做的**本地优先 AI 角色扮演前端**：Android / iOS Ap
 3. **正则管线**：`src/core/regex.js` + 设置面板「改写规则」，prompt/display 两作用面；卡自带 `regex_scripts` 一起套用。
 4. **聊天记录导入导出**：`src/service/chatIO.js`，JSONL 导出（ST 可读）+ 导入（兼容 ST 字段）；`/api/chats/:id/export` / `/api/chats/import`。
 
-### P1（常见酒馆的默认预期）
+### P1（常见酒馆的默认预期）— **M14 / M15 已全部落地**
 
-1. **预设包**：导入 ST/社区 Preset，按会话切换 main prompt、post-history、jailbreak 段。
-2. **群聊**：多角色同场，至少自然/全员/指定/上下文选人四种模式，成员可静音。
-3. **通用 URL 导入**：Chub、JanitorAI 等卡站链接直接入库，不再只限 Caveduck/Eden/DZMM。
-4. **TTS**：先用浏览器 Web Speech 打通「点一下朗读」，再接角色音色、自动播放与后台播放。
-5. **应用内备份/恢复**：一键导出/导入 `data/`（含 settings 与 assets），不用停服务手拷目录。
-6. **会话管理增强**：会话克隆、统计（天数/消息数/字数）、全局会话列表与按角色筛选。
+1. ✅ **预设包**：导入 ST/社区 Preset，内置 `builtin-novel-direct`，按会话切换 main prompt、post-history、写作规则段（M15）。
+2. ✅ **群聊**：多角色同场，支持 `natural` / `all` / `manual` / `smart` 四种模式、成员静音、`@点名` 与 `/turn`（M15）。
+3. ✅ **通用 URL 导入**：Chub、JanitorAI 等卡站链接与直链 `.png`/`.charx`/`.json` 自动入库（M15）。
+4. ✅ **TTS**：浏览器 Web Speech + OpenAI `/audio/speech` + 自定义 HTTP TTS，带角色音色绑定与对白过滤（M15）。
+5. ✅ **应用内备份/恢复**：一键导出/导入 `.zip`（含 v5 全部新表、settings 与 assets）（M14 / M15）。
+6. ✅ **会话管理增强**：会话克隆、统计、`#/chats` 全局会话列表与多维筛选（M14 / M15）。
 
-### P2（有了更好，不影响基本盘）
+### P2（有了更好，不影响基本盘）— **除外部 CSS 主题注入外已全部落地**
 
-1. **快捷回复库**：预设片段一键填入输入框。
-2. **生图**：`/imagine` 生成、重生成、下载，生成结果按模板注入历史。
-3. **图片输入**：多模态模型先描述图片，再注入对话。
-4. **主题定制**：气泡/字体/背景可调，支持导入导出；先做 CSS 变量层，不急着做 JS 脚本。
-5. **消息翻译**：独立翻译 API + 目标语言 + 长按翻译。
-6. **向量/决策补全**：已完成 —— 设置/索引进度 UI + System One 决策模型（M11）；世界书条目向量化仍未做。
-7. **工具调用 / MCP / 插件**：先做只读工具（web fetch/search），再做写入与插件沙箱。
-8. **思维链显示开关**：一键隐藏 reasoning，不影响生成。
+1. ✅ **快捷回复库**：`quick_reply` 表、输入框快捷栏 `#quick-replies-bar` 与 `/命令` 触发（M15）。
+2. ✅ **生图**：`/imagine` 生成、同词重画、下载与助手附图注入（M15）。
+3. ✅ **图片输入**：多模态原图直传（OpenAI / Anthropic / Gemini）与 `visionMode: auto|native|caption` 视觉转述（M15）。
+4. ❌ **主题定制**：刻意保留 `web/style.css` 固定 OKLCH/单黄铜设计 token（支持自动/亮/暗三档），不注入外部 CSS/脚本。
+5. ✅ **消息翻译**：独立翻译配置 / 辅助模型回退 + 对话消息内联「翻译 / 重译」（M15）。
+6. ✅ **向量/决策补全**：设置/索引进度 UI + System One 决策模型（M11）+ 世界书条目向量化与旧模型清理（M14）。
+7. ✅ **工具调用 / MCP / 插件**：三家模型统一工具调用循环 + 外部 HTTP/Stdio MCP + 本地 `POST /mcp` + `node:vm` `.tpg` 沙箱（M15）。
+8. ✅ **思维链显示开关**：`/thinking` 与会话偏好一键显隐 reasoning，`creative/stream` 跨 chunk 分流（M14 / M15）。
 
-## 6. 待验证（Tavo 未证实，不计入缺口）
+## 6. 额外落地与待验证边界
 
 | 项目 | 现状 | 处理 |
 |---|---|---|
-| 导演模式 / 节奏控制 | 官方文档、商店页未找到对应功能；Tavo 有 Decision API，但那是低成本判定调用，不是导演层 | 待验证，不立项 |
-| 表情图 / 立绘表情差分 | 未找到；Tavo 有图片发送与生图，但没有「按情绪切表情图」的证据 | 待验证，不立项 |
+| 导演模式 / 节奏控制 | ✅ M15 已超前实现：`hold` / `balanced` / `push` 节拍规划（JSON + 启发式回退）与 `/director` 指令 | 已交付，关闭时保持 10 段基线 |
+| 表情图 / 立绘表情差分 | ✅ M15 已超前实现：CHARX 自动拆解 `expressions/`、编辑器页签、`[mood:...]` 角标切换 | 已交付 |
 | 内置社区 / 发现流 / 角色市场 | 未找到；角色来源是自建/导入，社区在 Discord 外部 | 待验证；本地 `docs/02-plan.md:314-320` 也明确不做卡市场 |
 | 订阅 / 付费墙 | 商店页标免费、无广告；官方 Volink 一键配置给免费额度，用户评论提到额度限制；未发现订阅 | 待验证，不按「必须做订阅」立项 |
 | 语音输入 | 仅当前版本（1.12.0）更新日志提到「Volink sync prefers system speech recognition」，没有独立功能文档 | 待验证 |

@@ -29,20 +29,27 @@
 
       <nav class="rail-nav" aria-label="工作区切换">
         <a href="#/" id="nav-home" class="rail-nav-btn">卡库书架</a>
+        <a href="#/chats" id="nav-chats" class="rail-nav-btn">全部会话</a>
         <a href="#/pull" id="nav-pull" class="rail-nav-btn">三平台拉卡</a>
       </nav>
 
       <nav id="rail-list" class="rail-list" aria-label="角色列表"></nav>
 
       <div class="rail-foot">
-        <div class="rail-foot-btns single">
+        <div class="rail-foot-btns">
           <button id="import-btn" class="btn block" type="button">
             <svg viewBox="0 0 20 20" aria-hidden="true" class="i"><path d="M10 4v12M4 10h12" /></svg>
             导入角色卡
           </button>
+          <button id="open-group-create" class="btn block" type="button">
+            <svg viewBox="0 0 20 20" aria-hidden="true" class="i"><circle cx="7" cy="7" r="3" /><circle cx="14" cy="8" r="2.5" /><path d="M2 16c0-2.5 2.2-4 5-4s5 1.5 5 4M11 16c0-2 1.6-3.2 3.6-3.2 1.8 0 3.4 1.2 3.4 3.2" /></svg>
+            建群聊
+          </button>
         </div>
         <div class="rail-foot-row">
           <button id="open-settings" class="btn ghost small" type="button">模型</button>
+          <span class="rail-dot" aria-hidden="true"></span>
+          <button id="open-extensions" class="btn ghost small" type="button">扩展</button>
           <span class="rail-dot" aria-hidden="true"></span>
           <button id="open-personas" class="btn ghost small" type="button">人设</button>
           <span class="rail-dot" aria-hidden="true"></span>
@@ -139,6 +146,36 @@
         </div>
       </section>
 
+      <!-- ─────────────────────────── 全局会话管理 ─────────────────────────── -->
+      <section id="view-chats" class="view" aria-label="全部会话" hidden>
+        <header class="page-head">
+          <div>
+            <p class="eyebrow">会话管理</p>
+            <h1 class="page-title">全部会话与群聊</h1>
+            <p class="page-sub" id="chats-sub">按角色、群聊类型、关键词与置顶快速筛选本地会话</p>
+          </div>
+          <div class="row">
+            <button id="chats-new-group" class="btn small primary" type="button">+ 新建群聊</button>
+            <a class="btn small" href="#/">返回卡库</a>
+          </div>
+        </header>
+
+        <section class="panel" style="margin-bottom:16px">
+          <div class="chats-filter-bar">
+            <input id="chats-filter-q" type="search" placeholder="搜索会话标题、摘要或角色名…">
+            <select id="chats-filter-char"><option value="">全部角色</option></select>
+            <select id="chats-filter-kind">
+              <option value="">全部类型（单聊 + 群聊）</option>
+              <option value="solo">仅单人对话</option>
+              <option value="group">仅群聊</option>
+            </select>
+            <label class="field check" style="margin:0"><input type="checkbox" id="chats-filter-pinned"> <span>仅置顶</span></label>
+          </div>
+        </section>
+
+        <div id="chats-global-list" class="session-list"></div>
+      </section>
+
       <!-- ─────────────────────────── 对话 ─────────────────────────── -->
       <section id="view-chat" class="view chat" aria-label="对话" hidden>
         <header class="chat-top">
@@ -146,11 +183,16 @@
             <svg viewBox="0 0 20 20" aria-hidden="true" class="i"><path d="M12 5l-5 5 5 5" /></svg>
           </button>
           <div id="chat-avatar" class="avatar" aria-hidden="true"></div>
+          <div id="chat-sprite-wrap" class="chat-sprite-badge" hidden>
+            <img id="chat-sprite-img" alt="">
+            <span id="chat-sprite-label" class="dim micro"></span>
+          </div>
           <div class="chat-title">
             <h1 id="chat-character">…</h1>
             <p id="chat-meta" class="dim tiny"></p>
           </div>
           <div class="chat-actions">
+            <button id="chat-group-edit" class="btn ghost small" type="button" hidden>群成员</button>
             <button id="open-prefs" class="btn ghost small" type="button">偏好</button>
             <button id="open-memory" class="btn ghost small" type="button">记忆</button>
             <button id="export-chat" class="btn ghost small" type="button" title="导出为 JSONL（酒馆也能读）">导出</button>
@@ -158,6 +200,17 @@
             <button id="open-settings-chat" class="btn ghost small" type="button">模型</button>
           </div>
         </header>
+
+        <div id="group-bar" class="group-bar" hidden>
+          <select id="group-mode-sel" title="群聊发言模式" aria-label="群聊发言模式">
+            <option value="natural">自然轮替 / @点名</option>
+            <option value="all">全员依次回复</option>
+            <option value="manual">仅指定发言者</option>
+            <option value="smart">上下文智能选人</option>
+          </select>
+          <div id="group-member-chips" class="chips wrap" style="flex:1"></div>
+          <button id="group-turn-next" class="btn small ghost" type="button" title="不输入新消息，直接让下一位发言">下位接话</button>
+        </div>
 
         <details id="widget-panel" class="widget-panel" hidden>
           <summary class="widget-summary"><span id="widget-summary">状态栏</span></summary>
@@ -167,6 +220,9 @@
         <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions"></div>
 
         <div class="composer-dock">
+          <div id="choice-deck-bar" class="choice-deck-bar" hidden></div>
+          <div id="quick-replies-bar" class="quick-replies-bar"></div>
+          <div id="attach-strip" class="attach-strip" hidden></div>
           <details id="prompt-panel" class="prompt-panel">
             <summary>
               <span>提示词预算</span>
@@ -178,9 +234,12 @@
           </details>
 
           <div class="composer">
-            <textarea id="input" rows="1" placeholder="说点什么…" aria-label="消息内容" title="Enter 发送，Shift + Enter 换行"></textarea>
+            <textarea id="input" rows="1" placeholder="说点什么…（支持 @角色名、/imagine 画画、/director、粘贴图片）" aria-label="消息内容" title="Enter 发送，Shift + Enter 换行"></textarea>
             <span class="composer-hint">Enter 发送 · Shift + Enter 换行</span>
             <div class="composer-actions">
+              <input id="attach-image-input" type="file" multiple accept="image/*,.txt,.md,.json,.csv,.log" hidden aria-label="附加图片或文本文件">
+              <button id="attach-image-btn" class="btn ghost tiny" type="button" title="附带图片（多模态）或文本文件">附图</button>
+              <button id="imagine-btn" class="btn ghost tiny" type="button" title="根据输入框提示词或上一幕立即生成插画 (/imagine)">生图</button>
               <button id="send" class="send-btn" type="button" aria-label="发送">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16 16 10 4 4l2 6 2-2" /></svg>
               </button>
@@ -254,7 +313,8 @@
                 <label class="field">
                   <span>目标平台</span>
                   <select id="pull-platform">
-                    <option value="auto">自动识别链接（Caveduck / Eden / DZMM）</option>
+                    <option value="auto">自动识别（Caveduck / Eden / DZMM / Chub / JanitorAI / 通用网址）</option>
+                    <option value="universal">通用角色卡网址（Chub.ai / JanitorAI / PNG / JSON / 网页）</option>
                     <option value="caveduck">Caveduck 公开角色卡（无需 Cookie）</option>
                     <option value="caveduck-session">Caveduck 个人会话 debug（含秘辛与 Lore）</option>
                     <option value="eden">EdenChat 公开作品 + JSX（无需 Cookie）</option>
@@ -685,6 +745,113 @@
       </fieldset>
 
       <fieldset class="group">
+        <legend>多模态、生图（/imagine）、翻译与语音（TTS）</legend>
+        <div class="grid2">
+          <label class="field">
+            <span>图片输入策略</span>
+            <select name="visionMode">
+              <option value="auto">自动（支持多模态模型直传图片）</option>
+              <option value="native">始终直传图片块</option>
+              <option value="caption">先描述成文本再入历史</option>
+            </select>
+          </label>
+          <label class="field check" style="align-self:end"><input type="checkbox" name="retryOnFailure" checked> <span>瞬时故障自动重试（上限 2 次 + 退避）</span></label>
+        </div>
+
+        <hr>
+
+        <div class="grid2">
+          <label class="field">
+            <span>生图后端</span>
+            <select name="imageProvider">
+              <option value="fake">本地测试占位图（离线验证）</option>
+              <option value="openai">OpenAI / 兼容生图（/images/generations）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>生图模型</span>
+            <input name="imageModel" spellcheck="false" placeholder="gpt-image-1 / dall-e-3">
+          </label>
+        </div>
+        <div class="grid2">
+          <label class="field">
+            <span>生图 Base URL（留空复用主地址）</span>
+            <input name="imageBaseUrl" spellcheck="false" placeholder="https://api.openai.com/v1">
+          </label>
+          <label class="field">
+            <span>生图 API Key（留空且同源复用主 key）</span>
+            <input name="imageApiKey" type="password" autocomplete="off" placeholder="sk-…">
+          </label>
+        </div>
+
+        <hr>
+
+        <div class="grid2">
+          <label class="field">
+            <span>消息翻译目标语言</span>
+            <input name="translateTargetLang" spellcheck="false" placeholder="zh-CN / en / ja">
+          </label>
+          <label class="field">
+            <span>独立翻译模型（留空走辅助/主模型）</span>
+            <input name="translateModel" spellcheck="false" placeholder="如 gemini-2.5-flash">
+          </label>
+        </div>
+        <div class="grid2">
+          <label class="field">
+            <span>翻译 Base URL（可选）</span>
+            <input name="translateBaseUrl" spellcheck="false" placeholder="留空复用主地址">
+          </label>
+          <label class="field">
+            <span>翻译 API Key（可选）</span>
+            <input name="translateApiKey" type="password" autocomplete="off" placeholder="留空同源复用主 key">
+          </label>
+        </div>
+
+        <hr>
+
+        <div class="grid2">
+          <label class="field">
+            <span>TTS 语音合成</span>
+            <select name="ttsProvider">
+              <option value="browser">浏览器原生朗读（免费）</option>
+              <option value="openai">OpenAI / 兼容（/audio/speech）</option>
+              <option value="custom">自定义 HTTP TTS 接口</option>
+              <option value="fake">本地模拟音频流（测试用）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>默认音色 / 语速</span>
+            <div class="field-row">
+              <input name="ttsVoice" spellcheck="false" placeholder="alloy / nova">
+              <input name="ttsSpeed" type="number" min="0.25" max="4" step="0.05" style="width:90px">
+            </div>
+          </label>
+        </div>
+        <div class="grid2">
+          <label class="field">
+            <span>TTS Base URL / Model</span>
+            <input name="ttsBaseUrl" spellcheck="false" placeholder="https://api.openai.com/v1">
+          </label>
+          <label class="field">
+            <span>TTS API Key</span>
+            <input name="ttsApiKey" type="password" autocomplete="off" placeholder="留空同源复用主 key">
+          </label>
+        </div>
+        <div class="row">
+          <label class="field">
+            <span>朗读过滤模式</span>
+            <select name="ttsReadMode">
+              <option value="all">朗读全文</option>
+              <option value="quotes">只读引号内对白</option>
+            </select>
+          </label>
+          <label class="field check"><input type="checkbox" name="ttsSkipCode" checked> <span>跳过代码块</span></label>
+          <label class="field check"><input type="checkbox" name="ttsSkipTags" checked> <span>跳过状态/标签</span></label>
+          <label class="field check"><input type="checkbox" name="ttsAutoPlay"> <span>回复完成自动播报</span></label>
+        </div>
+      </fieldset>
+
+      <fieldset class="group">
         <legend>完整备份与恢复</legend>
         <p class="hint">打包导出本地数据库（角色卡 / 会话 / 记忆 / 世界观）与立绘资源，不用停服务手动复制文件夹。</p>
         <label class="field check"><input type="checkbox" id="backup-include-secrets"> <span>备份里顺带包含本机 API Key 与平台 Cookie（分享给他人时请勿勾选）</span></label>
@@ -787,6 +954,24 @@
               <option value="">（跟随默认 / 不注入）</option>
             </select>
           </label>
+          <label class="field">
+            <span>对话预设包（Prompt Preset）</span>
+            <select id="pref-prompt-preset">
+              <option value="">（跟随系统默认）</option>
+            </select>
+          </label>
+          <div class="grid2" style="align-items:center">
+            <label class="field check"><input type="checkbox" id="pref-director-enabled"> <span>开启导演层分场规划</span></label>
+            <label class="field">
+              <span>导演节奏（Pacing）</span>
+              <select id="pref-director-pacing">
+                <option value="balanced">自然推进（balanced）</option>
+                <option value="hold">慢热拉扯（hold）</option>
+                <option value="push">强力推剧情（push）</option>
+              </select>
+            </label>
+          </div>
+          <label class="field check"><input type="checkbox" id="pref-tools-enabled"> <span>允许本会话调用内置工具 / MCP / 插件工具</span></label>
           <label class="field">
             <span>正反馈倾向（Positive Bias）</span>
             <select id="pref-positive-bias">
@@ -901,6 +1086,154 @@
           <button id="world-cancel" class="btn" type="button">关闭</button>
           <button id="world-save" class="btn primary" type="button">保存世界观</button>
         </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ══════════════════════════════ 群聊创建与成员管理 ══════════════════════════════ -->
+  <dialog id="group-dialog" closedby="any" aria-labelledby="group-title" class="sheet">
+    <div class="sheet-form">
+      <header class="sheet-head">
+        <div><p class="eyebrow">多角色同场</p><h2 id="group-title">新建 / 管理群聊</h2></div>
+        <button class="icon-btn" type="button" id="group-close" aria-label="关闭">×</button>
+      </header>
+      <div class="sheet-scroll">
+        <div class="grid2">
+          <label class="field"><span>群聊标题</span><input id="group-name-in" placeholder="如：雾港镇三人议事"></label>
+          <label class="field">
+            <span>发言挑选模式</span>
+            <select id="group-mode-in">
+              <option value="natural">自然轮替 / @点名（natural）</option>
+              <option value="all">全员依次回复（all）</option>
+              <option value="manual">指定点名（manual）</option>
+              <option value="smart">上下文智能选人（smart）</option>
+            </select>
+          </label>
+        </div>
+        <div id="group-create-picker">
+          <p class="small" style="margin-bottom:6px">勾选至少 2 个角色加入群聊：</p>
+          <div id="group-char-checks" class="mem-list"></div>
+        </div>
+        <div id="group-edit-members" hidden>
+          <div class="row" style="margin-bottom:8px">
+            <select id="group-add-char-sel" style="flex:1"></select>
+            <button id="group-add-char-btn" class="btn small" type="button">+ 拉入成员</button>
+          </div>
+          <div id="group-member-list" class="mem-list"></div>
+        </div>
+      </div>
+      <div class="sheet-foot">
+        <span id="group-hint" class="dim tiny">支持点名 @角色名 或点击头像控制下一位发言</span>
+        <div class="row">
+          <button id="group-cancel" class="btn" type="button">关闭</button>
+          <button id="group-save-btn" class="btn primary" type="button">确认</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ══════════════════════════════ 扩展中心（预设/快捷回复/工具与MCP/插件沙箱） ══════════════════════════════ -->
+  <dialog id="ext-dialog" closedby="any" aria-labelledby="ext-title" class="sheet wide">
+    <div class="sheet-form">
+      <header class="sheet-head">
+        <div><p class="eyebrow">生态扩展</p><h2 id="ext-title">预设 / 快捷回复 / 工具与 MCP / 插件沙箱</h2></div>
+        <button class="icon-btn" type="button" id="ext-close" aria-label="关闭">×</button>
+      </header>
+      <div class="sheet-scroll">
+        <div class="chips wrap pull-tabs" role="tablist" style="margin-bottom:12px">
+          <button id="ext-tab-presets" class="chip" type="button" aria-pressed="true">对话预设包 (ST Preset)</button>
+          <button id="ext-tab-qr" class="chip" type="button" aria-pressed="false">快捷回复库</button>
+          <button id="ext-tab-mcp" class="chip" type="button" aria-pressed="false">工具调用与 MCP</button>
+          <button id="ext-tab-plugins" class="chip" type="button" aria-pressed="false">JS 插件沙箱 (.tpg/.js)</button>
+        </div>
+
+        <div id="ext-pane-presets" class="derive-pane">
+          <div class="row">
+            <input id="preset-import-file" type="file" accept=".json,application/json" hidden>
+            <button id="preset-import-btn" class="btn small primary" type="button">导入 ST Preset (.json)</button>
+            <span class="dim tiny">兼容 SillyTavern OpenAI/Chat Completion Preset（prompts[] 与 prompt_order[]）</span>
+          </div>
+          <div id="preset-list" class="mem-list"></div>
+          <details>
+            <summary class="small">手工新建预设</summary>
+            <div class="derive-pane" style="margin-top:8px">
+              <input id="pp-name" placeholder="预设名称">
+              <textarea id="pp-sys" rows="2" placeholder="Main / System Base 提示词"></textarea>
+              <textarea id="pp-rules" rows="2" placeholder="写作规则段"></textarea>
+              <textarea id="pp-post" rows="2" placeholder="Post-History / Jailbreak 段"></textarea>
+              <button id="pp-create-btn" class="btn small" type="button">创建预设</button>
+            </div>
+          </details>
+        </div>
+
+        <div id="ext-pane-qr" class="derive-pane" hidden>
+          <div class="grid2">
+            <input id="qr-label" placeholder="按钮标签（如：继续推进）">
+            <input id="qr-command" placeholder="斜杠命令（可选，如 next）">
+          </div>
+          <textarea id="qr-content" rows="2" placeholder="要插入或直接发送的提示片段，支持 {{char}}/{{user}} 宏"></textarea>
+          <div class="row">
+            <label class="field check"><input type="checkbox" id="qr-autosend"> <span>点击即直接发送</span></label>
+            <button id="qr-add-btn" class="btn small primary" type="button">添加快捷回复</button>
+            <button id="qr-seed-btn" class="btn small ghost" type="button">填入 3 条常用</button>
+          </div>
+          <div id="qr-list" class="mem-list"></div>
+        </div>
+
+        <div id="ext-pane-mcp" class="derive-pane" hidden>
+          <div class="row">
+            <label class="field check"><input type="checkbox" id="ext-tools-enabled"> <span>全局开启工具调用（骰子 / 记忆 / 世界书 / 状态 / 变量 / MCP）</span></label>
+            <label class="field check"><input type="checkbox" id="ext-tools-web"> <span>允许公网网页抓取（web_fetch）</span></label>
+            <label class="field check"><input type="checkbox" id="ext-mcp-server"> <span>开启本地 MCP Server（POST /mcp）</span></label>
+            <button id="ext-tools-save" class="btn small primary" type="button">保存开关</button>
+          </div>
+          <div class="field">
+            <span>Tavily 搜索 Key（可选，用于 web_search）</span>
+            <input id="ext-tavily-key" type="password" autocomplete="off" placeholder="tvly-…">
+          </div>
+          <hr>
+          <p class="small"><strong>添加外部 MCP 服务</strong>（Stdio 命令或 Streamable HTTP URL）</p>
+          <div class="grid2">
+            <input id="mcp-name" placeholder="名称（如：poweramp / notes）">
+            <select id="mcp-transport">
+              <option value="http">HTTP JSON-RPC</option>
+              <option value="stdio">本地命令（Stdio）</option>
+            </select>
+          </div>
+          <input id="mcp-endpoint" placeholder="HTTP URL（如 http://127.0.0.1:8799/mcp）或 Stdio 命令（如 node server.js）">
+          <div class="row">
+            <button id="mcp-add-btn" class="btn small" type="button">+ 添加 MCP 服务</button>
+            <span id="mcp-tools-count" class="dim tiny"></span>
+          </div>
+          <div id="mcp-list" class="mem-list"></div>
+        </div>
+
+        <div id="ext-pane-plugins" class="derive-pane" hidden>
+          <div class="row">
+            <input id="plugin-import-file" type="file" accept=".tpg,.js,.zip" hidden>
+            <button id="plugin-import-btn" class="btn small primary" type="button">导入 .tpg / .js 插件</button>
+            <span class="dim tiny">支持原生 Tavo .tpg 包（对齐 tavo-choice-plugin API）及纯 JS 钩子</span>
+          </div>
+          <div id="plugin-list" class="mem-list"></div>
+          <details>
+            <summary class="small">编写 / 粘贴 JS 插件</summary>
+            <div class="derive-pane" style="margin-top:8px">
+              <input id="plg-name" placeholder="插件名称">
+              <textarea id="plg-code" rows="5" class="mono" placeholder="tavo.plugin.on('message:added', (ev) => { tavo.log('收到消息', ev.message?.id); });"></textarea>
+              <button id="plg-create-btn" class="btn small" type="button">安装插件</button>
+            </div>
+          </details>
+          <hr>
+          <div class="row">
+            <strong class="small">全局变量查看器</strong>
+            <button id="vars-refresh-btn" class="btn tiny ghost" type="button">刷新变量</button>
+          </div>
+          <pre id="vars-preview" class="mem-summary mono" style="max-height:140px;overflow:auto">暂无变量</pre>
+        </div>
+      </div>
+      <div class="sheet-foot">
+        <span class="dim tiny">JS 插件运行在受限 VM 沙箱内，不会访问本地文件系统</span>
+        <div class="row"><button id="ext-close2" class="btn" type="button">关闭</button></div>
       </div>
     </div>
   </dialog>

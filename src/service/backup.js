@@ -155,10 +155,16 @@ export function restoreBackupZip({ buf, library, dataDir } = {}) {
           DELETE FROM memory;
           DELETE FROM message_fts;
           DELETE FROM message;
+          DELETE FROM chat_member;
           DELETE FROM chat;
           DELETE FROM character;
           DELETE FROM personal;
           DELETE FROM world;
+          DELETE FROM prompt_preset;
+          DELETE FROM quick_reply;
+          DELETE FROM variable;
+          DELETE FROM mcp_server;
+          DELETE FROM plugin;
         `);
         db.exec(`
           INSERT INTO world (id, name, description, lorebook_json, created_at, updated_at)
@@ -167,14 +173,26 @@ export function restoreBackupZip({ buf, library, dataDir } = {}) {
             SELECT id, name, persona_json, is_default, created_at, updated_at FROM bak.personal;
           INSERT INTO character (id, world_id, name, nickname, card_json, avatar_path, tags_json, created_at, updated_at)
             SELECT id, world_id, name, nickname, card_json, avatar_path, tags_json, created_at, updated_at FROM bak.character;
-          INSERT INTO chat (id, character_id, personal_id, title, state_json, summary, settings_json, pinned, created_at, updated_at, compacted_through_id, compacted_at)
-            SELECT id, character_id, personal_id, title, state_json, summary, settings_json, pinned, created_at, updated_at, compacted_through_id, compacted_at FROM bak.chat;
-          INSERT INTO message (id, chat_id, role, body, raw, state_patch_json, meta_json, created_at)
-            SELECT id, chat_id, role, body, raw, state_patch_json, meta_json, created_at FROM bak.message;
+          INSERT INTO chat (id, character_id, personal_id, title, state_json, summary, settings_json, pinned, created_at, updated_at, compacted_through_id, compacted_at, is_group, group_mode)
+            SELECT id, character_id, personal_id, title, state_json, summary, settings_json, pinned, created_at, updated_at, compacted_through_id, compacted_at, is_group, group_mode FROM bak.chat;
+          INSERT INTO chat_member (chat_id, character_id, sort_order, muted, talkativeness, role_note, created_at)
+            SELECT chat_id, character_id, sort_order, muted, talkativeness, role_note, created_at FROM bak.chat_member;
+          INSERT INTO message (id, chat_id, role, body, raw, state_patch_json, meta_json, character_id, speaker_name, created_at)
+            SELECT id, chat_id, role, body, raw, state_patch_json, meta_json, character_id, speaker_name, created_at FROM bak.message;
           INSERT INTO memory (id, chat_id, kind, content, pinned, meta_json, created_at)
             SELECT id, chat_id, kind, content, pinned, meta_json, created_at FROM bak.memory;
           INSERT INTO embedding (owner_kind, owner_id, chat_id, model, dim, vec, text_hash, created_at)
             SELECT owner_kind, owner_id, chat_id, model, dim, vec, text_hash, created_at FROM bak.embedding;
+          INSERT INTO prompt_preset (id, name, description, preset_json, is_default, created_at, updated_at)
+            SELECT id, name, description, preset_json, is_default, created_at, updated_at FROM bak.prompt_preset;
+          INSERT INTO quick_reply (id, label, command, content, scope, sort_order, auto_send, created_at, updated_at)
+            SELECT id, label, command, content, scope, sort_order, auto_send, created_at, updated_at FROM bak.quick_reply;
+          INSERT INTO variable (scope, key, value_json, updated_at)
+            SELECT scope, key, value_json, updated_at FROM bak.variable;
+          INSERT INTO mcp_server (id, name, transport, command, args_json, env_json, url, headers_json, enabled, created_at, updated_at)
+            SELECT id, name, transport, command, args_json, env_json, url, headers_json, enabled, created_at, updated_at FROM bak.mcp_server;
+          INSERT INTO plugin (id, name, version, description, code, permissions_json, enabled, config_json, created_at, updated_at)
+            SELECT id, name, version, description, code, permissions_json, enabled, config_json, created_at, updated_at FROM bak.plugin;
         `);
         // 同步 AUTOINCREMENT 序列
         const maxMsg = db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM message').get().m;

@@ -65,6 +65,44 @@ export const DEFAULT_SETTINGS = {
   decisionTimeoutMs: 12_000,
   // 正则改写（M13）：卡级 extensions.regex_scripts 之外，再加一套全局规则
   regexRules: [],
+  // M15：对话预设 / 导演层 / 失败重试 / 群聊选人提示
+  promptPresetId: '',
+  directorEnabled: false,
+  directorPacing: 'balanced',
+  directorModel: '',
+  groupSelectPrompt: '',
+  retryOnFailure: true,
+  // M15：多模态视觉 / 生图 / 翻译 / TTS / 工具与 MCP
+  visionMode: 'auto',
+  imageEnabled: false,
+  imageProvider: 'fake',
+  imageBaseUrl: '',
+  imageApiKey: '',
+  imageModel: 'gpt-image-1',
+  imageSize: '1024x1024',
+  imageInjectTemplate: '[场景插画：{{prompt}}]',
+  translateEnabled: true,
+  translateTargetLang: 'zh-CN',
+  translateProvider: '',
+  translateBaseUrl: '',
+  translateApiKey: '',
+  translateModel: '',
+  translatePrompt: '',
+  ttsProvider: 'browser',
+  ttsBaseUrl: '',
+  ttsApiKey: '',
+  ttsModel: 'tts-1',
+  ttsVoice: 'alloy',
+  ttsSpeed: 1.0,
+  ttsAutoPlay: false,
+  ttsBackgroundPlay: false,
+  ttsReadMode: 'all',
+  ttsSkipCode: true,
+  ttsSkipTags: true,
+  toolsEnabled: false,
+  toolsAllowWeb: false,
+  tavilyApiKey: '',
+  mcpServerEnabled: false,
 };
 
 const ENV_KEYS = {
@@ -208,6 +246,67 @@ export function normalizeSettingsPatch(patch = {}) {
   if (patch.decisionTimeoutMs !== undefined) out.decisionTimeoutMs = Math.round(clamp(Number(patch.decisionTimeoutMs) || 12_000, 1000, 120_000));
   // ---- M13：正则改写 ----
   if (patch.regexRules !== undefined) out.regexRules = normalizeRegexRules(patch.regexRules);
+  // ---- M15：预设 / 导演 / 重试 / 视觉 / 生图 / 翻译 / TTS / 工具 ----
+  if (patch.promptPresetId !== undefined) out.promptPresetId = String(patch.promptPresetId ?? '').trim();
+  if (patch.directorEnabled !== undefined) out.directorEnabled = !!patch.directorEnabled;
+  if (patch.directorPacing !== undefined) {
+    const p = String(patch.directorPacing).trim().toLowerCase();
+    out.directorPacing = ['hold', 'balanced', 'push'].includes(p) ? p : 'balanced';
+  }
+  if (patch.directorModel !== undefined) out.directorModel = String(patch.directorModel ?? '').trim();
+  if (patch.groupSelectPrompt !== undefined) out.groupSelectPrompt = String(patch.groupSelectPrompt ?? '');
+  if (patch.retryOnFailure !== undefined) out.retryOnFailure = !!patch.retryOnFailure;
+
+  if (patch.visionMode !== undefined) {
+    const v = String(patch.visionMode).trim().toLowerCase();
+    out.visionMode = ['auto', 'native', 'caption'].includes(v) ? v : 'auto';
+  }
+  if (patch.imageEnabled !== undefined) out.imageEnabled = !!patch.imageEnabled;
+  if (patch.imageProvider !== undefined) {
+    const ip = String(patch.imageProvider).trim().toLowerCase();
+    out.imageProvider = ['openai', 'fake'].includes(ip) ? ip : 'fake';
+  }
+  if (patch.imageBaseUrl !== undefined) out.imageBaseUrl = String(patch.imageBaseUrl ?? '').trim();
+  if (patch.imageApiKey !== undefined) out.imageApiKey = String(patch.imageApiKey ?? '').trim();
+  if (patch.imageModel !== undefined) out.imageModel = String(patch.imageModel ?? '').trim();
+  if (patch.imageSize !== undefined) out.imageSize = String(patch.imageSize ?? '1024x1024').trim() || '1024x1024';
+  if (patch.imageInjectTemplate !== undefined) out.imageInjectTemplate = String(patch.imageInjectTemplate ?? '');
+
+  if (patch.translateEnabled !== undefined) out.translateEnabled = !!patch.translateEnabled;
+  if (patch.translateTargetLang !== undefined) out.translateTargetLang = String(patch.translateTargetLang ?? 'zh-CN').trim() || 'zh-CN';
+  if (patch.translateProvider !== undefined) {
+    const tp = String(patch.translateProvider ?? '').trim();
+    if (tp && !PROVIDERS[tp]) throw new SettingsError(`未知 translateProvider：${tp}`);
+    out.translateProvider = tp;
+  }
+  if (patch.translateBaseUrl !== undefined) out.translateBaseUrl = String(patch.translateBaseUrl ?? '').trim();
+  if (patch.translateApiKey !== undefined) out.translateApiKey = String(patch.translateApiKey ?? '').trim();
+  if (patch.translateModel !== undefined) out.translateModel = String(patch.translateModel ?? '').trim();
+  if (patch.translatePrompt !== undefined) out.translatePrompt = String(patch.translatePrompt ?? '');
+
+  if (patch.ttsProvider !== undefined) {
+    const tp = String(patch.ttsProvider).trim().toLowerCase();
+    out.ttsProvider = ['browser', 'openai', 'custom', 'fake'].includes(tp) ? tp : 'browser';
+  }
+  if (patch.ttsBaseUrl !== undefined) out.ttsBaseUrl = String(patch.ttsBaseUrl ?? '').trim();
+  if (patch.ttsApiKey !== undefined) out.ttsApiKey = String(patch.ttsApiKey ?? '').trim();
+  if (patch.ttsModel !== undefined) out.ttsModel = String(patch.ttsModel ?? '').trim();
+  if (patch.ttsVoice !== undefined) out.ttsVoice = String(patch.ttsVoice ?? '').trim();
+  if (patch.ttsSpeed !== undefined) out.ttsSpeed = clamp(Number(patch.ttsSpeed) || 1, 0.25, 4);
+  if (patch.ttsAutoPlay !== undefined) out.ttsAutoPlay = !!patch.ttsAutoPlay;
+  if (patch.ttsBackgroundPlay !== undefined) out.ttsBackgroundPlay = !!patch.ttsBackgroundPlay;
+  if (patch.ttsReadMode !== undefined) {
+    const rm = String(patch.ttsReadMode).trim().toLowerCase();
+    out.ttsReadMode = rm === 'quotes' ? 'quotes' : 'all';
+  }
+  if (patch.ttsSkipCode !== undefined) out.ttsSkipCode = !!patch.ttsSkipCode;
+  if (patch.ttsSkipTags !== undefined) out.ttsSkipTags = !!patch.ttsSkipTags;
+
+  if (patch.toolsEnabled !== undefined) out.toolsEnabled = !!patch.toolsEnabled;
+  if (patch.toolsAllowWeb !== undefined) out.toolsAllowWeb = !!patch.toolsAllowWeb;
+  if (patch.tavilyApiKey !== undefined) out.tavilyApiKey = String(patch.tavilyApiKey ?? '').trim();
+  if (patch.mcpServerEnabled !== undefined) out.mcpServerEnabled = !!patch.mcpServerEnabled;
+
   Object.assign(out, normalizeKnobs(patch, { onError: (msg) => { throw new SettingsError(msg); } }));
   return out;
 }
@@ -365,6 +464,29 @@ function sameOriginSafe(a, b) {
   try { return new URL(a).origin === new URL(b).origin; } catch { return String(a).replace(/\/+$/, '') === String(b).replace(/\/+$/, ''); }
 }
 
+export function resolveScopedSettings(s = {}, prefix = 'aux') {
+  const modelKey = `${prefix}Model`;
+  const provKey = `${prefix}Provider`;
+  const baseKey = `${prefix}BaseUrl`;
+  const apiKey = `${prefix}ApiKey`;
+  const pickedModel = String(s[modelKey] ?? '').trim();
+  const pickedProv = String(s[provKey] ?? '').trim();
+  const pickedBase = String(s[baseKey] ?? '').trim();
+  const pickedKey = String(s[apiKey] ?? '').trim();
+  if (!pickedModel && !pickedBase && !pickedProv && !pickedKey) return { ...s, scoped: false };
+  const mainBase = String(s.baseUrl ?? '').trim();
+  const sameTarget = !pickedBase || sameOriginSafe(pickedBase, mainBase);
+  return {
+    ...s,
+    provider: pickedProv || s.provider,
+    baseUrl: pickedBase || mainBase,
+    apiKey: pickedKey || (sameTarget ? String(s.apiKey ?? '') : ''),
+    headers: sameTarget ? (s.headers ?? {}) : {},
+    model: pickedModel || s.model,
+    scoped: true,
+  };
+}
+
 /**
  * 解析辅助任务（摘要压缩 / 状态补抽）用的模型设置。
  * auxModel 留空时完全回退主对话模型；换了不同源的 auxBaseUrl 且没配 auxApiKey 时不透传主 key。
@@ -372,19 +494,8 @@ function sameOriginSafe(a, b) {
 export function resolveAuxSettings(s = {}) {
   const auxModel = String(s.auxModel ?? '').trim();
   if (!auxModel) return { ...s, isAux: false };
-  const mainBase = String(s.baseUrl ?? '').trim();
-  const auxBase = String(s.auxBaseUrl ?? '').trim();
-  const sameTarget = !auxBase || sameOriginSafe(auxBase, mainBase);
-  const auxKey = String(s.auxApiKey ?? '').trim();
-  return {
-    ...s,
-    provider: String(s.auxProvider ?? '').trim() || s.provider,
-    baseUrl: auxBase || mainBase,
-    apiKey: auxKey || (sameTarget ? String(s.apiKey ?? '') : ''),
-    headers: sameTarget ? (s.headers ?? {}) : {},
-    model: auxModel,
-    isAux: true,
-  };
+  const out = resolveScopedSettings(s, 'aux');
+  return { ...out, isAux: true };
 }
 
 /** 给前端看的版本：key 打码，只暴露「有没有」。 */
@@ -393,6 +504,10 @@ export function publicSettings(s) {
   const embKey = s.embeddingApiKey ?? '';
   const decKey = s.decisionApiKey ?? '';
   const auxKey = s.auxApiKey ?? '';
+  const imgKey = s.imageApiKey ?? '';
+  const trKey = s.translateApiKey ?? '';
+  const ttsKey = s.ttsApiKey ?? '';
+  const tavKey = s.tavilyApiKey ?? '';
   const mask = (v) => (v ? `${v.slice(0, 4)}••••${v.slice(-4)}` : '');
   return {
     ...s,
@@ -404,6 +519,14 @@ export function publicSettings(s) {
     hasDecisionKey: !!decKey,
     auxApiKey: mask(auxKey),
     hasAuxKey: !!auxKey,
+    imageApiKey: mask(imgKey),
+    hasImageKey: !!imgKey,
+    translateApiKey: mask(trKey),
+    hasTranslateKey: !!trKey,
+    ttsApiKey: mask(ttsKey),
+    hasTtsKey: !!ttsKey,
+    tavilyApiKey: mask(tavKey),
+    hasTavilyKey: !!tavKey,
     headers: s.headers ?? {},
     sources: settingSources(s),
     notes: settingNotes(s),

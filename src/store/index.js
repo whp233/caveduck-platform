@@ -11,6 +11,7 @@ import * as chats from './chats.js';
 import * as messages from './messages.js';
 import * as memories from './memories.js';
 import * as search from './search.js';
+import * as extras from './extras.js';
 
 /** 把 (db, ...) 形式的函数包成 (...)，隐去第一个参数。 */
 function bind(db, mod) {
@@ -31,11 +32,12 @@ export function openStore(opts = {}) {
     messages: bind(db, messages),
     memories: bind(db, memories),
     search: bind(db, search),
+    extras: bind(db, extras),
     tx: (fn) => withTx(db, fn),
     close: () => db.close(),
   };
 }
 
 export { openDb, DEFAULT_DB_PATH, MIGRATIONS, LATEST_VERSION, withTx };
-export { characters, chats, messages, memories, search };
+export { characters, chats, messages, memories, search, extras };
 export * as card from './characters.js';

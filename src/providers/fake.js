@@ -1,9 +1,4 @@
-// 假 provider：不需要 key，用来验证流式、落库、前端渲染，以及给用户「先看看长什么样」。
-//
-// 打开方式：设置里把 provider 改成 fake，或启动时 CAVEDUCK_PROVIDER=fake。
-// 它的输出是确定性的（把用户最后一句原样引回来），所以测试里也拿它当夹具。
-// 如果提示词里出现了状态栏协议（post-history 里的 ```state），它也会照规矩吐一个状态块 ——
-// 这样不用真模型也能验收「解析 → 合并 → 渲染」整条链路。
+// 假 provider：不需要 key，确定性验证流式、多模态、工具调用、导演层、群聊选人、翻译、写卡向导与状态块。
 export function findStateProtocol(messages = []) {
   for (const m of [...messages].reverse()) {
     if (m.role !== 'system') continue;
@@ -33,12 +28,38 @@ function nextState(prev) {
   return out;
 }
 
-export async function* streamChat({ messages = [], signal, model = 'fake-echo' } = {}) {
-  const last = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+export async function* streamChat({ messages = [], tools = [], signal, model = 'fake-echo' } = {}) {
+  const lastMsg = [...messages].reverse().find((m) => m.role === 'user');
+  const lastTool = [...messages].reverse().find((m) => m.role === 'tool');
+  const last = lastMsg?.content ?? '';
   const quoted = String(last).replace(/\s+/g, ' ').slice(0, 60);
   const protocol = findStateProtocol(messages);
+  const attCount = Array.isArray(lastMsg?.attachments) ? lastMsg.attachments.length : 0;
+
+  // 若开启了工具且本轮包含 `[tool:name]` 测试标记，且尚未执行过工具，先发一轮 tool_calls
+  const toolMatch = /\[tool:([a-zA-Z0-9_.-]+)(?:\s+([^\]]+))?\]/.exec(String(last));
+  if (tools?.length && toolMatch && !lastTool) {
+    const toolName = toolMatch[1];
+    let args = {};
+    if (toolMatch[2]) {
+      try { args = JSON.parse(toolMatch[2]); } catch { args = { expr: toolMatch[2].trim(), query: toolMatch[2].trim() }; }
+    }
+    yield {
+      type: 'tool_calls',
+      calls: [{
+        id: 'fake_call_1',
+        type: 'function',
+        function: { name: toolName, arguments: JSON.stringify(args) },
+      }],
+    };
+    yield { type: 'done', finishReason: 'tool_calls', truncated: false };
+    return;
+  }
+
+  const toolNote = lastTool ? `\n（工具结果已结合：${String(lastTool.content).slice(0, 80)}）` : '';
+  const imgNote = attCount ? ` [看见你发来的 ${attCount} 张图片]` : '';
   const reply = [
-    `（本地假模型）我听见你说：「${quoted}」`,
+    `（本地假模型）我听见你说：「${quoted}」${imgNote}${toolNote}`,
     '',
     '这一段是流式吐出来的：前端每收到一个增量就追加一个字，落库的是完整正文。',
     protocol
@@ -49,7 +70,7 @@ export async function* streamChat({ messages = [], signal, model = 'fake-echo' }
   for (const ch of [...reply]) {
     if (signal?.aborted) throw Object.assign(new Error('请求被中止'), { name: 'AbortError' });
     yield { type: 'delta', text: ch };
-    await new Promise((r) => setTimeout(r, 4));
+    await new Promise((r) => setTimeout(r, 3));
   }
   if (protocol) {
     const block = `\n\n\`\`\`state\n${JSON.stringify(nextState(protocol.state))}\n\`\`\``;
@@ -60,14 +81,60 @@ export async function* streamChat({ messages = [], signal, model = 'fake-echo' }
     }
   }
   yield { type: 'usage', usage: { prompt_tokens: 0, completion_tokens: 0, model } };
-  yield { type: 'done', finishReason: 'stop' };
+  yield { type: 'done', finishReason: 'stop', truncated: false };
 }
 
 export async function complete({ messages = [] } = {}) {
   const prompt = messages.map((m) => String(m.content ?? '')).join('\n');
   const last = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
 
-  // 记忆压缩：给一段确定性的、像样的摘要，让「无 key 也能验收 M4」成立
+  if (prompt.includes('【任务：叙事导演分场规划】')) {
+    const pacing = /pacing["']?\s*[:：]\s*["']?(hold|balanced|push)/i.exec(prompt)?.[1]?.toLowerCase() ?? 'balanced';
+    return {
+      text: JSON.stringify({
+        pacing,
+        beat: `（假导演 ${pacing}）贴着人物眼下的细小试探推进半步，在对话交锋处留白。`,
+        conflict: '双方都在试探彼此未说出口的真实意图',
+        avoid: '不替用户代演决策，不提前揭晓全部底牌',
+        tone: '冷静带有轻微紧张感',
+        nextHook: '眼神停在对方手边的物件上，等用户接话',
+      }),
+      usage: null,
+      finishReason: 'stop',
+      raw: null,
+    };
+  }
+
+  if (prompt.includes('候选角色：') && prompt.includes('speakerIds')) {
+    const firstId = /- ([^\s:]+):/m.exec(prompt)?.[1] ?? '';
+    return {
+      text: JSON.stringify({ speakerIds: firstId ? [firstId] : [], reason: 'fake-smart-pick' }),
+      usage: null,
+      finishReason: 'stop',
+      raw: null,
+    };
+  }
+
+  if (prompt.includes('【任务：消息翻译】')) {
+    const target = /目标语言：([^\n]+)/.exec(prompt)?.[1]?.trim() || 'zh-CN';
+    const body = String(last).replace(/^原文：\n?/, '').trim();
+    return {
+      text: `[${target}] ${body}`,
+      usage: null,
+      finishReason: 'stop',
+      raw: null,
+    };
+  }
+
+  if (prompt.includes('【任务：图片描述】')) {
+    return {
+      text: '画面里出现了一张供角色参考的图片细节，光线与氛围清晰可见。',
+      usage: null,
+      finishReason: 'stop',
+      raw: null,
+    };
+  }
+
   if (prompt.includes('前情提要') || prompt.includes('本次要压缩的记录')) {
     const old = /已有的前情提要（[^）]*）：\n([\s\S]*?)\n\n本次要压缩的记录/.exec(prompt)?.[1]?.trim();
     const merge = old ? `此前的经过是：${old.slice(0, 80)}。` : '';
@@ -81,7 +148,6 @@ export async function complete({ messages = [] } = {}) {
     };
   }
 
-  // 提卡归纳 / 向导写卡：返回确定性 JSON，保证 --fake 与离线测试可完整验收 M8
   if (prompt.includes('【任务：角色卡归纳】') || prompt.includes('【任务：向导写卡】')) {
     const targetName = /(?:目标角色|指定角色名)：([^\n]+)/.exec(prompt)?.[1]?.trim() || '试作角色';
     const concept = /构思描述：([^\n]+)/.exec(prompt)?.[1]?.trim() || '旧街尽头带着秘密的人物';

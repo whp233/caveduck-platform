@@ -169,6 +169,87 @@ export const MIGRATIONS = [
       CREATE INDEX idx_embedding_model ON embedding(model, created_at);
     `,
   },
+  {
+    // M15：群聊成员 / 说话人字段 / ST 对话预设 / 快捷回复 / 持久变量 / MCP 服务 / JS 插件。
+    version: 5,
+    name: 'm15-suite',
+    up: `
+      ALTER TABLE chat ADD COLUMN is_group INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE chat ADD COLUMN group_mode TEXT NOT NULL DEFAULT 'natural';
+      ALTER TABLE message ADD COLUMN character_id TEXT REFERENCES character(id) ON DELETE SET NULL;
+      ALTER TABLE message ADD COLUMN speaker_name TEXT NOT NULL DEFAULT '';
+
+      CREATE TABLE chat_member (
+        chat_id       TEXT NOT NULL REFERENCES chat(id) ON DELETE CASCADE,
+        character_id  TEXT NOT NULL REFERENCES character(id) ON DELETE CASCADE,
+        sort_order    INTEGER NOT NULL DEFAULT 0,
+        muted         INTEGER NOT NULL DEFAULT 0,
+        talkativeness REAL NOT NULL DEFAULT 0.5,
+        role_note     TEXT NOT NULL DEFAULT '',
+        created_at    INTEGER NOT NULL,
+        PRIMARY KEY (chat_id, character_id)
+      );
+      CREATE INDEX idx_chat_member_chat ON chat_member(chat_id, sort_order);
+
+      CREATE TABLE prompt_preset (
+        id          TEXT PRIMARY KEY,
+        name        TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        preset_json TEXT NOT NULL DEFAULT '{}',
+        is_default  INTEGER NOT NULL DEFAULT 0,
+        created_at  INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL
+      );
+
+      CREATE TABLE quick_reply (
+        id         TEXT PRIMARY KEY,
+        label      TEXT NOT NULL DEFAULT '',
+        command    TEXT NOT NULL DEFAULT '',
+        content    TEXT NOT NULL DEFAULT '',
+        scope      TEXT NOT NULL DEFAULT 'global',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        auto_send  INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX idx_quick_reply_order ON quick_reply(sort_order, created_at);
+
+      CREATE TABLE variable (
+        scope      TEXT NOT NULL DEFAULT 'global',
+        key        TEXT NOT NULL,
+        value_json TEXT NOT NULL DEFAULT '""',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (scope, key)
+      );
+
+      CREATE TABLE mcp_server (
+        id           TEXT PRIMARY KEY,
+        name         TEXT NOT NULL DEFAULT '',
+        transport    TEXT NOT NULL CHECK (transport IN ('stdio', 'http')),
+        command      TEXT NOT NULL DEFAULT '',
+        args_json    TEXT NOT NULL DEFAULT '[]',
+        env_json     TEXT NOT NULL DEFAULT '{}',
+        url          TEXT NOT NULL DEFAULT '',
+        headers_json TEXT NOT NULL DEFAULT '{}',
+        enabled      INTEGER NOT NULL DEFAULT 1,
+        created_at   INTEGER NOT NULL,
+        updated_at   INTEGER NOT NULL
+      );
+
+      CREATE TABLE plugin (
+        id               TEXT PRIMARY KEY,
+        name             TEXT NOT NULL DEFAULT '',
+        version          TEXT NOT NULL DEFAULT '1.0.0',
+        description      TEXT NOT NULL DEFAULT '',
+        code             TEXT NOT NULL DEFAULT '',
+        permissions_json TEXT NOT NULL DEFAULT '[]',
+        enabled          INTEGER NOT NULL DEFAULT 1,
+        config_json      TEXT NOT NULL DEFAULT '{}',
+        created_at       INTEGER NOT NULL,
+        updated_at       INTEGER NOT NULL
+      );
+    `,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
