@@ -1,22 +1,48 @@
-# 交接 · 2026-11-28（01:40 收口）
+# 交接 · M13 收口（向量记忆 + 决策模型 + Caveduck 快抓 + Tavo P0）
 
 ## 状态
 
-M0 数据层 ✅ · M1 卡系统 ✅ · M2 对话管线 ✅ · M3 状态栏 ✅ · M4 记忆压缩 ✅ · M5 卡编辑器 ✅ · M6 打磨 ✅ · **M7 设置与网关 ✅** · **UI2 界面重做 ✅** · **三家云酒馆逆向调研收口 ✅**
+M0–M10 ✅ · **M11 向量记忆 + 决策模型 ✅** · **M12 Caveduck 快速抓卡（搜卡 / 自动升级 / chatlogs 搬运）✅** · **M13 宏 / 正则 / post_history_instructions / 聊天记录导入导出 ✅**
 
-版本 **0.7.0**。已追加实测补丁：`Library` 按 `dataDir` 自动隔离数据库（修好仅设 `CAVEDUCK_DATA` 会串写默认库的问题，`src/service/library.js:55-60`）、清理 `web/style.css` 重复 `.recent*` 与移动端隐藏 `#open-memory` 的旧账、补充三家最新抓包契约到 `research/`。
-
-未做：**M8 卡归纳器与三平台适配**、会话级旋钮（`positive_bias` / `impersonation` / `context_relay`）、分级写卡 preset、分支对话、世界书条目编辑、多开场白管理、群聊 / 表情图 / 导演层 / TTS。
+未做（P2 远期）：群聊 / 表情图切换 / TTS / 导演层 / 语音连接 / 翻译 / JS API（Tavo P1，见 `docs/13-tavo-parity.md`）。
 
 ```
-npm test            → 351 项全绿（42 + 71 + 58 + 38 + 43 + 28 + 19 + 14 + 38）
-npm run start:fake  → http://127.0.0.1:8787（演示模式，无需 key）
-npm start           → 真模型（左栏底部「模型」里填 Base URL / 模型 / key）
-npm run shot -- --url http://127.0.0.1:8787/ --out docs/shots/x.png
+npm test            → 463 项全绿（M0–M13：42 + 71 + 58 + 38 + 43 + 28 + 19 + 14 + 38 + 15 + 13 + 5 + 44 + 11 + 24）
+npm run start:fake  → 演示模式（默认 8787，占用时自动顺延 8788..8798，支持 --port）
+npm start           → 真模型（已导入 OpenCode Go，默认 glm-5.3，支持单会话切 muse-spark-1.3-contributor）
+node src/cli/import.js --pull <url|platform:id> --with-logs
+npm run shot -- --url http://127.0.0.1:8788/ --out docs/shots/x.png
 ```
 
 远端：`https://github.com/whp233/caveduck-platform`（private，提交后 `git push` 即可）。
-文档：使用说明 `docs/07-usage.md` · 界面取舍 `docs/08-ui-pass.md` · M7 `docs/11-m7-report.md` · 界面重做 `docs/12-ui2-report.md` · 红队报告 `docs/notes/m7-review.md`。
+文档：使用说明 `docs/07-usage.md` · 界面取舍 `docs/08-ui-pass.md` · M7 `docs/11-m7-report.md` · 界面重做 `docs/12-ui2-report.md` · Tavo 对标 `docs/13-tavo-parity.md` · **M11–M13 `docs/14-m11-m13-report.md`** · 红队报告 `docs/notes/m7-review.md`。
+
+## 这一轮做了什么（M11–M13）
+
+### M11 向量记忆 + 决策模型
+
+| 事项 | 结论 |
+|---|---|
+| embedding 端点 | `.../openai/v1/embeddings`（OpenAI 兼容）；`baseUrl` 空时复用聊天 base；端点自动推导 |
+| 索引 | 增量、可中断（每轮后台 96 条）、按模型分区、正文指纹失效；`embedding` 表迁移 v3 |
+| 召回 | 决策规划 → FTS + 向量 → RRF；`retrieval` 优先级 82 > `history` 80；命中截断 300 字 |
+| 决策协议 | System One `POST {base}/systemone`；`/chat/completions` 对 decision 模型返回 400 `ModelProtocolUnsupported`（实测） |
+| 真机 | qwen3-embedding-8b 4096 维 / 80 条 11.9–18.4s；gemini-decision-1 791ms，need_memory 0.90 / ooc 0.01 / intent act 0.99 |
+
+### M12 Caveduck 快速抓卡
+
+- `listRecent` 0 基分页 + 多语言取值（不再 `[object Object]`）。
+- `_pullCaveduckSession` 保留 widget / dice / expressions / world uuid；`parseCaveduckDebug` 产出 `suggestedPersona`。
+- 有 Cookie 时角色链接自动升级 `last-chat-session` → debug，失败静默回退。
+- `pullChatlogs` 0 基分页（≤200 页）+ `importCaveduckTurns` 逐轮写状态 / 摘要 / 压缩进度。
+- `searchCards` / `browseCards` 站内搜卡与热门榜，UI 顶部直接搜。
+
+### M13 Tavo P0 补齐
+
+- 宏：`{{char}}` `{{user}}` `{{description}}` `{{personality}}` `{{scenario}}` `{{persona}}` `{{input}}` `{{lastMessage}}` `{{time}}` `{{date}}` `{{weekday}}` `{{isotime}}`。
+- 卡级 `post_history_instructions` 拼在状态协议之后。
+- 正则改写：全局规则（设置面板一行一条）+ 卡自带 `regex_scripts`，prompt 侧生效，非法正则跳过。
+- 聊天记录：JSONL 导出（ST 可读）+ 导入（兼容 ST 字段），对话页右上角「导出」。
 
 ## 这一轮做了什么
 
@@ -71,18 +97,16 @@ npm run shot -- --url http://127.0.0.1:8787/ --out docs/shots/x.png
 - `research/caveduck.md` — 公开 API `/api/character/<uuid>` 200；登录态 `chat/recent-chats`、`chat/chat-session/<uuid>`、`chat/debug/<uuid>`（**非管理员 200 直吐 `prompts.world_scenario/char_persona/secrets/user_note` + `rag.examples`**）；`open-stream` 要求 `query: {"text"}` 与 `originModelId`，三旋钮默认值 `positive_bias_level="default"`、`user_impersonation_level="moderate"`、`context_relay_mode="off"`
 - `research/comparison.md` — 三家对照 + 本地差距清单（P0/P1/P2）+ 段映射表；需求「聊天记录反推卡」的三通道优先级：公开/个人 debug 直拉 > prefill 续写 > 聊天记录归纳
 
-## 下一步（明天直接开干）
+## M8–M9 新增交付（2026-11-28）
 
-0. **M8 核心交付**（需求 1–3 主线，推荐最先动工）：
-   - **卡归纳与平台导入器（`derive`）**：canonical 中间格式 + 适配器（Caveduck 公开 API JSON / Caveduck `chat/debug` 导出 / ST `.jsonl` / 纯文本聊天记录）+ LLM 结构化提取到 12 段 + 状态变量轨迹拟合 + 证据对照报告
-   - **提示词系统与写作体验对齐**：增加会话级三旋钮（`positive_bias` / `impersonation` / `context_relay`）、DZMM 10 段写卡预设模板、编辑器从写卡向导一键生成或反推填充
-1. **分支对话**：同一轮留多个版本对比（`message_variant` 表 + 左右切换），eden `/api/messages/versions` 已证明产品级可行。
-2. **世界书条目编辑 / 多开场白管理**：补 UI 与导入时 12 段 ↔ v3 大字段双向映射（对齐 Eden `always|keyword` ≤30 词与 `lorebook-tail` 位置开关）。
-3. **群聊 / 表情图 / TTS / 导演层**（P2）。
-4. 顺手可清的小账（`style.css` 重复规则与手机端 `#open-memory` 隐藏已修复；`CAVEDUCK_DATA` 隔离库已修复）：
-   - `web/tokens.json` 现在 0 引用，颜色源是 `style.css:14-68`（要么接回来，要么删掉）
-   - `/api/models` 的超时写死 20s（`src/providers/models.js:31`），不可配
-   - 会话级 `settings.provider` 只影响报告，流式用哪个模块仍由全局设置决定（`src/service/chat.js:83-87` vs `:374`）
+1. **三平台解析与只读拉取器（`src/core/derive.js` / `src/service/puller.js` / `POST /api/characters/pull` / CLI `--pull` / UI「三平台在线拉取」）**
+   - **Caveduck**：匿名直拉 `/api/character/<uuid>`（`details_translated['zh-hans']` + HTML 清理 + 多开场白 + `creator_widget_*`），以及凭用户自有 Cookie 直拉个人会话 `/api/chat/chat-session/<uuid>` + `/api/chat/debug/<uuid>` 抽取 `world_scenario` / `char_persona` / `secrets` / `rag.lores`。
+   - **EdenChat**：匿名直拉 `/api/works/<uuid>` + `/jsx-components`（静态解析 Babel 函数签名 props 生成标准 JSX 示例标签），自动转入 `start_scenarios` 多开场白、登场角色世界书与 `recommended_personas`；支持凭 Cookie/Token 拉取个人会话及 `user/note-groups`。
+   - **DZMM.ai**：支持 `chat.getMessages` tRPC 记录直拆、分层设定 10 段模板识别/生成，以及凭用户自有凭据执行受控 `assistant-prefill` 设定提取并透传 `418 captcha_required`。
+2. **提示词与管理全链路补齐**
+   - `buildPrompt` 支持 `lorebookPosition`（`before_char` 默认 | `after_history` 对齐 Eden `lorebook-tail` 锚点）。
+   - 玩家人设 `/api/personals` + 左栏「人设」弹窗 + 偏好设置单会话切换；共享世界观左栏「世界」词条编辑器弹窗。
+   - 修复 `library.create({ worldId, avatar })` 丢参、`ChatService.providerFor(settings)` 按会话路由模型、`branchReply` 流式思考块显示，以及 `usage.prompt_tokens` 分段占比估算与端口自动顺延（`8787`–`8798`）。
 
 ## 冷启动检查
 

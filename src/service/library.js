@@ -130,10 +130,18 @@ export class Library {
   // -------------------------------------------------------------------------
   // 写入
   // -------------------------------------------------------------------------
-  /** 新建空卡。 */
-  create({ name = '未命名', card } = {}) {
+  /** 新建空卡（可选附带 worldId 与头像字节）。 */
+  create({ name = '未命名', card, worldId = null, avatar = null } = {}) {
     const c = card ? normalizeCard(card, { defaultName: name }).card : undefined;
-    const row = chars.createCharacter(this.store.db, { name, card: c });
+    const id = newId();
+    const avatarPath = avatar?.data ? writeAvatar(this.dataDir, id, avatar) : null;
+    const row = chars.createCharacter(this.store.db, {
+      id,
+      name,
+      card: c,
+      worldId,
+      avatarPath,
+    });
     return this.detail(row.id);
   }
 
@@ -298,6 +306,26 @@ export class Library {
 
   deleteWorld(id) {
     return chars.deleteWorld(this.store.db, id);
+  }
+
+  listPersonals() {
+    return chars.listPersonals(this.store.db);
+  }
+
+  getPersonal(id) {
+    return chars.getPersonal(this.store.db, id);
+  }
+
+  createPersonal(input = {}) {
+    return chars.createPersonal(this.store.db, input);
+  }
+
+  updatePersonal(id, patch = {}) {
+    return chars.updatePersonal(this.store.db, id, patch);
+  }
+
+  deletePersonal(id) {
+    return chars.deletePersonal(this.store.db, id);
   }
 
   /** 复制一张卡（连同头像文件另存一份）。 */  duplicate(id) {

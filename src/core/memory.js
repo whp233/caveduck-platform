@@ -19,7 +19,7 @@ export const MEMORY_DEFAULTS = {
   perMessageChars: 400, // transcript 里每条最多保留多少字（防止一条超长回复吃掉预算）
   summaryMaxChars: 600, // 摘要长度上限（提示词里要求 200–400 字，留余量）
   minSummaryChars: 40,  // 短于此视为压缩失败，不落库
-  maxTokens: 800,       // 压缩调用的输出上限
+  maxTokens: 2048,      // 压缩调用的输出上限（给推理模型留思考余量）
   temperature: 0.3,
 };
 

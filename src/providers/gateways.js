@@ -20,9 +20,10 @@ export const GATEWAYS = [
     label: 'OpenCode Go（Zen 订阅）',
     provider: 'openai',
     baseUrl: 'https://opencode.ai/zen/go/v1',
-    model: 'deepseek-v4-pro',
+    model: 'glm-5.3',
+    recommendedModels: ['glm-5.3', 'muse-spark-1.3-contributor', 'glm-5.3-flash', 'deepseek-v4.1-flash'],
     headers: { 'x-opencode-session': 'caveduck-local' },
-    note: 'OpenAI 兼容。必须带 x-opencode-session，值随便稳定的一串即可。',
+    note: 'OpenAI 兼容（glm-5.3 / muse-spark-1.3-contributor 等）。必须带 x-opencode-session，值随便稳定的一串即可。',
   },
   {
     id: 'opencode-zen',

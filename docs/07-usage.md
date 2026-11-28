@@ -187,17 +187,69 @@ data/settings.json    ← 模型配置（含 key，别提交；只写你改过�
 | `EADDRINUSE` / 端口占用 | 换端口：`$env:PORT=9000; npm start`；或先关掉占用 8787 的 node |
 | 导入 PNG 报「没有可读的角色卡」 | 这张 PNG 没嵌 `chara` / `ccv3` 块（可能是普通图片或导出时丢了数据） |
 | 状态栏不动 | 卡里没有 `extensions.widget`；或模型一直漏写（看「本轮提示词预算」里 post_history 是否为 0 token） |
-| 回复被截断 | 单轮上限 900 token 到了；调大 `maxTokens`（推理模型建议 2000 以上），或让它分段写 |
+| 回复被截断 | 单轮上限（默认 4096，最大 131072）到了；在「模型」里调大 `maxTokens`，或让它分段写 |
 | 界面 404 / 空白 | 服务没起或起在别的端口；确认控制台打印的地址；`?theme=dark` 只影响主题，不影响路由 |
+| 向量记忆不生效 | 设置里勾了「启用向量记忆」但没填模型/地址；点「测一下向量接口」看是 401、404 还是维度不对 |
+| 决策模型 400 `ModelProtocolUnsupported` | decision 模型不能走 `/chat/completions`；把协议切到 System One，或改用「聊天模型判 JSON」 |
+| 召回块被预算丢掉 | 提示词检查器里看 `retrieval` 段；M11 起它优先级 82 > history 80，若仍被丢说明卡本身太大，调小 `historyLimit` 或加大 `budget` |
 
 ---
 
-## 7. 现在还没做的
+## 7. M11–M13 新功能怎么用
 
-- 分支对话（同一轮多版本对比；现在重生成是覆盖式）
-- 世界书条目编辑 / 多开场白管理的界面（表和导入都支持，UI 没做）
-- 导入时把 12 段映射回 v3 大字段（减少跨平台交换的信息丢失）
+### 向量记忆（可选）
+
+1. 左下角「模型」→ 拉到底部「记忆与决策」。
+2. 勾「启用向量记忆」，点「拉取列表」→ 选 `qwen3-embedding-8b`（或任意 embedding 模型）。
+   网关如果给了 `api.embeddings.base_url`，地址会自动填好。
+3. 点「测一下向量接口」：返回维度 + 三个样本的余弦，说明通不通。
+4. 打开任意会话，点「重建当前会话索引」。之后每轮会自动补 96 条，不阻塞对话。
+
+不配也能聊：检索退回 FTS，行为和以前一致。
+
+### 决策模型（可选）
+
+- **System One**（OpenCode Go）：勾「启用决策模型」，模型选 `gemini-decision-1`，地址留空会自动推导
+  `.../inference/go/systemone/v1`。
+- **任意网关**：协议选「聊天模型判 JSON」，模型填你常用的聊天模型（DeepSeek / GLM 都行），
+  每轮多一次很小的 JSON 判定。
+- 判三件事：要不要回忆旧剧情、是不是场外指令、意图。失败/超时自动退回启发式。
+
+### 正则改写
+
+设置面板「改写规则」一行一条：
+
+```
+\*([^*]+)\* => 「$1」
+（ooc）$ => 
+```
+
+送模型前生效（历史 / 世界书 / 人设 / 输入）。卡里自带的 `extensions.regex_scripts` 也会一起套用。
+
+### 聊天记录导出 / 导入
+
+- 对话页右上角「导出」→ 下载 `.jsonl`，SillyTavern 可直接导入。
+- 导入：
+  ```bash
+  curl -X POST http://127.0.0.1:8787/api/chats/import \
+    -H 'content-type: application/json' \
+    -d '{"characterId":"<角色 id>","title":"导入的聊天","data":"<jsonl 文本>"}'
+  ```
+  也兼容 ST 的 `is_user` / `mes` / `send_date` 字段。
+
+### Caveduck 一键抓卡
+
+「三平台拉卡」页顶部搜索框 → 点结果自动填链接 → 勾「连历史对话一起搬」→「入库并立即开聊」。
+已绑定 Cookie 时，贴普通角色链接也会自动升级到 `chat/debug`（含秘辛与 Lore）。
+
+---
+
+## 8. 现在还没做的
+
 - 群聊、表情图、TTS、导演层
+- 世界书条目向量化（消息与 key_moment 已支持）
+- 聊天记录的拖拽导入 UI（API 已有）
 - 消息列表虚拟滚动（几百条没问题，上千条会卡）
 
-路线见 `docs/02-plan.md`，当前进度见 `HANDOFF.md`，这一轮的技术细节见 `docs/11-m7-report.md` 与 `docs/12-ui2-report.md`。
+路线见 `docs/02-plan.md`，当前进度见 `HANDOFF.md`，Tavo 对标见 `docs/13-tavo-parity.md`，
+这一轮的技术细节见 `docs/14-m11-m13-report.md`。

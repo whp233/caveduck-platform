@@ -56,17 +56,31 @@ async function getJson(url, { headers, fetchImpl = globalThis.fetch, timeoutMs =
 const trim = (base) => String(base ?? '').replace(/\/+$/, '');
 
 /** OpenAI 兼容：GET {base}/models */
-export async function listOpenAI({ baseUrl, apiKey, headers, fetchImpl, timeoutMs } = {}) {
+export async function listOpenAI({ baseUrl, apiKey, headers, fetchImpl, timeoutMs, types = null } = {}) {
   const url = `${trim(baseUrl)}/models`;
   const json = await getJson(url, { headers: authHeaders('openai', apiKey, headers), fetchImpl, timeoutMs });
   const raw = json?.data ?? json?.models ?? (Array.isArray(json) ? json : []);
-  const items = pickItems(raw, (m) => ({
-    id: String(m?.id ?? m?.name ?? ''),
-    label: String(m?.name ?? m?.display_name ?? m?.id ?? ''),
-    contextLength: m?.context_length ?? m?.context_window ?? m?.max_context_length ?? null,
-    createdAt: m?.created ?? null,
-    ownedBy: m?.owned_by ?? null,
-  }));
+  // types 过滤：embedding / decision / chat。网关不报 type 的一律当 chat，
+  // 所以 types 里有 chat 时不能把「没写 type」的模型筛掉。
+  const want = Array.isArray(types) && types.length ? new Set(types.map((t) => String(t).toLowerCase())) : null;
+  const items = pickItems(raw, (m) => {
+    const type = String(m?.type ?? m?.model_type ?? 'chat').toLowerCase();
+    if (want && !want.has(type)) return null;
+    return {
+      id: String(m?.id ?? m?.name ?? ''),
+      label: String(m?.name ?? m?.display_name ?? m?.id ?? ''),
+      type,
+      contextLength: m?.context_length ?? m?.context_window ?? m?.max_context_length ?? m?.limit?.context ?? null,
+      outputLimit: m?.limit?.output ?? null,
+      createdAt: m?.created ?? null,
+      ownedBy: m?.owned_by ?? null,
+      // 网关把「这个模型该用哪个 endpoint」写在 api 里（OpenCode Go 实测有）
+      apiBase: m?.api?.embeddings?.base_url || m?.api?.systemone?.base_url || '',
+      // 决策模型只吃 decision 输出；embedding 只吃文本
+      outputModalities: Array.isArray(m?.modalities?.output) ? m.modalities.output : null,
+      inputModalities: Array.isArray(m?.modalities?.input) ? m.modalities.input : null,
+    };
+  });
   return { items, total: items.length, url };
 }
 

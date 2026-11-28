@@ -1,12 +1,16 @@
-// 提卡 / 归纳引擎（需求 1）：从其它平台导出、调试 JSON、聊天记录或设定文本归纳出本地 V3 卡。
+// 提卡 / 归纳引擎（需求 1）：从其它平台公开接口、调试 JSON、聊天记录或设定文本归纳出本地 V3 卡。
 //
-// 支持自动识别并解析五种输入源：
+// 支持自动识别并解析八种输入源：
 //   1. caveduck-debug     Caveduck /api/chat/debug 或 chat-session / 导出 JSON
 //                         （含 prompts.{world_scenario,char_persona,secrets,user_note} + rag.{lores,examples}）
-//   2. eden-chat          Eden Chat 对话导出（messages + work / character / userNoteGroups）
-//   3. sillytavern-jsonl  SillyTavern .jsonl 对话记录（每行一条 JSON，含 swipes / state 轨迹）
-//   4. dzmm-doc           DZMM 分层设定文档体（姓名/身份标签/外貌特征/性格核心/... + 同卡附属 NPC）
-//   5. raw-text           普通对话文本 / 散文设定片段（按「用户/角色」拆轮后交模型归纳）
+//   2. caveduck-public    Caveduck 公开接口 GET /api/character/<uuid> JSON
+//                         （details / details_translated / prologues / creator_widget_*）
+//   3. eden-work          Eden Chat 公开作品 GET /api/works/<uuid>（+ 可选 jsx-components）
+//   4. eden-chat          Eden Chat 对话导出（messages + conversation / work / userNoteGroups）
+//   5. sillytavern-jsonl  SillyTavern .jsonl 对话记录（每行一条 JSON，含 swipes / state 轨迹）
+//   6. dzmm-doc           DZMM 分层设定文档体（姓名/身份标签/外貌特征/性格核心/... + 同卡附属 NPC）
+//   7. dzmm-chat          DZMM chat.getMessages / tRPC 对话导出 JSON（chunks / chunkInfos）
+//   8. raw-text           普通对话文本 / 散文设定片段（按「用户/角色」拆轮后交模型归纳）
 //
 // 纯逻辑模块：不碰数据库与网络；需要 LLM 时只产出 buildDeriveMessages() 并吃 assembleDerivedCard()。
 import { blankCard, normalizeCard, validateCard } from './card.js';
@@ -17,8 +21,128 @@ import { extractJsonObject, isPlainObject } from './json.js';
 import { DEFAULT_WIDGET_TEMPLATE } from './presets.js';
 
 export const SOURCE_FORMATS = /** @type {const} */ ([
-  'caveduck-debug', 'eden-chat', 'sillytavern-jsonl', 'dzmm-doc', 'raw-text',
+  'caveduck-debug', 'caveduck-public', 'eden-work', 'eden-chat',
+  'sillytavern-jsonl', 'dzmm-doc', 'dzmm-chat', 'raw-text',
 ]);
+
+// ---- 通用 HTML / 文本清理 --------------------------------------------------
+
+export function htmlToText(s) {
+  if (!s) return '';
+  return String(s)
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|h[1-6]|details|summary|li|tr|section|blockquote)>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '· ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function pickLocaleMap(translated = {}, preferred = ['zh-hans', 'zh-cn', 'zh', 'en']) {
+  if (!isPlainObject(translated)) return { locale: '', data: null };
+  const keys = Object.keys(translated);
+  for (const want of preferred) {
+    const exact = keys.find((k) => k.toLowerCase() === want);
+    if (exact && isPlainObject(translated[exact])) return { locale: exact, data: translated[exact] };
+    const prefix = keys.find((k) => k.toLowerCase().startsWith(want.slice(0, 2)));
+    if (prefix && isPlainObject(translated[prefix])) return { locale: prefix, data: translated[prefix] };
+  }
+  return keys.length && isPlainObject(translated[keys[0]])
+    ? { locale: keys[0], data: translated[keys[0]] }
+    : { locale: '', data: null };
+}
+
+// ---- Eden JSX 组件签名解析（纯静态，不执行代码） --------------------------
+
+function splitTopLevelArgs(raw = '') {
+  const parts = [];
+  let depth = 0;
+  let inStr = null;
+  let esc = false;
+  let cur = '';
+  for (const ch of String(raw)) {
+    if (inStr) {
+      cur += ch;
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      inStr = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '{' || ch === '[' || ch === '(') depth++;
+    else if (ch === '}' || ch === ']' || ch === ')') depth = Math.max(0, depth - 1);
+    if (ch === ',' && depth === 0) {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+/** 从 /api/works/<uuid>/jsx-components 的 items 提取组件签名与示例标签。 */
+export function parseEdenJsxComponents(items = []) {
+  if (!Array.isArray(items)) return [];
+  const out = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const name = String(item.name ?? '').trim();
+    const compiled = String(item.compiled ?? '');
+    if (!name && !compiled) continue;
+
+    // 匹配 compiled JS 里的 `function Name({ prop = default, ... })`
+    const escName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const fnRe = name
+      ? new RegExp(`function\\s+${escName}\\s*\\(\\s*\\{([\\s\\S]*?)\\}\\s*(?:=|\\))`)
+      : /function\s+([A-Z][A-Za-z0-9_]*)\s*\(\s*\{([\s\S]*?)\}\s*(?:=|\))/;
+    const m = fnRe.exec(compiled);
+    const destruct = name ? (m?.[1] ?? '') : (m?.[2] ?? '');
+    const resolvedName = name || m?.[1] || 'Component';
+
+    const props = [];
+    for (const seg of splitTopLevelArgs(destruct)) {
+      const eq = seg.indexOf('=');
+      const rawKey = (eq >= 0 ? seg.slice(0, eq) : seg).replace(/^\.\.\./, '').split(':')[0].trim();
+      if (!rawKey || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(rawKey)) continue;
+      const def = eq >= 0 ? seg.slice(eq + 1).trim() : '';
+      props.push({ name: rawKey, defaultLiteral: def || '""' });
+    }
+
+    const sampleAttrs = props.slice(0, 6).map((p) => {
+      const d = p.defaultLiteral;
+      if (d.startsWith('"') || d.startsWith("'")) return `${p.name}=${JSON.stringify(d.slice(1, -1))}`;
+      return `${p.name}={${d}}`;
+    }).join(' ');
+    const triggerMode = String(item.trigger_mode ?? 'always').toLowerCase();
+    const triggerKeywords = Array.isArray(item.trigger_commands) ? item.trigger_commands : [];
+
+    out.push({
+      id: item.id ?? null,
+      name: resolvedName,
+      triggerMode,
+      triggerKeywords,
+      props,
+      exampleTag: sampleAttrs ? `<${resolvedName} ${sampleAttrs} />` : `<${resolvedName} />`,
+    });
+  }
+  return out;
+}
 
 // ---- 格式识别与确定性解析 -------------------------------------------------
 
@@ -48,10 +172,31 @@ function isDzmmDoc(text) {
   return hits >= 3;
 }
 
+function unwrapDzmmPayload(input) {
+  if (Array.isArray(input) && input.length && isPlainObject(input[0]?.result?.data?.json)) {
+    return input[0].result.data.json;
+  }
+  if (isPlainObject(input?.result?.data?.json)) return input.result.data.json;
+  return input;
+}
+
 export function detectSourceFormat(input, filename = '') {
   if (isPlainObject(input)) {
+    const dz = unwrapDzmmPayload(input);
+    if (Array.isArray(dz?.chunks) || Array.isArray(dz?.chunkInfos)) return 'dzmm-chat';
     if (input.prompts || input.rag || input.chat_session || input.char_persona || input.world_scenario) {
       return 'caveduck-debug';
+    }
+    if ((input.details || input.details_translated) && (Array.isArray(input.prologues) || input.has_creator_widget !== undefined)) {
+      return 'caveduck-public';
+    }
+    if (
+      Array.isArray(input.start_scenarios)
+      || input.work_type !== undefined
+      || (isPlainObject(input.work) && Array.isArray(input.work.start_scenarios))
+      || (isPlainObject(input.work) && Array.isArray(input.jsxComponents) && !Array.isArray(input.messages))
+    ) {
+      return 'eden-work';
     }
     if (input.conversation || input.userNoteGroups || (Array.isArray(input.messages) && input.work)) {
       return 'eden-chat';
@@ -62,6 +207,11 @@ export function detectSourceFormat(input, filename = '') {
     return 'raw-text';
   }
   if (Array.isArray(input)) {
+    if (input.length && isPlainObject(input[0]?.result?.data?.json) && (
+      Array.isArray(input[0].result.data.json.chunks) || Array.isArray(input[0].result.data.json.chunkInfos)
+    )) {
+      return 'dzmm-chat';
+    }
     if (input.some((m) => 'mes' in (m ?? {}) && 'is_user' in (m ?? {}))) return 'sillytavern-jsonl';
     return 'eden-chat';
   }
@@ -101,11 +251,198 @@ function collectStateTrajectory(turns = []) {
   return { trajectory, stateVars: [...varSet] };
 }
 
+function buildWidgetFromCaveduckPrologue(pl = {}) {
+  const d = isPlainObject(pl?.details) ? pl.details : {};
+  const template = String(d.creator_widget_template ?? '').trim();
+  if (!template) return null;
+
+  const placeholders = [...new Set([...template.matchAll(/\{\{([A-Za-z_0-9]+)\}\}/g)].map((m) => m[1]))];
+  const entryNames = Array.isArray(d.creator_widget_entry_names) ? d.creator_widget_entry_names.map(String) : [];
+  const idEntries = entryNames.filter((k) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k));
+  const stateVars = (idEntries.length ? [...new Set([...placeholders, ...idEntries])] : placeholders)
+    .filter((k) => k && !k.startsWith('txt_'));
+
+  const labels = {};
+  for (const src of [d.creator_widget_labels, d.creator_widget_entry_labels]) {
+    if (!isPlainObject(src)) continue;
+    for (const [k, v] of Object.entries(src)) {
+      if (k.startsWith('txt_') && v != null) labels[k] = String(v);
+    }
+  }
+  const entryLabels = isPlainObject(d.creator_widget_entry_labels) ? d.creator_widget_entry_labels : {};
+  const varDoc = {};
+  stateVars.forEach((v, idx) => {
+    if (entryLabels[v]) varDoc[v] = String(entryLabels[v]);
+    else if (!idEntries.length && entryNames[idx] && entryNames[idx] !== v) varDoc[v] = String(entryNames[idx]);
+    else if (v === 'DATE') varDoc[v] = '当前日期';
+    else if (v === 'TIME') varDoc[v] = '当前时刻 HH:MM（只进不退）';
+    else if (v === 'MEMO' || v === 'MEMO_A') varDoc[v] = '当前重要备忘或心迹（≤30字）';
+    else if (v.startsWith('AFF_')) varDoc[v] = '0-100 好感度整数，单轮变化不超过 5';
+    else if (v.startsWith('REL_')) varDoc[v] = '当前关系标签';
+    else if (v.startsWith('EM_')) varDoc[v] = '当前情绪/神态';
+  });
+  return {
+    id: d.creator_widget_id ?? null,
+    enabled: pl.has_creator_widget !== false,
+    template,
+    labels,
+    entry_labels: entryLabels,
+    stateVars,
+    varDoc,
+  };
+}
+
+function parseCaveduckPublic(raw, { name = '' } = {}) {
+  const details = isPlainObject(raw.details) ? raw.details : {};
+  const { locale, data: loc } = pickLocaleMap(raw.details_translated);
+  const picked = loc || details;
+
+  const charName = String(name || picked.char_name || details.char_name || raw.name || '未命名角色').trim();
+  const shortDesc = htmlToText(picked.short_description ?? picked.short_desc ?? details.short_description ?? details.short_desc ?? '');
+  const userDescText = htmlToText(picked.user_desc ?? details.user_desc ?? '');
+  const longDescText = htmlToText(picked.desc ?? picked.long_desc ?? picked.long_description ?? details.desc ?? details.long_desc ?? details.long_description ?? '');
+  const descText = [userDescText, longDescText && longDescText !== userDescText ? longDescText : ''].filter(Boolean).join('\n\n');
+  const commentHtml = String(picked.creator_comment ?? details.creator_comment ?? '');
+  const commentText = htmlToText(commentHtml);
+
+  const prologuesRaw = Array.isArray(raw.prologues)
+    ? [...raw.prologues].sort((a, b) => Number(a?.sort_order ?? 0) - Number(b?.sort_order ?? 0))
+    : [];
+
+  const greetings = [];
+  let firstScenario = '';
+  let widget = null;
+  for (const pl of prologuesRaw) {
+    const pd = isPlainObject(pl?.details) ? pl.details : {};
+    const { data: pLoc } = pickLocaleMap(pl?.details_translated, locale ? [locale, 'zh-hans', 'en'] : undefined);
+    const pPicked = pLoc || pd;
+    if (!firstScenario) {
+      firstScenario = htmlToText(pPicked.short_description ?? pd.short_description ?? '');
+    }
+    const content = String(pPicked.first_chat_content ?? pd.first_chat_content ?? pPicked.structured_content ?? '').trim();
+    if (content) greetings.push(content);
+    if (!widget) widget = buildWidgetFromCaveduckPrologue(pl);
+  }
+
+  const tags = Array.isArray(raw.tags) ? raw.tags.map(String).filter(Boolean) : [];
+  const avatarUrl = String(raw.image || raw.image_media?.url || raw.icon || '').trim();
+  const warnings = [];
+  if (raw.world_scenario_uuid) {
+    warnings.push(`原卡关联了独立世界场景 UUID：${raw.world_scenario_uuid}（Caveduck 公开接口不含世界正文，可用个人 debug 会话补拉）`);
+  }
+
+  return {
+    sourceFormat: 'caveduck-public',
+    nameHint: charName,
+    avatarUrl,
+    widget,
+    extensions: {
+      caveduck: {
+        uuid: raw.uuid ?? null,
+        origin_lang: details.origin_lang ?? null,
+        locale: locale || null,
+        world_scenario_uuid: raw.world_scenario_uuid ?? null,
+        has_dice: !!raw.has_dice,
+        num_expressions: Number(raw.num_expressions ?? 0) || 0,
+        source: raw.uuid ? `https://caveduck.io/characters/${raw.uuid}` : '',
+      },
+    },
+    sections: {
+      basic: shortDesc ? { identity: shortDesc.slice(0, 240) } : {},
+      publicDesc: shortDesc ? { text: shortDesc } : {},
+      ...(descText ? { life: { text: descText.slice(0, 1200) } } : {}),
+    },
+    fields: {
+      name: charName,
+      description: descText || shortDesc,
+      scenario: firstScenario || shortDesc,
+      first_mes: greetings[0] ?? '',
+      tags: tags.length ? tags : ['caveduck'],
+      creator: String(raw.creator ?? '').trim(),
+      creator_notes: commentText || `从 Caveduck 公开接口导入（UUID: ${raw.uuid ?? '-'}）。`,
+    },
+    alternateGreetings: greetings.slice(1),
+    lorebookEntries: [],
+    world: null,
+    transcript: [],
+    stateTrajectory: [],
+    stateVars: widget?.stateVars ?? [],
+    needsLlm: !descText && greetings.length > 0,
+    warnings,
+  };
+}
+
+// ---- Caveduck 会话里的玩家设定（asker_desc）→ 推荐玩家人设 -----------------
+
+/**
+ * 把 asker_desc 的中文分行文本按前缀拆开：
+ *   姓名: / 性别: / 年龄: / 职业 / 身份: / 外貌: / 服装: / 性格: / 背景 / 经历: / 习惯 / 偏好:
+ * 无前缀的续行归到上一个字段；未知前缀忽略，不抛错。
+ */
+function splitAskerDesc(text = '') {
+  const out = {
+    name: '', gender: '', age: '', occupation: '',
+    appearance: '', personality: '', origin: '', note: '',
+  };
+  let lastField = '';
+  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = /^[-·•*]?\s*([^:：]{1,16})[:：]\s*(.*)$/.exec(line);
+    if (m) {
+      const key = m[1].replace(/\s+/g, '').replace(/／/g, '/');
+      const val = m[2].trim();
+      let field = '';
+      if (/^(姓名|名字|昵称)$/.test(key)) field = 'name';
+      else if (key === '性别') field = 'gender';
+      else if (key === '年龄') field = 'age';
+      else if (key.startsWith('职业') || key.startsWith('身份')) field = 'occupation';
+      else if (key.startsWith('外貌') || key.startsWith('服装') || key.startsWith('穿着')) field = 'appearance';
+      else if (key.startsWith('性格')) field = 'personality';
+      else if (key.startsWith('背景') || key.startsWith('经历')) field = 'origin';
+      else if (key.startsWith('习惯') || key.startsWith('偏好') || key.startsWith('爱好')) field = 'note';
+      if (field) {
+        out[field] = out[field] ? `${out[field]}\n${val}` : val;
+        lastField = field;
+      } else {
+        lastField = '';
+      }
+      continue;
+    }
+    if (lastField) out[lastField] = out[lastField] ? `${out[lastField]}\n${line}` : line;
+  }
+  return out;
+}
+
+function buildSuggestedPersona(askerName = '', askerDesc = '') {
+  const parts = splitAskerDesc(askerDesc);
+  const descriptionParts = [];
+  if (parts.gender) descriptionParts.push(`性别：${parts.gender}`);
+  if (parts.age) descriptionParts.push(`年龄：${parts.age}`);
+  if (parts.occupation) descriptionParts.push(`职业/身份：${parts.occupation}`);
+
+  return {
+    name: String(parts.name || askerName || '').trim(),
+    description: descriptionParts.join('；'),
+    appearance: parts.appearance,
+    personality: parts.personality,
+    origin: parts.origin,
+    note: parts.note,
+  };
+}
+
 function parseCaveduckDebug(obj, { name = '' } = {}) {
   const prompts = isPlainObject(obj.prompts) ? obj.prompts : obj;
   const rag = isPlainObject(obj.rag) ? obj.rag : {};
   const charObj = isPlainObject(obj.character) ? obj.character : {};
   const sessionObj = isPlainObject(obj.chat_session) ? obj.chat_session : obj;
+
+  // 个人会话的 params 里有玩家自己填的 asker_name / asker_desc（chat-session 接口原样返回）。
+  const params = isPlainObject(sessionObj.params) ? sessionObj.params
+    : (isPlainObject(obj.params) ? obj.params : {});
+  const askerName = typeof params.asker_name === 'string' ? params.asker_name.trim() : '';
+  const askerDesc = typeof params.asker_desc === 'string' ? params.asker_desc.trim() : '';
+  const suggestedPersona = buildSuggestedPersona(askerName, askerDesc);
 
   const charName = name
     || charObj.name
@@ -127,8 +464,7 @@ function parseCaveduckDebug(obj, { name = '' } = {}) {
       const answer = String(x?.answer ?? x?.content ?? x?.text ?? '').trim();
       if (!answer) return '';
       const query = String(x?.query ?? '').trim();
-      return query ? `${query}
-${answer}` : answer;
+      return query ? `${query}\n${answer}` : answer;
     }).filter((s) => s && !exampleSeen.has(s) && exampleSeen.add(s))
     : [];
 
@@ -168,6 +504,7 @@ ${answer}` : answer;
   return {
     sourceFormat: 'caveduck-debug',
     nameHint: charName,
+    suggestedPersona,
     sections: {
       basic: charObj.identity ? { identity: String(charObj.identity) } : {},
       personality: charPersona ? { core: charPersona.slice(0, 300), detail: charPersona } : {},
@@ -197,10 +534,151 @@ ${answer}` : answer;
   };
 }
 
+function parseEdenWork(input, { name = '' } = {}) {
+  const work = isPlainObject(input?.work) ? input.work : input;
+  const jsxRaw = Array.isArray(input?.jsxComponents) ? input.jsxComponents : [];
+  const noteGroups = Array.isArray(input?.userNoteGroups) ? input.userNoteGroups
+    : (Array.isArray(input?.notes) ? [{ notes: input.notes }] : []);
+
+  const charName = String(name || work.title || work.main_character_name || '未命名作品').trim();
+  const subtitle = String(work.subtitle ?? '').trim();
+  const descText = htmlToText(work.description ?? '');
+  const creatorComment = htmlToText(work.creator_comment ?? '');
+
+  const scenarios = Array.isArray(work.start_scenarios)
+    ? [...work.start_scenarios].sort((a, b) => Number(b?.isDefault ? 1 : 0) - Number(a?.isDefault ? 1 : 0) || Number(a?.elementOrder ?? 0) - Number(b?.elementOrder ?? 0))
+    : [];
+
+  const greetings = [];
+  let mainScenarioText = '';
+  for (const sc of scenarios) {
+    if (!sc) continue;
+    const parts = [];
+    if (sc.title) parts.push(`【${sc.title}】`);
+    if (sc.situation) parts.push(String(sc.situation).trim());
+    if (sc.subPrompt) parts.push(String(sc.subPrompt).trim());
+    if (sc.detailedSettings) parts.push(String(sc.detailedSettings).trim());
+    if (sc.dialogue) parts.push(String(sc.dialogue).trim());
+    const text = parts.filter(Boolean).join('\n\n').trim();
+    if (text) greetings.push(text);
+    if (!mainScenarioText) {
+      mainScenarioText = [sc.situation, sc.detailedSettings, sc.subPrompt].filter((x) => String(x ?? '').trim()).join('\n\n').trim();
+    }
+  }
+
+  const lores = [];
+  for (const g of noteGroups) {
+    const list = Array.isArray(g?.notes) ? g.notes : (isPlainObject(g) ? [g] : []);
+    for (const n of list) {
+      const content = String(n?.content ?? n?.description ?? '').trim();
+      if (!content) continue;
+      const mode = String(n?.triggerMode ?? n?.trigger_mode ?? 'keyword').toLowerCase();
+      lores.push({
+        name: String(n?.title ?? n?.name ?? g?.name ?? 'User Note'),
+        keys: n?.keywords ?? n?.keys ?? [],
+        constant: mode === 'always' || n?.constant === true,
+        enabled: n?.enabled !== false && n?.isEnabled !== false,
+        content,
+      });
+    }
+  }
+
+  const characters = Array.isArray(work.characters) ? work.characters : [];
+  if (characters.length) {
+    const castNames = characters.map((c) => c?.character_name || c?.name).filter(Boolean);
+    if (characters.length > 1 && castNames.length) {
+      lores.push({
+        name: `登场角色表（${castNames.length}人）`,
+        keys: castNames.slice(0, 30),
+        constant: false,
+        content: `作品登场角色：${castNames.join('、')}`,
+      });
+    }
+    for (const ch of characters.slice(0, 24)) {
+      const cname = String(ch?.character_name || ch?.name || '').trim();
+      const cinfo = String(ch?.character_details || ch?.character_description || ch?.character_info || ch?.description || '').trim();
+      if (cname && cinfo) {
+        lores.push({ name: `角色：${cname}`, keys: [cname], constant: false, content: cinfo });
+      }
+    }
+  }
+
+  const jsxComponents = parseEdenJsxComponents(jsxRaw);
+  const jsxNotes = jsxComponents.length
+    ? `\n\n[Eden JSX 组件契约 · ${jsxComponents.length} 个]\n`
+      + jsxComponents.map((c) => `- ${c.name} (${c.triggerMode}): ${c.exampleTag}`).join('\n')
+    : '';
+
+  const tags = [
+    ...(Array.isArray(work.tags) ? work.tags : []),
+    ...(Array.isArray(work.hashtags) ? work.hashtags : []),
+    ...(Array.isArray(work.categories) ? work.categories : []),
+  ].map((s) => String(s).trim()).filter(Boolean);
+
+  const recommendedPersonas = Array.isArray(work.recommended_personas)
+    ? work.recommended_personas.map((p) => ({
+      name: String(p?.name && p.name !== '{{user}}' ? p.name : (p?.nickname || charName + '·玩家')).trim(),
+      persona: {
+        description: String(p?.description ?? '').trim(),
+        age: String(p?.age ?? '').trim(),
+        gender: String(p?.gender ?? '').trim(),
+      },
+    })).filter((p) => p.persona.description)
+    : [];
+
+  const warnings = [];
+  if (work.lorebook === null && !noteGroups.length) {
+    warnings.push('Eden 公开 /api/works/<uuid> 会裁剪原作者 lorebook 与 character_details（仅保留 start_scenarios 与公开结构）；可配合个人聊天记录或 User Notes 补全。');
+  }
+
+  return {
+    sourceFormat: 'eden-work',
+    nameHint: charName,
+    avatarUrl: String(work.cover_image_url || work.default_image_url || '').trim(),
+    recommendedPersonas,
+    jsxComponents,
+    extensions: {
+      eden: {
+        workId: work.id ?? null,
+        workType: work.work_type ?? null,
+        promptVersion: work.prompt_version ?? null,
+        source: work.id ? `https://www.eden-chat.com/works/${work.id}` : '',
+        jsxComponents: jsxComponents.map(({ name: n, triggerMode, props, exampleTag }) => ({
+          name: n, triggerMode, props, exampleTag,
+        })),
+      },
+    },
+    sections: {
+      basic: subtitle ? { identity: subtitle } : {},
+      publicDesc: descText ? { text: descText } : {},
+      ...(mainScenarioText ? { life: { text: mainScenarioText.slice(0, 1500) } } : {}),
+    },
+    fields: {
+      name: charName,
+      description: [subtitle, descText].filter(Boolean).join('\n\n'),
+      scenario: mainScenarioText,
+      first_mes: greetings[0] ?? '',
+      tags: tags.length ? [...new Set(tags)] : ['eden'],
+      creator: String(work.creator_name || work.creator?.nickname || '').trim(),
+      creator_notes: `${creatorComment || '从 Eden Chat 公开作品接口导入。'}${jsxNotes}`.trim(),
+    },
+    alternateGreetings: greetings.slice(1),
+    lorebookEntries: lores,
+    world: null,
+    transcript: [],
+    stateTrajectory: [],
+    stateVars: [],
+    needsLlm: !descText && !mainScenarioText,
+    warnings,
+  };
+}
+
 function parseEdenChat(obj, { name = '' } = {}) {
   const arr = Array.isArray(obj) ? obj : (Array.isArray(obj?.messages) ? obj.messages : []);
-  const work = isPlainObject(obj?.work) ? obj.work : (isPlainObject(obj?.character) ? obj.character : {});
   const conv = isPlainObject(obj?.conversation) ? obj.conversation : {};
+  const work = isPlainObject(obj?.work)
+    ? obj.work
+    : (isPlainObject(conv.works) ? conv.works : (isPlainObject(obj?.character) ? obj.character : {}));
   const noteGroups = Array.isArray(obj?.userNoteGroups) ? obj.userNoteGroups
     : (Array.isArray(obj?.notes) ? [{ notes: obj.notes }] : []);
 
@@ -223,6 +701,9 @@ function parseEdenChat(obj, { name = '' } = {}) {
       });
     }
   }
+  if (String(conv.user_note ?? '').trim()) {
+    lores.push({ name: '会话用户笔记', keys: [], constant: true, content: String(conv.user_note).trim() });
+  }
 
   const transcript = arr.map((m) => {
     const isUser = m?.role === 'user' || m?.sender === 'user' || m?.isUser === true;
@@ -234,13 +715,17 @@ function parseEdenChat(obj, { name = '' } = {}) {
   }).filter((t) => t.text);
 
   const firstMes = String(work.firstMessage ?? work.first_mes ?? work.prologue ?? transcript.find((t) => t.role === 'assistant')?.text ?? '').trim();
-  const desc = String(work.description ?? work.summary ?? conv.description ?? '').trim();
+  const desc = htmlToText(work.description ?? work.summary ?? conv.description ?? '');
+  const ltm = String(conv.long_term_memory ?? '').trim();
   const { trajectory, stateVars } = collectStateTrajectory(transcript);
 
   return {
     sourceFormat: 'eden-chat',
     nameHint: charName,
-    sections: desc ? { basic: { identity: desc.slice(0, 120) } } : {},
+    sections: {
+      ...(desc ? { basic: { identity: desc.slice(0, 120) } } : {}),
+      ...(ltm ? { backstory: { text: `长期记忆摘要：\n${ltm}` } } : {}),
+    },
     fields: {
       name: charName,
       description: desc,
@@ -257,6 +742,50 @@ function parseEdenChat(obj, { name = '' } = {}) {
     stateVars,
     needsLlm: transcript.length > 0 && !desc,
     warnings: [],
+  };
+}
+
+function parseDzmmChat(raw, { name = '' } = {}) {
+  const payload = unwrapDzmmPayload(raw);
+  const chunks = Array.isArray(payload?.chunks) ? payload.chunks
+    : (Array.isArray(payload?.messages) ? payload.messages : []);
+  const transcript = [];
+  for (const ch of chunks) {
+    if (!ch) continue;
+    if (Array.isArray(ch.messages)) {
+      for (const m of ch.messages) {
+        const isUser = m?.role === 'user' || m?.sender === 'user' || m?.isUser === true;
+        const text = String(m?.content ?? m?.text ?? m?.body ?? '').trim();
+        if (text) transcript.push({ role: isUser ? 'user' : 'assistant', speaker: isUser ? '你' : (name || '角色'), text });
+      }
+    } else {
+      const isUser = ch?.role === 'user' || ch?.sender === 'user' || ch?.isUser === true;
+      const text = String(ch?.content ?? ch?.text ?? ch?.body ?? '').trim();
+      if (text) transcript.push({ role: isUser ? 'user' : 'assistant', speaker: isUser ? '你' : (ch?.characterName || name || '角色'), text });
+    }
+  }
+  const charName = String(name || payload?.characterName || payload?.cardName || payload?.title || '未命名角色').trim();
+  const { trajectory, stateVars } = collectStateTrajectory(transcript);
+  return {
+    sourceFormat: 'dzmm-chat',
+    nameHint: charName,
+    sections: {},
+    fields: {
+      name: charName,
+      description: '',
+      scenario: '',
+      first_mes: transcript.find((t) => t.role === 'assistant')?.text ?? '',
+      tags: ['dzmm-derive'],
+      creator_notes: `从 DZMM chat.getMessages 记录（${transcript.length} 轮）归纳导入。`,
+    },
+    alternateGreetings: [],
+    lorebookEntries: [],
+    world: null,
+    transcript,
+    stateTrajectory: trajectory,
+    stateVars,
+    needsLlm: transcript.length > 0,
+    warnings: transcript.length ? [] : ['DZMM 导出里没有可读对话轮次'],
   };
 }
 
@@ -359,15 +888,15 @@ function parseDzmmDoc(text, { name = '' } = {}) {
 
   const lores = [];
   for (let i = 1; i < chunks.length; i++) {
-    const body = chunks[i]?.trim();
-    if (!body) continue;
-    const npc = parseDzmmBlock(body);
+    const npcBody = chunks[i]?.trim();
+    if (!npcBody) continue;
+    const npc = parseDzmmBlock(npcBody);
     const npcName = npc['姓名'] || `附属人物${i}`;
     lores.push({
       name: `附属人物：${npcName}`,
       keys: [npcName],
       constant: false,
-      content: body,
+      content: npcBody,
     });
   }
 
@@ -452,13 +981,25 @@ function parseRawText(text, { name = '' } = {}) {
 /** 统一解析入口：自动识别或按指定格式解析成中间材料包。 */
 export function parseChatSource(input, { format = 'auto', filename = '', name = '' } = {}) {
   const fmt = format && format !== 'auto' ? format : detectSourceFormat(input, filename);
+  if (fmt === 'caveduck-public') {
+    const obj = typeof input === 'string' ? JSON.parse(input.replace(/^\uFEFF/, '')) : input;
+    return parseCaveduckPublic(obj, { name });
+  }
   if (fmt === 'caveduck-debug') {
     const obj = typeof input === 'string' ? JSON.parse(input.replace(/^\uFEFF/, '')) : input;
     return parseCaveduckDebug(obj, { name });
   }
+  if (fmt === 'eden-work') {
+    const obj = typeof input === 'string' ? JSON.parse(input.replace(/^\uFEFF/, '')) : input;
+    return parseEdenWork(obj, { name });
+  }
   if (fmt === 'eden-chat') {
     const obj = typeof input === 'string' ? JSON.parse(input.replace(/^\uFEFF/, '')) : input;
     return parseEdenChat(obj, { name });
+  }
+  if (fmt === 'dzmm-chat') {
+    const obj = typeof input === 'string' ? JSON.parse(input.replace(/^\uFEFF/, '')) : input;
+    return parseDzmmChat(obj, { name });
   }
   if (fmt === 'sillytavern-jsonl') {
     const lines = Array.isArray(input) ? input : (parseJsonLines(String(input ?? '').replace(/^\uFEFF/, '')) ?? []);
@@ -552,7 +1093,7 @@ export function assembleDerivedCard(parsed, llmResponseText = null, { name = '',
   let card = blankCard(charName);
   const llmFields = isPlainObject(llmObj?.fields) ? llmObj.fields : (llmObj ?? {});
 
-  for (const fk of ['description', 'personality', 'scenario', 'first_mes', 'mes_example', 'creator_notes']) {
+  for (const fk of ['description', 'personality', 'scenario', 'first_mes', 'mes_example', 'creator', 'creator_notes']) {
     const picked = (typeof llmFields[fk] === 'string' && llmFields[fk].trim())
       ? llmFields[fk].trim()
       : String(parsed.fields?.[fk] ?? '').trim();
@@ -565,6 +1106,14 @@ export function assembleDerivedCard(parsed, llmResponseText = null, { name = '',
   ].map((s) => String(s).trim()).filter(Boolean);
   card.data.tags = [...new Set(tags)];
   card.data.alternate_greetings = [...new Set((parsed.alternateGreetings ?? []).filter(Boolean))];
+
+  // 保留来源平台扩展元信息（如 Caveduck / Eden workId / jsxComponents）
+  if (isPlainObject(parsed.extensions)) {
+    card.data.extensions = {
+      ...(card.data.extensions ?? {}),
+      ...structuredClone(parsed.extensions),
+    };
+  }
 
   // 合并 12 段：LLM 补充骨架，确定性抓包到的权威字段优先不丢失
   const mergedSections = {};
@@ -589,8 +1138,16 @@ export function assembleDerivedCard(parsed, llmResponseText = null, { name = '',
   ];
   if (combinedLores.length) card = writeCharacterBook(card, combinedLores);
 
-  // 若对话记录带出状态轨迹，顺手挂上兼容的状态栏模板
-  if (parsed.stateVars?.length) {
+  // 优先挂接原站抓到的真实状态栏规格；没有的话若观察到状态轨迹再挂通用模板
+  if (parsed.widget?.template) {
+    card = writeWidget(card, {
+      template: parsed.widget.template,
+      stateVars: parsed.widget.stateVars,
+      labels: parsed.widget.labels,
+      varDoc: parsed.widget.varDoc,
+      enabled: parsed.widget.enabled !== false,
+    });
+  } else if (parsed.stateVars?.length) {
     card = writeWidget(card, {
       template: DEFAULT_WIDGET_TEMPLATE,
       stateVars: parsed.stateVars,
@@ -609,6 +1166,9 @@ export function assembleDerivedCard(parsed, llmResponseText = null, { name = '',
     stateTrajectory: parsed.stateTrajectory ?? [],
     stateVars: parsed.stateVars ?? [],
     transcriptCount: parsed.transcript?.length ?? 0,
+    avatarUrl: parsed.avatarUrl ?? '',
+    recommendedPersonas: parsed.recommendedPersonas ?? [],
+    jsxComponents: parsed.jsxComponents ?? [],
     usedLlm: usedLlm && !!llmObj,
     warnings: [...(parsed.warnings ?? []), ...(usedLlm && !llmObj ? ['LLM 返回不是合法 JSON，已回退到结构化直抽结果'] : [])],
   };

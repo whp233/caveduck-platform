@@ -129,6 +129,7 @@ const views = {
   card: $('#view-card'),
   chat: $('#view-chat'),
   editor: $('#view-editor'),
+  pull: $('#view-pull'),
 };
 
 function showView(name, title) {
@@ -404,9 +405,22 @@ function renderCard(d, sessions, editorPayload) {
     }),
   );
 
-  // 校验提示
+  // 来源溯源 + 校验提示
   const notices = $('#card-notices');
   notices.replaceChildren();
+  const cdUuid = d.card?.data?.extensions?.caveduck?.uuid;
+  const edWorkId = d.card?.data?.extensions?.eden?.workId;
+  if (cdUuid || edWorkId) {
+    const srcLabel = cdUuid ? `来自 Caveduck（${cdUuid}）` : `来自 EdenChat（${edWorkId}）`;
+    const targetParam = cdUuid ? `caveduck:${cdUuid}` : `eden:${edWorkId}`;
+    notices.append(el('div', { class: 'notice warn row', style: 'justify-content:space-between' },
+      el('span', { text: `${srcLabel}${d.card?.data?.extensions?.caveduck?.world_scenario_uuid ? ' · 含独立世界场景，可用个人 debug 会话补全' : ''}` }),
+      el('a', {
+        class: 'btn tiny',
+        href: `#/pull?target=${encodeURIComponent(targetParam)}`,
+        text: '去拉卡台重拉 / 补全',
+      })));
+  }
   if (d.check?.errors?.length) {
     notices.append(el('div', { class: 'notice', text: `校验错误：\n${d.check.errors.join('\n')}` }));
   }
@@ -761,13 +775,18 @@ async function branchReply(messageId) {
   if (state.streaming || !state.chatId) return;
   const target = $(`.msg.assistant[data-id="${messageId}"]`, messagesEl) ?? $$('.msg.assistant', messagesEl).at(-1);
   const targetBubble = target?.querySelector('.bubble');
+  target?.querySelector('.thinking')?.remove();
   setStreaming(true);
   let failed = null;
   let text = '';
   try {
     await streamRequest(`/api/chats/${encodeURIComponent(state.chatId)}/messages/${messageId}/variant`, {}, (type, ev) => {
       if (type === 'prompt') renderPromptReport(ev.report);
-      else if (type === 'delta') {
+      else if (type === 'reasoning') {
+        if (target && targetBubble) appendReasoning({ node: target, bubble: targetBubble }, ev.text);
+        target?.classList.add('streaming');
+        scrollToBottom();
+      } else if (type === 'delta') {
         text += ev.text;
         if (targetBubble) targetBubble.textContent = text;
         target?.classList.add('streaming');
@@ -880,6 +899,17 @@ async function refreshChat() {
 async function send() {
   const content = inputEl.value.trim();
   if (!content || state.streaming || !state.chatId) return;
+  if (content === '/inspect') { inputEl.value = ''; syncSendState(); return openPromptInspector(); }
+  if (content === '/memory') { inputEl.value = ''; syncSendState(); return openMemory(); }
+  if (content === '/prefs') { inputEl.value = ''; syncSendState(); return openPrefsDialog(); }
+  if (content === '/continue') { inputEl.value = ''; syncSendState(); return continueReply(); }
+  if (content === '/widget') {
+    inputEl.value = '';
+    syncSendState();
+    const wp = $('#widget-panel');
+    if (wp && !wp.hidden) wp.open = !wp.open;
+    return;
+  }
   inputEl.value = '';
   syncSendState();
   setStreaming(true);
@@ -980,7 +1010,7 @@ async function openPromptInspector() {
       ? `命中世界书 ${j.lorebookHits.length} 条：${j.lorebookHits.map((h) => `${h.name}(${(h.matchedKeys ?? []).join(',')})`).join('；')}`
       : '命中世界书：0 条';
     const knobText = j.knobs
-      ? `偏好旋钮：正反馈=${j.knobs.positiveBiasLevel} · 防代演=${j.knobs.userImpersonationLevel} · 接力=${j.knobs.contextRelayMode}`
+      ? `偏好旋钮：正反馈=${j.knobs.positiveBiasLevel} · 防代演=${j.knobs.userImpersonationLevel} · 接力=${j.knobs.contextRelayMode} · 世界书位置=${j.report?.lorebookPosition ?? 'before_char'}`
       : '';
     const lines = [
       `模型：${j.model}（${j.provider}）· 估算 ${j.report.used}/${j.report.budget} tok`,
@@ -988,7 +1018,7 @@ async function openPromptInspector() {
       loreText,
       '',
       '── 分段 ──',
-      ...(j.segments ?? []).map((s) => `${s.kept ? '✔' : '✘'} ${s.key}  ${s.tokens} tok\n${s.text ? s.text : '（空）'}\n`),
+      ...(j.segments ?? []).map((s) => `${s.kept ? '✔' : '✘'} ${s.key}  ${s.tokens} tok（${s.chars} 字）\n${s.text ? s.text : '（空）'}\n`),
       '── 最终 messages ──',
       ...j.messages.map((m, i) => `[${i}] ${m.role}（${m.content.length} 字）\n${m.content}`),
     ].filter((x) => x !== '');
@@ -1334,7 +1364,13 @@ function renderFieldsPane(pane) {
     el('div', { class: 'grid2' },
       el('label', { class: 'field' }, el('span', { text: '角色名称（name）' }), nameInput),
       el('label', { class: 'field' }, el('span', { text: '关联共享世界观' }),
-        el('div', { class: 'field-row' }, worldSel, newWorldBtn))),
+        el('div', { class: 'field-row' }, worldSel, newWorldBtn,
+          el('button', {
+            type: 'button',
+            class: 'btn small ghost',
+            text: '管理世界书',
+            onclick: () => openWorldDialog(editor.draft.worldId),
+          })))),
     el('p', { class: 'hint', text: '下面是 chara_card_v3 的主字段，SillyTavern 直接读它们；12 段和世界书在左侧栏切页编辑。' }),
     ...Object.entries(labels).map(([k, label]) => textField(
       label, editor.draft.fields[k], k === 'mes_example' ? 6 : 4,
@@ -1678,11 +1714,38 @@ async function openSettings() {
     f.elements.model.value = s.model ?? '';
     f.elements.headers.value = formatHeaders(s.headers);
     f.elements.temperature.value = s.temperature ?? 1;
-    f.elements.maxTokens.value = s.maxTokens ?? 900;
+    f.elements.maxTokens.value = s.maxTokens ?? 4096;
+    $$('.maxtokens-chip').forEach((b) => {
+      b.onclick = () => {
+        f.elements.maxTokens.value = b.dataset.val ?? '4096';
+        syncOutputs();
+        markSource('maxTokens', 'draft');
+      };
+    });
     f.elements.budget.value = s.budget ?? 12000;
     f.elements.historyLimit.value = s.historyLimit ?? 24;
     f.elements.apiKey.value = '';
     f.elements.apiKey.placeholder = s.hasKey ? `${s.apiKey}（已保存，留空不改）` : 'sk-…';
+
+    // M11：向量记忆 / 决策模型
+    f.elements.embedding.checked = !!s.embedding;
+    f.elements.embeddingModel.value = s.embeddingModel ?? '';
+    f.elements.embeddingBaseUrl.value = s.embeddingBaseUrl ?? '';
+    f.elements.embeddingApiKey.value = '';
+    f.elements.embeddingApiKey.placeholder = s.hasEmbeddingKey ? `${s.embeddingApiKey}（已保存，留空不改）` : '留空复用主 key';
+    f.elements.embeddingBatch.value = s.embeddingBatch ?? 16;
+    f.elements.decision.checked = !!s.decision;
+    f.elements.decisionModel.value = s.decisionModel ?? '';
+    f.elements.decisionBaseUrl.value = s.decisionBaseUrl ?? '';
+    f.elements.decisionMode.value = s.decisionMode ?? 'systemone';
+    f.elements.decisionApiKey.value = '';
+    f.elements.decisionApiKey.placeholder = s.hasDecisionKey ? `${s.decisionApiKey}（已保存，留空不改）` : '留空复用主 key';
+    $('#embedding-hint').textContent = '';
+    $('#embedding-hint').classList.remove('err');
+    $('#decision-hint').textContent = '';
+    $('#decision-hint').classList.remove('err');
+    f.elements.regexRules.value = (s.regexRules ?? [])
+      .map((r) => `${r.find} => ${r.replace}`).join('\n');
 
     for (const [field, source] of Object.entries(s.sources ?? {})) markSource(field, source);
 
@@ -1694,6 +1757,8 @@ async function openSettings() {
 
     renderGatewayChips();
     renderHeaderPresets();
+    const matchedGw = gatewayCatalog.find((g) => g.baseUrl && g.baseUrl === (s.baseUrl ?? ''));
+    renderModelQuickChips(matchedGw?.recommendedModels ?? []);
     syncOutputs();
     $('#model-hint').textContent = '模型名手打容易错，点「拉取列表」从网关取。';
     $('#model-hint').classList.remove('err');
@@ -1704,6 +1769,23 @@ async function openSettings() {
   } catch (err) { say(err.message, true); }
 }
 
+function renderModelQuickChips(models = []) {
+  const box = $('#model-quick-chips');
+  if (!box) return;
+  const list = Array.isArray(models) ? models.filter(Boolean) : [];
+  box.hidden = list.length === 0;
+  box.replaceChildren(...list.map((id) => el('button', {
+    class: 'chip',
+    type: 'button',
+    text: id,
+    onclick: () => {
+      const f = $('#settings-form');
+      f.elements.model.value = id;
+      markSource('model', 'draft');
+    },
+  })));
+}
+
 /** 一键网关：把协议、地址、模型、请求头一起填好。 */
 function applyGateway(g) {
   const f = $('#settings-form');
@@ -1712,6 +1794,7 @@ function applyGateway(g) {
   f.elements.model.value = g.model || '';
   f.elements.headers.value = formatHeaders(g.headers);
   for (const field of ['provider', 'baseUrl', 'model', 'headers']) markSource(field, 'draft');
+  renderModelQuickChips(g.recommendedModels ?? []);
   $('#model-hint').textContent = g.note || '';
   $('#model-hint').classList.remove('err');
 }
@@ -1772,6 +1855,158 @@ async function fetchModels() {
   }
 }
 
+/** 拉 embedding 类型模型，并顺手把网关给的 api.embeddings.base_url 填进地址栏。 */
+async function fetchEmbeddingModels() {
+  const f = $('#settings-form');
+  const btn = $('#embedding-models-btn');
+  const hint = $('#embedding-hint');
+  const draftBase = f.elements.embeddingBaseUrl.value.trim() || f.elements.baseUrl.value.trim();
+  hint.classList.remove('err');
+  hint.textContent = '拉取中…';
+  btn.disabled = true;
+  btn.textContent = '拉取中…';
+  try {
+    const body = {
+      provider: f.elements.provider.value,
+      baseUrl: draftBase,
+      types: ['embedding'],
+      target: 'embedding',
+    };
+    const key = f.elements.embeddingApiKey.value.trim() || f.elements.apiKey.value.trim();
+    if (key) body.apiKey = key;
+    try { body.headers = parseHeaderText(f.elements.headers.value); } catch { /* 让服务端报错 */ }
+    const out = await api('/api/models', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const items = out.items ?? [];
+    $('#embedding-model-options').replaceChildren(...items.map((m) => el('option', { value: m.id, label: m.label })));
+    if (!f.elements.embeddingModel.value.trim() && items.length) f.elements.embeddingModel.value = items[0].id;
+    const withApi = items.find((m) => m.apiBase);
+    if (withApi && !f.elements.embeddingBaseUrl.value.trim()) {
+      f.elements.embeddingBaseUrl.value = withApi.apiBase.replace(/\/embeddings$/i, '');
+    }
+    hint.textContent = items.length
+      ? `拿到 ${items.length} 个向量模型：${items.slice(0, 3).map((m) => m.id).join('、')}${items.length > 3 ? ' …' : ''}`
+      : '网关没报 embedding 类型；这家可能不支持向量模型，或需要在地址栏直接填 embedding 端点。';
+  } catch (err) {
+    hint.textContent = err.message;
+    hint.classList.add('err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '拉取列表';
+  }
+}
+
+/** 拉 decision 类型模型（这类模型的 output 是 decision，只能走 systemone）。 */
+async function fetchDecisionModels() {
+  const f = $('#settings-form');
+  const btn = $('#decision-models-btn');
+  const hint = $('#decision-hint');
+  hint.classList.remove('err');
+  hint.textContent = '拉取中…';
+  btn.disabled = true;
+  btn.textContent = '拉取中…';
+  try {
+    const body = {
+      provider: f.elements.provider.value,
+      baseUrl: f.elements.baseUrl.value.trim(),
+      types: ['decision'],
+    };
+    const key = f.elements.decisionApiKey.value.trim() || f.elements.apiKey.value.trim();
+    if (key) body.apiKey = key;
+    try { body.headers = parseHeaderText(f.elements.headers.value); } catch { /* 让服务端报错 */ }
+    const out = await api('/api/models', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const items = out.items ?? [];
+    $('#decision-model-options').replaceChildren(...items.map((m) => el('option', { value: m.id, label: m.label })));
+    if (!f.elements.decisionModel.value.trim() && items.length) f.elements.decisionModel.value = items[0].id;
+    const withApi = items.find((m) => m.apiBase);
+    if (withApi && !f.elements.decisionBaseUrl.value.trim()) {
+      f.elements.decisionBaseUrl.value = withApi.apiBase;
+    }
+    hint.textContent = items.length
+      ? `拿到 ${items.length} 个决策模型：${items.slice(0, 3).map((m) => m.id).join('、')}`
+      : '网关没报 decision 类型；可以改用「聊天模型判 JSON」模式。';
+  } catch (err) {
+    hint.textContent = err.message;
+    hint.classList.add('err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '拉取列表';
+  }
+}
+
+async function testEmbedding() {
+  const f = $('#settings-form');
+  const hint = $('#embedding-hint');
+  const btn = $('#embedding-test-btn');
+  hint.classList.remove('err');
+  hint.textContent = '请求中…';
+  btn.disabled = true;
+  try {
+    const body = {
+      model: f.elements.embeddingModel.value.trim(),
+      baseUrl: f.elements.embeddingBaseUrl.value.trim() || f.elements.baseUrl.value.trim(),
+    };
+    const key = f.elements.embeddingApiKey.value.trim() || f.elements.apiKey.value.trim();
+    if (key) body.apiKey = key;
+    try { body.headers = parseHeaderText(f.elements.headers.value); } catch { /* 服务端报错 */ }
+    const out = await api('/api/embeddings/test', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    hint.textContent = `通了：${out.model} · ${out.dim} 维 · ${out.ms}ms · 钥匙 vs 门锁 ${out.similarity.keyVsLock}`;
+  } catch (err) {
+    hint.textContent = err.message;
+    hint.classList.add('err');
+  } finally { btn.disabled = false; }
+}
+
+async function testDecision() {
+  const f = $('#settings-form');
+  const hint = $('#decision-hint');
+  const btn = $('#decision-test-btn');
+  hint.classList.remove('err');
+  hint.textContent = '请求中…';
+  btn.disabled = true;
+  try {
+    const body = {
+      model: f.elements.decisionModel.value.trim(),
+      baseUrl: f.elements.decisionBaseUrl.value.trim(),
+      mode: f.elements.decisionMode.value,
+    };
+    const key = f.elements.decisionApiKey.value.trim() || f.elements.apiKey.value.trim();
+    if (key) body.apiKey = key;
+    const out = await api('/api/decision/test', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const a = out.answers ?? {};
+    hint.textContent = `通了：need_memory=${a.need_memory?.probability?.toFixed(2) ?? '?'} · ooc=${a.ooc?.probability?.toFixed(2) ?? '?'} · intent=${a.intent?.value ?? '?'}`;
+  } catch (err) {
+    hint.textContent = err.message;
+    hint.classList.add('err');
+  } finally { btn.disabled = false; }
+}
+
+async function reindexVector() {
+  const hint = $('#embedding-hint');
+  const btn = $('#vector-reindex-btn');
+  if (!state.chatId) { hint.textContent = '先打开一个会话，再重建它的索引。'; return; }
+  hint.classList.remove('err');
+  hint.textContent = '重建中…';
+  btn.disabled = true;
+  try {
+    const out = await api('/api/vector/reindex', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chatId: state.chatId, force: true }),
+    });
+    hint.textContent = `已索引 ${out.indexed} 条消息 / ${out.memIndexed} 条记忆；还差 ${out.remaining} 条。`;
+  } catch (err) {
+    hint.textContent = err.message;
+    hint.classList.add('err');
+  } finally { btn.disabled = false; }
+}
+
 async function saveSettings() {
   const f = $('#settings-form');
   const num = (name) => Number(f.elements[name].value);
@@ -1802,6 +2037,32 @@ async function saveSettings() {
   if (key) patch.apiKey = key;
   else if (settingsMeta.clearingKey) patch.apiKey = '';
 
+  // M11：两个可选子系统
+  patch.embedding = !!f.elements.embedding.checked;
+  patch.embeddingModel = f.elements.embeddingModel.value.trim();
+  patch.embeddingBaseUrl = f.elements.embeddingBaseUrl.value.trim();
+  patch.embeddingBatch = num('embeddingBatch');
+  const embKey = f.elements.embeddingApiKey.value.trim();
+  if (embKey) patch.embeddingApiKey = embKey;
+  patch.decision = !!f.elements.decision.checked;
+  patch.decisionModel = f.elements.decisionModel.value.trim();
+  patch.decisionBaseUrl = f.elements.decisionBaseUrl.value.trim();
+  patch.decisionMode = f.elements.decisionMode.value;
+  const decKey = f.elements.decisionApiKey.value.trim();
+  if (decKey) patch.decisionApiKey = decKey;
+
+  // M13：一行式正则规则 -> 结构化
+  patch.regexRules = f.elements.regexRules.value
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'))
+    .map((line) => {
+      const at = line.indexOf('=>');
+      if (at < 0) return null;
+      return { find: line.slice(0, at).trim(), replace: line.slice(at + 2).trim() };
+    })
+    .filter((r) => r && r.find);
+
   try {
     const saved = await api('/api/settings', {
       method: 'PUT',
@@ -1815,26 +2076,323 @@ async function saveSettings() {
   } catch (err) { say(err.message, true); }
 }
 
-// ---------------------------------------------------------------- 提卡 / 建卡向导 & 会话旋钮
-function switchDeriveTab(tab) {
-  const isDerive = tab === 'derive';
-  $('#tab-derive').setAttribute('aria-pressed', isDerive ? 'true' : 'false');
-  $('#tab-wizard').setAttribute('aria-pressed', isDerive ? 'false' : 'true');
-  $('#pane-derive').hidden = !isDerive;
-  $('#pane-wizard').hidden = isDerive;
+// ---------------------------------------------------------------- 内嵌拉卡工作台（三平台在线直拉 / 云端会话 / 记录提卡 & 向导）
+const pullHubState = {
+  tab: 'pull',
+  auth: null,
+  cloudPage: 1,
+};
+
+function switchHubTab(tab = 'pull') {
+  const active = tab === 'cloud' ? 'cloud' : tab === 'derive' ? 'derive' : 'pull';
+  pullHubState.tab = active;
+  for (const name of ['pull', 'cloud', 'derive']) {
+    const on = name === active;
+    $(`#hub-tab-${name}`)?.setAttribute('aria-pressed', on ? 'true' : 'false');
+    const pane = $(`#hub-pane-${name}`);
+    if (pane) pane.hidden = !on;
+  }
 }
 
-function openDeriveDialog(tab = 'derive') {
-  switchDeriveTab(tab);
-  $('#derive-preview').hidden = true;
-  $('#derive-status').textContent = '';
-  $('#derive-dialog').showModal();
+async function refreshPlatformAuth() {
+  try {
+    const status = await api('/api/platform-auth');
+    pullHubState.auth = status;
+    const names = { caveduck: 'Caveduck', eden: 'Eden', dzmm: 'DZMM' };
+    const summary = $('#pull-auth-summary');
+    if (summary) {
+      summary.replaceChildren(...['caveduck', 'eden', 'dzmm'].map((p) => {
+        const st = status[p] ?? {};
+        const badgeText = st.hasAuth
+          ? `${names[p]} 已绑定(${st.maskedCookie || st.maskedToken})`
+          : `${names[p]} 仅公开模式`;
+        return el('button', {
+          type: 'button',
+          class: `chip`,
+          'aria-pressed': st.hasAuth ? 'true' : 'false',
+          text: badgeText,
+          onclick: () => switchHubTab('cloud'),
+        });
+      }));
+    }
+    for (const p of ['caveduck', 'eden', 'dzmm']) {
+      const st = status[p] ?? {};
+      const badge = $(`#auth-badge-${p}`);
+      const input = $(`#auth-in-${p}`);
+      if (badge) {
+        badge.textContent = st.hasAuth ? `已绑定（${st.maskedCookie || st.maskedToken}）` : '未绑定';
+        badge.className = `pill${st.hasAuth ? ' warn' : ''}`;
+      }
+      if (input && !input.value) {
+        input.placeholder = st.hasAuth ? `${st.maskedCookie || st.maskedToken}（已保存在本机，留空不改）` : input.placeholder;
+      }
+    }
+    updatePullAuthHint();
+  } catch { /* 静默 */ }
 }
 
-async function runDerive({ save = false } = {}) {
+function updatePullAuthHint() {
+  const hint = $('#pull-auth-hint');
+  if (!hint || !pullHubState.auth) return;
+  const plat = $('#pull-platform')?.value ?? 'auto';
+  const target = $('#pull-target')?.value ?? '';
+  let guess = plat.startsWith('caveduck') ? 'caveduck'
+    : plat.startsWith('eden') ? 'eden'
+    : plat.startsWith('dzmm') ? 'dzmm'
+    : /caveduck/i.test(target) ? 'caveduck'
+    : /eden/i.test(target) ? 'eden'
+    : /dzmm|lumivale/i.test(target) ? 'dzmm' : '';
+  if (guess && pullHubState.auth[guess]?.hasAuth) {
+    hint.textContent = `已检测到本机保存的 ${guess.toUpperCase()} 凭据（${pullHubState.auth[guess].maskedCookie || pullHubState.auth[guess].maskedToken}），留空即可自动复用。`;
+  } else {
+    hint.textContent = '公开作品无需填写；个人会话或 DZMM 可在此填入，或切到「我的云端会话与账号绑定」一次保存长期复用。';
+  }
+}
+
+async function savePlatformCredential(platform, { clear = false } = {}) {
+  const input = $(`#auth-in-${platform}`);
+  const raw = clear ? '' : (input?.value ?? '').trim();
+  if (!clear && !raw) { say('先输入对应平台的 Cookie 或 Token', true); return; }
+  const isJwt = raw && !raw.includes('=') && (raw.includes('.') || platform === 'dzmm');
+  try {
+    await api('/api/platform-auth', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(clear
+        ? { platform, clear: true }
+        : { platform, cookie: isJwt ? '' : raw, token: isJwt ? raw : '' }),
+    });
+    if (input) input.value = '';
+    await refreshPlatformAuth();
+    say(clear ? `已清除 ${platform} 本机凭据` : `已保存 ${platform} 凭据至本机`);
+  } catch (err) { say(err.message, true); }
+}
+
+async function refreshCloudSessions(page = 1) {
+  const plat = $('#cloud-platform')?.value || 'caveduck';
+  const list = $('#cloud-session-list');
+  const statusEl = $('#cloud-status');
+  const btn = $('#cloud-refresh-btn');
+  if (!list || !statusEl) return;
+  btn.disabled = true;
+  statusEl.textContent = '正在从平台读取最近会话列表…';
+  try {
+    const out = await api('/api/platform/recent', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ platform: plat, page }),
+    });
+    pullHubState.cloudPage = out.page ?? page;
+    const items = out.items ?? [];
+    $('#cloud-prev-btn').hidden = plat !== 'caveduck' || pullHubState.cloudPage <= 1;
+    $('#cloud-next-btn').hidden = plat !== 'caveduck' || items.length < 10;
+    statusEl.textContent = out.note || `已拉取 ${items.length} 条（第 ${pullHubState.cloudPage} 页）`;
+    if (!items.length) {
+      list.replaceChildren(el('p', { class: 'dim small', text: out.note || '这个账号下暂时没有最近会话记录。' }));
+      return;
+    }
+    list.replaceChildren(...items.map((it) => {
+      const publicTarget = it.platform === 'caveduck'
+        ? (it.characterId ? `caveduck:${it.characterId}` : '')
+        : (it.workId ? `eden:${it.workId}` : '');
+      const privateTarget = it.platform === 'caveduck'
+        ? (it.sessionId ? `caveduck-session:${it.sessionId}` : '')
+        : (it.sessionId ? `eden-conv:${it.sessionId}` : '');
+      const quickPull = async (tgt, createChat = false) => {
+        if (!tgt) return;
+        $('#pull-target').value = tgt;
+        $('#pull-platform').value = 'auto';
+        if (createChat) return runPull({ save: true, createChat: true });
+        switchHubTab('pull');
+        return runPull({ save: false });
+      };
+      return el('div', { class: 'cloud-item' },
+        el('div', { class: 'cloud-item-meta' },
+          el('div', { class: 'row' },
+            el('strong', { class: 'small', text: it.title || '未命名' }),
+            it.hasWidget ? el('span', { class: 'pill warn', text: '带状态栏' }) : null),
+          it.preview ? el('span', { class: 'dim tiny', text: it.preview }) : null),
+        el('div', { class: 'row' },
+          publicTarget ? el('button', {
+            type: 'button', class: 'btn tiny', text: it.platform === 'caveduck' ? '预览公开卡' : '预览作品',
+            onclick: () => quickPull(publicTarget, false),
+          }) : null,
+          privateTarget ? el('button', {
+            type: 'button', class: 'btn tiny', text: it.platform === 'caveduck' ? '提取 debug 设定' : '提取完整会话',
+            onclick: () => quickPull(privateTarget, false),
+          }) : null,
+          (privateTarget || publicTarget) ? el('button', {
+            type: 'button', class: 'btn tiny primary', text: '一键入库开聊',
+            onclick: () => quickPull(privateTarget || publicTarget, true),
+          }) : null));
+    }));
+  } catch (err) {
+    statusEl.textContent = err.message;
+    say(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderRichPullPreview(out) {
+  const box = $('#pull-rich-preview');
+  const meta = $('#pull-preview-meta');
+  if (!box) return;
+  const cardData = out.card?.data ?? {};
+  const filled = (out.stats ?? []).filter((s) => s.filled).length;
+  if (meta) meta.textContent = `${out.platform} · ${out.sourceFormat}${out.authSource === 'saved' ? ' · 复用本机凭据' : ''}`;
+
+  const cover = out.avatarUrl
+    ? el('img', { class: 'rich-cover', src: out.avatarUrl, alt: '', referrerpolicy: 'no-referrer' })
+    : el('div', { class: 'rich-cover', style: 'display:grid;place-items:center;font-size:24px;font-weight:700', text: (cardData.name || '?').slice(0, 1) });
+
+  const statsChips = el('div', { class: 'chips wrap' },
+    el('span', { class: 'pill warn', text: out.platform }),
+    el('span', { class: 'pill', text: `12段 ${filled}/12` }),
+    el('span', { class: 'pill', text: `世界书 ${out.loreCount} 条` }),
+    el('span', { class: 'pill', text: `开场白 ${1 + (out.greetingCount ?? 0)} 个` }),
+    out.jsxComponents?.length ? el('span', { class: 'pill warn', text: `JSX 组件 ${out.jsxComponents.length} 个` }) : null,
+    out.recommendedPersonas?.length ? el('span', { class: 'pill', text: `推荐人设 ${out.recommendedPersonas.length}` }) : null,
+  );
+
+  const nodes = [
+    el('div', { class: 'rich-head' },
+      cover,
+      el('div', { class: 'derive-pane' },
+        el('h3', { text: cardData.name || '未命名角色' }),
+        statsChips,
+        cardData.tags?.length ? el('div', { class: 'chips wrap' }, ...cardData.tags.slice(0, 8).map((t) => el('span', { class: 'chip', text: t }))) : null)),
+  ];
+
+  if (out.warnings?.length) {
+    nodes.push(el('div', { class: 'notice warn', style: 'margin:0', text: out.warnings.join('\n') }));
+  }
+  if (cardData.description) {
+    nodes.push(el('div', {}, el('strong', { class: 'tiny dim', text: '核心设定预览' }), el('div', { class: 'rich-box', text: cardData.description.slice(0, 800) })));
+  }
+  if (cardData.first_mes) {
+    nodes.push(el('div', {}, el('strong', { class: 'tiny dim', text: `主开场白${out.greetingCount ? `（另含 ${out.greetingCount} 条备选）` : ''}` }), el('div', { class: 'rich-box', text: cardData.first_mes.slice(0, 600) })));
+  }
+  if (out.jsxComponents?.length) {
+    nodes.push(el('div', {}, el('strong', { class: 'tiny dim', text: 'Eden JSX 组件签名' }), el('div', { class: 'rich-box mono', text: out.jsxComponents.map((c) => `${c.name} (${c.triggerMode}): ${c.exampleTag}`).join('\n') })));
+  }
+  if (out.recommendedPersonas?.length) {
+    nodes.push(el('div', {}, el('strong', { class: 'tiny dim', text: '推荐玩家人设（入库可自动导入）' }), el('div', { class: 'rich-box', text: out.recommendedPersonas.map((p) => `${p.name}：${p.persona?.description ?? ''}`).join('\n\n') })));
+  }
+  box.replaceChildren(...nodes);
+}
+
+async function openPullHub({ tab = 'pull', target = '', platform = '' } = {}) {
+  switchHubTab(tab);
+  if (target) $('#pull-target').value = target;
+  if (platform) $('#pull-platform').value = platform;
+  showView('pull', '三平台拉卡中心');
+  await refreshPlatformAuth();
+  if (tab === 'cloud' && !$('#cloud-session-list')?.children.length) {
+    const plat = $('#cloud-platform')?.value || 'caveduck';
+    if (pullHubState.auth?.[plat]?.hasAuth) refreshCloudSessions(1).catch(() => {});
+  }
+}
+
+/** 站内搜卡：Caveduck 搜索 / 热门，点结果直接填进拉取框。 */
+async function searchCaveduck({ popular = false } = {}) {
+  const q = $('#cd-search-q').value.trim();
+  const box = $('#cd-search-results');
+  const hint = $('#cd-search-hint');
+  const btn = popular ? $('#cd-popular-btn') : $('#cd-search-btn');
+  hint.classList.remove('err');
+  hint.textContent = popular ? '拉取热门…' : '搜索中…';
+  btn.disabled = true;
+  try {
+    const out = await api(popular ? '/api/platform/browse' : '/api/platform/search', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(popular
+        ? { view: 'popular', page: 1, pageSize: 18 }
+        : { q, page: 1, pageSize: 18 }),
+    });
+    const items = out.items ?? [];
+    box.hidden = items.length === 0;
+    box.replaceChildren(...items.map((it) => el('button', {
+      class: 'chip',
+      type: 'button',
+      text: it.name || it.characterId,
+      title: (it.tags ?? []).join(' / '),
+      onclick: () => {
+        $('#pull-target').value = `caveduck:${it.characterId}`;
+        $('#pull-platform').value = 'caveduck';
+        hint.textContent = `已填入：${it.name}`;
+        runPull({ save: false });
+      },
+    })));
+    hint.textContent = items.length
+      ? `找到 ${out.total ?? items.length} 个，点一个直接预览`
+      : '没有结果。换个关键词，或点「热门」看看。';
+  } catch (err) {
+    hint.textContent = err.message;
+    hint.classList.add('err');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function runPull({ save = false, createChat = false } = {}) {
+  const target = $('#pull-target').value.trim();
+  if (!target) { say('先填入三平台链接或角色/会话 UUID', true); return; }
+  const auth = $('#pull-auth').value.trim();
+  const isJwt = auth && !auth.includes('=') && auth.includes('.');
+  const btn = createChat ? $('#pull-chat-btn') : save ? $('#pull-save-btn') : $('#pull-preview-btn');
+  btn.disabled = true;
+  $('#pull-status').textContent = '拉取与解析中…';
+  try {
+    const out = await api('/api/characters/pull', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        target,
+        platform: $('#pull-platform').value,
+        cookie: isJwt ? '' : auth,
+        token: isJwt ? auth : '',
+        name: $('#pull-name').value.trim(),
+        presetId: $('#pull-preset').value || undefined,
+        useLlm: $('#pull-llm').checked ? 'auto' : 'never',
+        importPersona: $('#pull-persona').checked,
+        prefill: $('#pull-prefill').checked,
+        withLogs: $('#pull-logs')?.checked === true,
+        save: save || createChat,
+        createChat,
+      }),
+    });
+    if ((save || createChat) && out.character) {
+      await loadList();
+      const extra = out.importedPersonas?.length ? `（已导入 ${out.importedPersonas.length} 个推荐人设）` : '';
+      say(`已拉取入库：${out.character.name}${extra}`);
+      if (out.logImport?.error) {
+        setTimeout(() => say(`历史对话没搬成：${out.logImport.error}`, true), 400);
+      } else if (out.logImport?.messages) {
+        setTimeout(() => say(`已搬入 ${out.logImport.turns} 轮对话（${out.logImport.messages} 条消息）`), 400);
+      }
+      if (createChat && out.chat) {
+        location.hash = `#/chat/${encodeURIComponent(out.chat.id)}`;
+      } else {
+        location.hash = `#/edit/${encodeURIComponent(out.character.id)}`;
+      }
+      return;
+    }
+    renderRichPullPreview(out);
+    $('#pull-status').textContent = `预览完成（${out.platform}）`;
+  } catch (err) {
+    $('#pull-status').textContent = '';
+    say(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function runDerive({ save = false, createChat = false } = {}) {
   const text = $('#derive-text').value;
   if (!text.trim()) { say('先粘贴或选一个记录/JSON文件', true); return; }
-  const btn = save ? $('#derive-save-btn') : $('#derive-preview-btn');
+  const btn = createChat ? $('#derive-chat-btn') : save ? $('#derive-save-btn') : $('#derive-preview-btn');
   btn.disabled = true;
   try {
     const out = await api('/api/characters/derive', {
@@ -1846,14 +2404,22 @@ async function runDerive({ save = false } = {}) {
         format: $('#derive-format').value,
         presetId: $('#derive-preset').value || undefined,
         useLlm: $('#derive-llm').checked ? 'auto' : 'never',
-        save,
+        save: save || createChat,
       }),
     });
-    if (save && out.character) {
-      $('#derive-dialog').close();
+    if ((save || createChat) && out.character) {
       await loadList();
       say(`已提卡入库：${out.character.name}`);
-      location.hash = `#/edit/${encodeURIComponent(out.character.id)}`;
+      if (createChat) {
+        const c = await api('/api/chats', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ characterId: out.character.id }),
+        });
+        location.hash = `#/chat/${encodeURIComponent(c.id)}`;
+      } else {
+        location.hash = `#/edit/${encodeURIComponent(out.character.id)}`;
+      }
       return;
     }
     const filled = (out.stats ?? []).filter((s) => s.filled).length;
@@ -1875,12 +2441,12 @@ async function runDerive({ save = false } = {}) {
   }
 }
 
-async function runWizard({ useLlm = false } = {}) {
+async function runWizard({ useLlm = false, createChat = false } = {}) {
   const name = $('#wiz-name').value.trim();
   const concept = $('#wiz-concept').value.trim();
   const presetId = $('#wiz-preset').value;
   if (useLlm && !concept && !name) { say('写一句角色名字或构思', true); return; }
-  const btn = useLlm ? $('#wiz-ai-btn') : $('#wiz-blank-btn');
+  const btn = createChat ? $('#wiz-chat-btn') : useLlm ? $('#wiz-ai-btn') : $('#wiz-blank-btn');
   btn.disabled = true;
   try {
     const out = await api('/api/characters/wizard', {
@@ -1888,11 +2454,21 @@ async function runWizard({ useLlm = false } = {}) {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name, concept, presetId, useLlm, save: true }),
     });
-    $('#derive-dialog').close();
     await loadList();
     say(`已建卡：${out.character?.name ?? '未命名'}`);
     if (out.warnings?.length) setTimeout(() => say(out.warnings[0], true), 500);
-    if (out.character) location.hash = `#/edit/${encodeURIComponent(out.character.id)}`;
+    if (out.character) {
+      if (createChat) {
+        const c = await api('/api/chats', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ characterId: out.character.id }),
+        });
+        location.hash = `#/chat/${encodeURIComponent(c.id)}`;
+      } else {
+        location.hash = `#/edit/${encodeURIComponent(out.character.id)}`;
+      }
+    }
   } catch (err) {
     say(err.message, true);
   } finally {
@@ -1900,12 +2476,270 @@ async function runWizard({ useLlm = false } = {}) {
   }
 }
 
+// ---------- 玩家人设（Persona）管理 ----------
+let editingPersonaId = null;
+
+function resetPersonaForm() {
+  editingPersonaId = null;
+  $('#p-name').value = '';
+  $('#p-appearance').value = '';
+  $('#p-personality').value = '';
+  $('#p-desc').value = '';
+  $('#p-default').checked = false;
+  $('#persona-editing').textContent = '新建人设';
+}
+
+function loadPersonaToForm(p) {
+  editingPersonaId = p.id;
+  $('#p-name').value = p.name ?? '';
+  $('#p-appearance').value = p.persona?.appearance ?? '';
+  $('#p-personality').value = p.persona?.personality ?? '';
+  $('#p-desc').value = p.persona?.description || p.persona?.origin || '';
+  $('#p-default').checked = !!p.is_default;
+  $('#persona-editing').textContent = `正在编辑：${p.name || '未命名'}`;
+}
+
+async function refreshPersonals() {
+  const { items = [] } = await api('/api/personals');
+  const box = $('#persona-list');
+  if (!items.length) {
+    box.replaceChildren(el('div', { class: 'mem-empty', text: '还没有玩家人设。填下面表单新建，或在三平台拉取时勾选导入推荐人设。' }));
+    return items;
+  }
+  box.replaceChildren(...items.map((p) => {
+    const summary = [p.name || '未命名', p.persona?.appearance, p.persona?.personality, p.persona?.description]
+      .filter(Boolean).join(' · ');
+    return el('div', { class: `mem-item${p.is_default ? ' pinned' : ''}` },
+      el('span', { class: 'mem-kind', text: p.is_default ? '默认人设' : '玩家人设' }),
+      el('span', { class: 'mem-text', text: summary, title: summary }),
+      el('button', { class: 'btn tiny', type: 'button', text: '编辑', onclick: () => loadPersonaToForm(p) }),
+      !p.is_default ? el('button', {
+        class: 'btn tiny',
+        type: 'button',
+        text: '设默认',
+        onclick: async () => {
+          try {
+            await api(`/api/personals/${encodeURIComponent(p.id)}`, {
+              method: 'PATCH',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ isDefault: true }),
+            });
+            await refreshPersonals();
+            say(`已将「${p.name}」设为默认人设`);
+          } catch (err) { say(err.message, true); }
+        },
+      }) : null,
+      el('button', {
+        class: 'btn tiny danger-ghost',
+        type: 'button',
+        text: '删除',
+        onclick: async () => {
+          try {
+            await api(`/api/personals/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+            if (editingPersonaId === p.id) resetPersonaForm();
+            await refreshPersonals();
+            say('人设已删除');
+          } catch (err) { say(err.message, true); }
+        },
+      }));
+  }));
+  return items;
+}
+
+async function openPersonaDialog() {
+  try {
+    resetPersonaForm();
+    await refreshPersonals();
+    $('#persona-dialog').showModal();
+  } catch (err) { say(err.message, true); }
+}
+
+async function savePersona() {
+  const name = $('#p-name').value.trim();
+  const payload = {
+    name: name || '玩家',
+    isDefault: $('#p-default').checked,
+    persona: {
+      appearance: $('#p-appearance').value.trim(),
+      personality: $('#p-personality').value.trim(),
+      description: $('#p-desc').value.trim(),
+    },
+  };
+  try {
+    if (editingPersonaId) {
+      await api(`/api/personals/${encodeURIComponent(editingPersonaId)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      say('人设已更新');
+    } else {
+      await api('/api/personals', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      say('已保存新人设');
+    }
+    resetPersonaForm();
+    await refreshPersonals();
+    if (state.chatId) await refreshChat();
+  } catch (err) { say(err.message, true); }
+}
+
+// ---------- 共享世界观与世界书（Worlds）管理 ----------
+const worldModal = { items: [], activeId: null, entries: [] };
+
+function renderWorldEntries() {
+  const box = $('#world-entries');
+  if (!worldModal.entries.length) {
+    box.replaceChildren(el('div', { class: 'mem-empty', text: '还没有世界书词条。点上方「+ 新增词条」写入关键词触发条目或常驻设定。' }));
+    return;
+  }
+  box.replaceChildren(...worldModal.entries.map((entry, idx) => {
+    const nameIn = el('input', { type: 'text', value: entry.name ?? '', placeholder: '词条名称' });
+    nameIn.addEventListener('input', () => { entry.name = nameIn.value; });
+
+    const keysIn = el('input', { type: 'text', value: Array.isArray(entry.keys) ? entry.keys.join(', ') : '', placeholder: '关键词，逗号分隔' });
+    keysIn.addEventListener('input', () => {
+      entry.keys = keysIn.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+    });
+
+    const constCb = el('input', { type: 'checkbox' });
+    constCb.checked = !!entry.constant;
+    constCb.addEventListener('change', () => { entry.constant = constCb.checked; });
+
+    const contentTa = el('textarea', { rows: '2', class: 'mono', placeholder: '命中关键词后注入世界设定…' });
+    contentTa.value = entry.content ?? '';
+    contentTa.addEventListener('input', () => { entry.content = contentTa.value; });
+
+    return el('div', { class: 'entry-card' },
+      el('div', { class: 'entry-head' },
+        el('span', { class: 'small', text: `共享词条 #${idx + 1}` }),
+        el('div', { class: 'row' },
+          el('label', { class: 'field check' }, constCb, el('span', { text: '常驻 (Always)' })),
+          el('button', {
+            type: 'button',
+            class: 'btn tiny danger-ghost',
+            text: '删除',
+            onclick: () => { worldModal.entries.splice(idx, 1); renderWorldEntries(); },
+          }))),
+      el('div', { class: 'grid2' },
+        el('label', { class: 'field' }, el('span', { text: '名称' }), nameIn),
+        el('label', { class: 'field' }, el('span', { text: '触发关键词' }), keysIn)),
+      el('label', { class: 'field' }, el('span', { text: '设定正文' }), contentTa));
+  }));
+}
+
+function selectWorldInModal(id) {
+  const w = worldModal.items.find((x) => x.id === id) ?? null;
+  worldModal.activeId = w?.id ?? null;
+  $('#world-select').value = worldModal.activeId ?? '';
+  $('#world-name').value = w?.name ?? '';
+  $('#world-desc').value = w?.description ?? '';
+  worldModal.entries = Array.isArray(w?.lorebook?.entries)
+    ? w.lorebook.entries.map((e) => ({ ...e, keys: Array.isArray(e.keys) ? [...e.keys] : [] }))
+    : [];
+  $('#world-del').disabled = !worldModal.activeId;
+  renderWorldEntries();
+}
+
+async function refreshWorldsModal(preferredId = null) {
+  const { items = [] } = await api('/api/worlds');
+  worldModal.items = items;
+  const sel = $('#world-select');
+  if (!items.length) {
+    sel.replaceChildren(el('option', { value: '', text: '（暂无共享世界，填写下方新建）' }));
+    selectWorldInModal(null);
+    return;
+  }
+  sel.replaceChildren(...items.map((w) => el('option', {
+    value: w.id,
+    text: `${w.name || '未命名世界'}（${w.lorebook?.entries?.length ?? 0} 条）`,
+  })));
+  const targetId = (preferredId && items.some((x) => x.id === preferredId)) ? preferredId : items[0].id;
+  selectWorldInModal(targetId);
+}
+
+async function openWorldDialog(preferredId = null) {
+  try {
+    await refreshWorldsModal(preferredId);
+    $('#world-dialog').showModal();
+  } catch (err) { say(err.message, true); }
+}
+
+async function saveWorldModal() {
+  const name = $('#world-name').value.trim();
+  if (!name) { say('请先填写世界名称', true); return; }
+  const payload = {
+    name,
+    description: $('#world-desc').value.trim(),
+    lorebook: {
+      entries: worldModal.entries
+        .map((e, idx) => ({ ...e, id: idx + 1, enabled: e.enabled !== false }))
+        .filter((e) => String(e.content ?? '').trim()),
+    },
+  };
+  try {
+    let saved;
+    if (worldModal.activeId) {
+      saved = await api(`/api/worlds/${encodeURIComponent(worldModal.activeId)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      say(`已保存世界观：${saved.name}`);
+    } else {
+      saved = await api('/api/worlds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      say(`已新建世界观：${saved.name}`);
+    }
+    await refreshWorldsModal(saved.id);
+    if (location.hash.startsWith('#/edit/') && editor.id) await openEditor(editor.id);
+    if (state.chatId) await refreshChat();
+  } catch (err) { say(err.message, true); }
+}
+
+async function deleteWorldModal() {
+  if (!worldModal.activeId) return;
+  if (!confirm('确认删除当前共享世界观？已绑定的角色将自动解除关联。')) return;
+  try {
+    await api(`/api/worlds/${encodeURIComponent(worldModal.activeId)}`, { method: 'DELETE' });
+    await refreshWorldsModal(null);
+    if (location.hash.startsWith('#/edit/') && editor.id) await openEditor(editor.id);
+    say('世界观已删除');
+  } catch (err) { say(err.message, true); }
+}
+
 function openPrefsDialog() {
   if (!state.chatId || !state.chat) return;
   const k = state.chat.knobs ?? {};
+  const mIn = $('#pref-model');
+  if (mIn) {
+    mIn.value = state.chat.settings?.model ?? '';
+    $$('.pref-model-chip').forEach((b) => {
+      b.onclick = () => { mIn.value = b.dataset.model ?? ''; };
+    });
+  }
+  const mtIn = $('#pref-max-tokens');
+  if (mtIn) mtIn.value = state.chat.settings?.maxTokens ?? '';
+  const pSel = $('#pref-persona');
+  pSel.replaceChildren(el('option', { value: '', text: '（不注入 / 使用默认）' }));
+  for (const p of state.chat.personals ?? []) {
+    pSel.append(el('option', {
+      value: p.id,
+      text: `${p.name || '未命名人设'}${p.is_default ? '（默认）' : ''}`,
+    }));
+  }
+  pSel.value = state.chat.personalId ?? '';
+
   $('#pref-positive-bias').value = k.positiveBiasLevel ?? 'default';
   $('#pref-impersonation').value = k.userImpersonationLevel ?? 'moderate';
   $('#pref-context-relay').value = k.contextRelayMode ?? 'off';
+  $('#pref-lorebook-pos').value = state.chat.lorebookPosition ?? 'before_char';
   $('#prefs-world').textContent = state.chat.world
     ? `当前关联共享世界观：${state.chat.world.name}（${state.chat.world.loreCount} 条世界书会自动按关键词激活）`
     : '当前角色未绑定共享世界观；仅角色自带 world/character_book 会参与关键词激活。';
@@ -1915,29 +2749,53 @@ function openPrefsDialog() {
 async function savePrefs() {
   if (!state.chatId) return;
   try {
-    const updated = await api(`/api/chats/${encodeURIComponent(state.chatId)}/settings`, {
+    const modelVal = ($('#pref-model')?.value ?? '').trim();
+    const maxTokVal = ($('#pref-max-tokens')?.value ?? '').trim();
+    const updated = await api(`/api/chats/${encodeURIComponent(state.chatId)}`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        positiveBiasLevel: $('#pref-positive-bias').value,
-        userImpersonationLevel: $('#pref-impersonation').value,
-        contextRelayMode: $('#pref-context-relay').value,
+        personalId: $('#pref-persona').value || null,
+        settings: {
+          model: modelVal,
+          maxTokens: maxTokVal,
+          positiveBiasLevel: $('#pref-positive-bias').value,
+          userImpersonationLevel: $('#pref-impersonation').value,
+          contextRelayMode: $('#pref-context-relay').value,
+          lorebookPosition: $('#pref-lorebook-pos').value,
+        },
       }),
     });
     state.chat = updated;
     $('#prefs-dialog').close();
-    say('会话偏好已更新');
+    say('会话偏好与人设已更新');
   } catch (err) { say(err.message, true); }
 }
 
 // ---------------------------------------------------------------- 事件
 $('#import-btn').addEventListener('click', () => fileInput.click());
 $('#empty-import')?.addEventListener('click', () => fileInput.click());
-$('#open-derive')?.addEventListener('click', () => openDeriveDialog('derive'));
-$('#empty-derive')?.addEventListener('click', () => openDeriveDialog('wizard'));
-$('#derive-close')?.addEventListener('click', () => $('#derive-dialog').close());
-$('#tab-derive')?.addEventListener('click', () => switchDeriveTab('derive'));
-$('#tab-wizard')?.addEventListener('click', () => switchDeriveTab('wizard'));
+$('#open-derive')?.addEventListener('click', () => { location.hash = '#/pull'; });
+$('#empty-derive')?.addEventListener('click', () => { location.hash = '#/pull?tab=derive'; });
+$('#hub-tab-pull')?.addEventListener('click', () => switchHubTab('pull'));
+$('#hub-tab-cloud')?.addEventListener('click', () => switchHubTab('cloud'));
+$('#hub-tab-derive')?.addEventListener('click', () => switchHubTab('derive'));
+$('#pull-platform')?.addEventListener('change', updatePullAuthHint);
+$('#pull-target')?.addEventListener('input', updatePullAuthHint);
+$('#pull-preview-btn')?.addEventListener('click', () => runPull({ save: false }));
+$('#pull-save-btn')?.addEventListener('click', () => runPull({ save: true }));
+$('#pull-chat-btn')?.addEventListener('click', () => runPull({ save: true, createChat: true }));
+for (const p of ['caveduck', 'eden', 'dzmm']) {
+  $(`#auth-save-${p}`)?.addEventListener('click', () => savePlatformCredential(p));
+  $(`#auth-clear-${p}`)?.addEventListener('click', () => savePlatformCredential(p, { clear: true }));
+}
+$('#cloud-refresh-btn')?.addEventListener('click', () => refreshCloudSessions(1));
+$('#cloud-platform')?.addEventListener('change', () => {
+  $('#cloud-session-list').replaceChildren();
+  pullHubState.cloudPage = 1;
+});
+$('#cloud-prev-btn')?.addEventListener('click', () => refreshCloudSessions(Math.max(1, pullHubState.cloudPage - 1)));
+$('#cloud-next-btn')?.addEventListener('click', () => refreshCloudSessions(pullHubState.cloudPage + 1));
 $('#derive-pick-file')?.addEventListener('click', () => $('#derive-file').click());
 $('#derive-file')?.addEventListener('change', async (e) => {
   const f = e.target.files?.[0];
@@ -1948,8 +2806,34 @@ $('#derive-file')?.addEventListener('change', async (e) => {
 });
 $('#derive-preview-btn')?.addEventListener('click', () => runDerive({ save: false }));
 $('#derive-save-btn')?.addEventListener('click', () => runDerive({ save: true }));
+$('#derive-chat-btn')?.addEventListener('click', () => runDerive({ save: true, createChat: true }));
 $('#wiz-blank-btn')?.addEventListener('click', () => runWizard({ useLlm: false }));
 $('#wiz-ai-btn')?.addEventListener('click', () => runWizard({ useLlm: true }));
+$('#wiz-chat-btn')?.addEventListener('click', () => runWizard({ useLlm: true, createChat: true }));
+$('#open-personas')?.addEventListener('click', openPersonaDialog);
+$('#persona-close')?.addEventListener('click', () => $('#persona-dialog').close());
+$('#persona-reset')?.addEventListener('click', resetPersonaForm);
+$('#persona-save')?.addEventListener('click', savePersona);
+$('#open-worlds')?.addEventListener('click', () => openWorldDialog());
+$('#world-close')?.addEventListener('click', () => $('#world-dialog').close());
+$('#world-cancel')?.addEventListener('click', () => $('#world-dialog').close());
+$('#world-select')?.addEventListener('change', (e) => selectWorldInModal(e.target.value));
+$('#world-new')?.addEventListener('click', () => {
+  worldModal.activeId = null;
+  $('#world-select').value = '';
+  $('#world-name').value = '';
+  $('#world-desc').value = '';
+  worldModal.entries = [];
+  $('#world-del').disabled = true;
+  renderWorldEntries();
+  $('#world-name').focus();
+});
+$('#world-add-entry')?.addEventListener('click', () => {
+  worldModal.entries.push({ name: '', keys: [], content: '', constant: false, enabled: true });
+  renderWorldEntries();
+});
+$('#world-save')?.addEventListener('click', saveWorldModal);
+$('#world-del')?.addEventListener('click', deleteWorldModal);
 $('#open-prefs')?.addEventListener('click', openPrefsDialog);
 $('#prefs-close')?.addEventListener('click', () => $('#prefs-dialog').close());
 $('#prefs-cancel')?.addEventListener('click', () => $('#prefs-dialog').close());
@@ -1974,6 +2858,21 @@ $('#memory-add').addEventListener('click', addMemoryItem);
 $('#new-chat').addEventListener('click', () => { if (state.chat) startChat(state.chat.characterId); });
 $('#settings-save').addEventListener('click', (e) => { e.preventDefault(); saveSettings(); });
 $('#model-fetch').addEventListener('click', fetchModels);
+$('#embedding-models-btn')?.addEventListener('click', fetchEmbeddingModels);
+$('#decision-models-btn')?.addEventListener('click', fetchDecisionModels);
+$('#embedding-test-btn')?.addEventListener('click', testEmbedding);
+$('#decision-test-btn')?.addEventListener('click', testDecision);
+$('#vector-reindex-btn')?.addEventListener('click', reindexVector);
+$('#cd-search-btn')?.addEventListener('click', () => searchCaveduck());
+$('#cd-popular-btn')?.addEventListener('click', () => searchCaveduck({ popular: true }));
+$('#cd-search-q')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); searchCaveduck(); }
+});
+$('#export-chat')?.addEventListener('click', () => {
+  if (!state.chatId) return;
+  window.location.href = `/api/chats/${encodeURIComponent(state.chatId)}/export`;
+  say('已开始下载 JSONL（SillyTavern 也能读）');
+});
 $('#key-clear').addEventListener('click', () => {
   const f = $('#settings-form');
   f.elements.apiKey.value = '';
@@ -2041,12 +2940,14 @@ async function route() {
   const card = /^#\/c\/(.+)$/.exec(hash);
   const chat = /^#\/chat\/(.+)$/.exec(hash);
   const edit = /^#\/edit\/(.+)$/.exec(hash);
+  const pullMatch = /^#\/pull(?:\?(.*))?$/.exec(hash);
 
   // 先只切外壳（同步，给 View Transition 一个干净的快照），再加载数据
   withViewTransition(() => {
     if (edit) showView('editor', '编辑');
     else if (chat) showView('chat', '对话');
     else if (card) showView('card', '角色');
+    else if (pullMatch) showView('pull', '三平台拉卡中心');
     else showView('home', 'caveduck');
   });
 
@@ -2059,6 +2960,14 @@ async function route() {
   } else if (card) {
     await ensureList();
     await openCard(decodeURIComponent(card[1]));
+  } else if (pullMatch) {
+    await ensureList();
+    const qs = new URLSearchParams(pullMatch[1] ?? '');
+    await openPullHub({
+      tab: qs.get('tab') || 'pull',
+      target: qs.get('target') || '',
+      platform: qs.get('platform') || '',
+    });
   } else {
     await showHome();
   }

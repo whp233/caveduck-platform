@@ -168,7 +168,7 @@ export class MemoryService {
     const settings = this.chatService.runtime(chat);
     let text = '';
     try {
-      const res = await this.chatService.provider.complete({
+      const res = await this.chatService.providerFor(settings).complete({
         baseUrl: settings.baseUrl,
         apiKey: settings.apiKey,
         model: settings.model,

@@ -14,14 +14,38 @@ import { hasAuthHeader } from './providers/auth.js';
 // 表现就是「填了 key 却还在用本地假模型」。改成把 demo 传下去，由设置层当最低优先级。
 const demo = process.argv.includes('--fake');
 
-const port = Number(process.env.PORT || 8787);
+function argPort() {
+  const idx = process.argv.indexOf('--port');
+  if (idx >= 0 && process.argv[idx + 1]) return Number(process.argv[idx + 1]);
+  const eq = process.argv.find((a) => a.startsWith('--port='));
+  return eq ? Number(eq.slice(7)) : null;
+}
+
+const explicitPort = Number(process.env.PORT || argPort() || 0);
+const basePort = explicitPort || 8787;
 const host = process.env.HOST || '127.0.0.1';
 
 const library = openLibrary({
   dataDir: process.env.CAVEDUCK_DATA || undefined,
 });
 
-const { url } = await start({ port, host, library, demo });
+async function startWithFallback() {
+  const maxTry = explicitPort ? 1 : 12;
+  for (let i = 0; i < maxTry; i++) {
+    const port = basePort + i;
+    try {
+      return await start({ port, host, library, demo });
+    } catch (err) {
+      if (err?.code === 'EADDRINUSE' && i + 1 < maxTry) {
+        console.warn(`端口 ${port} 已被占用，自动尝试 ${port + 1}…`);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+const { url } = await startWithFallback();
 
 // 启动时把「到底在跟谁说话」打出来。这几行就是为了不让配置问题再隐身。
 const s = runtimeSettings(loadSettings({ dataDir: library.dataDir, demo }));

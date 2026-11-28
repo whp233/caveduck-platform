@@ -122,6 +122,29 @@ export const MIGRATIONS = [
       CREATE INDEX idx_chat_compacted ON chat(compacted_through_id);
     `,
   },
+  {
+    // M11：向量索引（语义召回）。
+    // 消息与记忆共用一张表，靠 owner_kind 区分；model 参与主键，换模型不丢旧索引。
+    // 不挂外键：消息删除由 store 层显式清理（见 deleteEmbeddingsForChat），
+    // 避免 embedding 表被级联删除拖着一起扫。
+    version: 3,
+    name: 'vector-index',
+    up: `
+      CREATE TABLE embedding (
+        owner_kind  TEXT NOT NULL CHECK (owner_kind IN ('message', 'memory')),
+        owner_id    TEXT NOT NULL,
+        chat_id     TEXT,
+        model       TEXT NOT NULL,
+        dim         INTEGER NOT NULL DEFAULT 0,
+        vec         BLOB NOT NULL,
+        text_hash   TEXT NOT NULL DEFAULT '',
+        created_at  INTEGER NOT NULL,
+        PRIMARY KEY (owner_kind, owner_id, model)
+      );
+      CREATE INDEX idx_embedding_chat  ON embedding(chat_id, owner_kind, model);
+      CREATE INDEX idx_embedding_model ON embedding(model, created_at);
+    `,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

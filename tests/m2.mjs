@@ -417,11 +417,11 @@ await check('默认值可读，文件不存在不报错', () => {
 });
 
 await check('保存后能读回，数值被夹到合法区间', () => {
-  saveSettings({ dataDir }, { model: 'deepseek-reasoner', temperature: 9, maxTokens: 99999 });
+  saveSettings({ dataDir }, { model: 'deepseek-reasoner', temperature: 9, maxTokens: 999999 });
   const s = loadSettings({ dataDir });
   assert.equal(s.model, 'deepseek-reasoner');
   assert.equal(s.temperature, 2);
-  assert.equal(s.maxTokens, 8192);
+  assert.equal(s.maxTokens, 131072);
 });
 
 await check('环境变量补空缺：文件里没存过的项才被覆盖', () => {

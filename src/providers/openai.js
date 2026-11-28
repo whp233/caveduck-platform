@@ -34,7 +34,8 @@ function sseEventsFor(line, state) {
     const out = [];
     const choice = obj.choices?.[0];
     if (choice?.delta?.content) out.push({ type: 'delta', text: choice.delta.content });
-    if (choice?.delta?.reasoning_content) out.push({ type: 'reasoning', text: choice.delta.reasoning_content });
+    const reasoning = choice?.delta?.reasoning_content ?? choice?.delta?.reasoning ?? choice?.delta?.thinking;
+    if (reasoning) out.push({ type: 'reasoning', text: reasoning });
     if (choice?.finish_reason) {
       state.finishReason = choice.finish_reason;
       out.push({ type: 'finish', finishReason: choice.finish_reason });

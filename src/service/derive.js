@@ -31,7 +31,7 @@ export class DeriveService {
     return { provider: getProvider(rt.provider), settings: rt };
   }
 
-  async _complete(messages, { maxTokens = 2400, temperature = 0.4 } = {}) {
+  async _complete(messages, { maxTokens = 4096, temperature = 0.4 } = {}) {
     const rt = this._runtime();
     const { provider, settings } = this._providerFor(rt);
     if (settings.provider !== 'fake' && !canAuthenticate(settings)) {
@@ -99,6 +99,7 @@ export class DeriveService {
 
     let character = null;
     let world = null;
+    let importedPersonas = [];
     if (opts.save) {
       if (opts.createWorld !== false && parsed.world?.description) {
         world = this.library.createWorld({
@@ -111,7 +112,17 @@ export class DeriveService {
         name: cardName(out.card, opts.name || '未命名角色'),
         card: out.card,
         ...(world ? { worldId: world.id } : {}),
+        ...(opts.avatar ? { avatar: opts.avatar } : {}),
       });
+      if (opts.importPersona && Array.isArray(out.recommendedPersonas) && out.recommendedPersonas.length) {
+        for (const rp of out.recommendedPersonas.slice(0, 2)) {
+          importedPersonas.push(this.library.createPersonal({
+            name: rp.name || `${character.name} 玩家`,
+            persona: rp.persona ?? {},
+            isDefault: this.library.listPersonals().length === 0,
+          }));
+        }
+      }
     }
 
     return {
@@ -127,6 +138,7 @@ export class DeriveService {
       },
       world,
       character,
+      importedPersonas,
     };
   }
 

@@ -18,6 +18,7 @@ import * as messages from '../store/messages.js';
 import * as memories from '../store/memories.js';
 import * as search from '../store/search.js';
 import { buildPrompt, DEFAULT_RULES } from '../core/prompt.js';
+import { normalizeRegexRules, applyRegexRules } from '../core/regex.js';
 import { matchLorebook } from '../core/lorebook.js';
 import { buildKnobDirectives, normalizeKnobs, KNOB_CATALOG } from '../core/knobs.js';
 import {
@@ -27,6 +28,9 @@ import {
 import { getProvider } from '../providers/index.js';
 import { loadSettings, runtimeSettings, mergeSettings, normalizeSettingsPatch } from './settings.js';
 import { MemoryService } from './memory.js';
+import { VectorService } from './vector.js';
+import { DecisionService } from './decision.js';
+import { rrfFuse } from '../core/vector.js';
 
 function publicMessage(m) {
   if (!m) return null;
@@ -39,6 +43,22 @@ function publicMessage(m) {
     statePatch: m.state_patch,
     meta: m.meta,
     createdAt: m.created_at,
+  };
+}
+
+/** SSE 里带的召回摘要：前端可不理，提示词检查器与调试用得上。 */
+function retrievalInfo(retrieval) {
+  if (!retrieval) return null;
+  const plan = retrieval.plan ?? null;
+  return {
+    note: retrieval.note ?? '',
+    queries: retrieval.queries ?? [],
+    hits: Array.isArray(retrieval.hits) ? retrieval.hits.length : 0,
+    mode: plan?.mode ?? null,
+    needMemory: plan?.needMemory ?? null,
+    ooc: plan?.ooc ?? null,
+    intent: plan?.intent ?? null,
+    confidence: plan?.confidence ?? null,
   };
 }
 
@@ -72,6 +92,10 @@ export class ChatService {
     this.demo = demo;
     // 记忆压缩器持有本服务（用它的 db / provider / runtime 设置），不反向持有
     this.memory = new MemoryService(this);
+    // M11：向量召回与决策规划。都允许失败，失败时 prepare 退回 FTS。
+    this.vectors = new VectorService(this);
+    this.decisions = new DecisionService(this);
+    this.lastRetrieval = null;
   }
 
   get db() {
@@ -80,6 +104,11 @@ export class ChatService {
 
   get settings() {
     return this._settings ?? loadSettings({ dataDir: this.dataDir, demo: this.demo });
+  }
+
+  providerFor(settings) {
+    if (this._provider) return this._provider;
+    return getProvider(settings?.provider || runtimeSettings(this.settings).provider);
   }
 
   get provider() {
@@ -105,8 +134,9 @@ export class ChatService {
   createChat({ characterId, personalId = null, title = '', settings = {}, greetingIndex = null } = {}) {
     const character = chars.getCharacter(this.db, characterId);
     if (!character) throw Object.assign(new Error('角色不存在'), { status: 404 });
+    const resolvedPersonal = personalId || chars.getDefaultPersonal(this.db)?.id || null;
     const coercedSettings = Object.keys(settings ?? {}).length ? normalizeSettingsPatch(settings) : {};
-    const chat = chats.createChat(this.db, { characterId, personalId, title, settings: coercedSettings });
+    const chat = chats.createChat(this.db, { characterId, personalId: resolvedPersonal, title, settings: coercedSettings });
     if (greetingIndex !== null && greetingIndex !== undefined && greetingIndex !== '') {
       const idx = Math.max(0, Number(greetingIndex) || 0);
       const alts = Array.isArray(character.card?.data?.alternate_greetings) ? character.card.data.alternate_greetings : [];
@@ -145,6 +175,8 @@ export class ChatService {
     const msgs = messages.listMessages(this.db, id, { limit: 200 });
     const spec = widgetSpec(character?.card);
     const world = character?.world_id ? chars.getWorld(this.db, character.world_id) : null;
+    const personal = chat.personal_id ? chars.getPersonal(this.db, chat.personal_id) : chars.getDefaultPersonal(this.db);
+    const personals = chars.listPersonals(this.db);
     const rt = this.runtime(chat);
     return {
       id: chat.id,
@@ -154,6 +186,9 @@ export class ChatService {
       title: chat.title,
       pinned: chat.pinned,
       summary: chat.summary,
+      personalId: personal?.id ?? null,
+      personal: personal ? { id: personal.id, name: personal.name, persona: personal.persona, isDefault: personal.is_default } : null,
+      personals: personals.map((p) => ({ id: p.id, name: p.name, persona: p.persona, isDefault: p.is_default })),
       state: chat.state ?? {},                       // hydrate 后的对象，不是 state_json 字符串
       stateSummary: stateSummary(spec, chat.state ?? {}),
       widget: spec ? {
@@ -175,23 +210,45 @@ export class ChatService {
           ? character.card.data.alternate_greetings : [],
       },
       knobs: normalizeKnobs(rt),
+      lorebookPosition: rt.lorebookPosition ?? 'before_char',
       knobCatalog: KNOB_CATALOG,
       settings: chat.settings ?? {},
       updatedAt: chat.updated_at,
       messages: msgs.map(publicMessage),
       counts: memories.memoryCounts(this.db, id),
       memory: this.memory.status(id),
+      vector: this.vectors.status({ chatId: id, settings: rt }),
+      decision: {
+        enabled: !!rt.decision,
+        mode: rt.decisionMode ?? 'systemone',
+        model: rt.decisionModel ?? '',
+      },
     };
   }
 
-  /** 更新会话级覆盖项（含三旋钮、历史/预算等），只落显式传入且校验通过的键。 */
+  /** 更新会话级覆盖项（含三旋钮、世界书位置、历史/预算、单会话 model/maxTokens 覆写等），只落显式传入且校验通过的键。 */
   updateSettings(id, patch = {}) {
     const chat = chats.getChat(this.db, id);
     if (!chat) return null;
-    const coerced = normalizeSettingsPatch(patch);
+    const clearModel = 'model' in patch && (patch.model === null || String(patch.model).trim() === '');
+    const clearMaxTokens = 'maxTokens' in patch && (patch.maxTokens === null || String(patch.maxTokens).trim() === '');
+    const cleanPatch = { ...patch };
+    if (clearModel) delete cleanPatch.model;
+    if (clearMaxTokens) delete cleanPatch.maxTokens;
+    const coerced = normalizeSettingsPatch(cleanPatch);
     const next = { ...(chat.settings ?? {}), ...coerced };
+    if (clearModel) delete next.model;
+    if (clearMaxTokens) delete next.maxTokens;
     chats.updateChat(this.db, id, { settings: next });
     return this.detail(id);
+  }
+
+  setPersonal(id, personalId = null) {
+    if (!chats.getChat(this.db, id)) return null;
+    if (personalId && !chars.getPersonal(this.db, personalId)) {
+      throw Object.assign(new Error('玩家人设不存在'), { status: 404 });
+    }
+    return chats.updateChat(this.db, id, { personalId: personalId || null });
   }
 
   rename(id, title) {
@@ -220,7 +277,7 @@ export class ChatService {
    */
   prepare(chatId, input, {
     settingsOverride = {}, historyBefore = null, allowEmptyInput = false, skipStateProtocol = false,
-    withText = false, stateOverride = null,
+    withText = false, stateOverride = null, retrievalHits = null, retrievalNote = '',
   } = {}) {
     const chat = chats.getChat(this.db, chatId);
     if (!chat) throw Object.assign(new Error('会话不存在'), { status: 404 });
@@ -240,15 +297,38 @@ export class ChatService {
     const historyIds = new Set(historyRows.map((m) => m.id));
     const history = historyRows.map((m) => ({ role: m.role, content: m.body || m.raw || '' }));
 
-    const hits = settings.retrieval
-      ? search.searchMessages(this.db, input, { chatId, limit: settings.retrievalLimit })
-        .filter((r) => !historyIds.has(r.id))
-      : [];
+    // 召回：外面已经算好（向量 + 决策规划）就直接用；否则退回纯 FTS。
+    // 两条路都要排掉「本来就在历史窗口里」的消息，避免同一段话进两次提示词。
+    const hits = Array.isArray(retrievalHits)
+      ? retrievalHits.filter((r) => !historyIds.has(r.id)).slice(0, settings.retrievalLimit)
+      : (settings.retrieval
+        ? search.searchMessages(this.db, input, { chatId, limit: settings.retrievalLimit })
+          .filter((r) => !historyIds.has(r.id))
+        : []);
 
     const lore = matchLorebook({ card: character.card, world, input, history: historyRows });
     const spec = widgetSpec(character.card);
     const state = stateOverride ?? chat.state ?? {};   // 注意用 hydrate 后的对象，不要拿 state_json 字符串
     const knobDir = buildKnobDirectives(settings, { history: historyRows, state });
+    // 宏上下文：角色卡字段 + 玩家人设 + 当前输入。{{char}} / {{user}} / {{time}} 都从这来。
+    const macroCtx = {
+      char: {
+        name: character.name,
+        description: character.card?.data?.description ?? '',
+        personality: character.card?.data?.personality ?? '',
+        scenario: character.card?.data?.scenario ?? '',
+      },
+      user: { name: personal?.name ?? '你', persona: personal?.persona ?? {} },
+      input,
+      lastMessage: historyRows.length ? (historyRows[historyRows.length - 1].body ?? '') : '',
+    };
+    // 正则规则：卡自带（extensions.regex_scripts）+ 全局设置
+    const cardRules = character.card?.data?.extensions?.regex_scripts
+      ?? character.card?.extensions?.regex_scripts ?? [];
+    const regexRules = normalizeRegexRules([
+      ...(Array.isArray(cardRules) ? cardRules : []),
+      ...(Array.isArray(settings.regexRules) ? settings.regexRules : []),
+    ]);
 
     // 显式配了 stateProtocol 就用配置的，否则按卡的 widget 生成；再叠加接力锚点
     const stateProtocolBase = skipStateProtocol
@@ -271,12 +351,119 @@ export class ChatService {
       stateProtocol,
       input,
       allowEmptyInput,
-    }, { budget: settings.budget, withText });
+    }, {
+      budget: settings.budget,
+      lorebookPosition: settings.lorebookPosition,
+      withText,
+      macros: macroCtx,
+      regexRules,
+    });
 
     return {
       chat, character, personal, world, settings, prompt, retrieval: hits,
       lorebookHits: lore.hits, knobs: knobDir.knobs, spec, state,
+      retrievalNote: retrievalNote || (settings.retrieval ? 'fts' : 'off'),
+      regexRules,
     };
+  }
+
+  /**
+   * 规划本轮的召回：决策模型判「要不要回忆 / 是不是场外」，再跑 FTS + 向量两路，
+   * 用 RRF 融合。全程不抛错 —— 任何一步失败都退回「只用 FTS」。
+   */
+  async planRetrieval(chatId, input, settingsOverride = {}) {
+    const chat = chats.getChat(this.db, chatId);
+    const settings = { ...this.runtime(chat), ...settingsOverride };
+    const text = String(input ?? '').trim();
+    if (!settings.retrieval || !text) {
+      const out = { hits: [], note: settings.retrieval ? 'empty-input' : 'off', plan: null, queries: [] };
+      this.lastRetrieval = out;
+      return out;
+    }
+
+    const plan = await this.decisions.plan({ text, state: chat?.state ?? {}, settings });
+    if (plan.needMemory === false) {
+      const out = { hits: [], note: `decision:skip(${plan.mode})`, plan, queries: [] };
+      this.lastRetrieval = out;
+      return out;
+    }
+
+    const queries = (plan.queries?.length ? plan.queries : [text]).slice(0, 3);
+    const ftsLists = [];
+    for (const q of queries) {
+      try {
+        ftsLists.push(search.searchMessages(this.db, q, { chatId, limit: Math.max(4, settings.retrievalLimit * 3) }));
+      } catch { /* FTS 语法炸了就当这一路没结果 */ }
+    }
+
+    let vectorRows = [];
+    let memoryRows = [];
+    let vectorNote = '';
+    if (settings.embedding) {
+      try {
+        vectorRows = await this.vectors.searchMessages(chatId, [text, ...queries], {
+          limit: Math.max(4, settings.retrievalLimit * 3), settings,
+        });
+      } catch (err) {
+        vectorNote = `vector-error:${err?.message ?? err}`;
+      }
+      try {
+        memoryRows = await this.vectors.searchMemories(chatId, [text, ...queries], { limit: 2, settings });
+      } catch { /* 记忆召回失败不影响消息召回 */ }
+    }
+
+    const fused = rrfFuse([
+      ftsLists.flat().map((r) => r.id),
+      vectorRows.map((r) => r.id),
+    ], { k: 60, weights: [1, vectorRows.length ? 1.2 : 0] });
+
+    const byId = new Map();
+    for (const row of [...ftsLists.flat(), ...vectorRows]) byId.set(row.id, row);
+    const hits = fused
+      .map((f) => byId.get(f.id))
+      .filter(Boolean)
+      .slice(0, settings.retrievalLimit)
+      // 截断：召回块要小才不会被预算整段丢掉（旧剧情不需要整段 800 字）
+      .map((h) => (String(h.body ?? '').length > 300
+        ? { ...h, body: `${String(h.body).slice(0, 300)}…` }
+        : h));
+    // 旧记忆作为额外片段追加，不占消息名额的一半以上
+    for (const mem of memoryRows.slice(0, 2)) {
+      const body = String(mem.body ?? '');
+      hits.push({
+        id: `mem-${mem.id}`,
+        role: 'memory',
+        body: `（旧记忆）${body.length > 220 ? `${body.slice(0, 220)}…` : body}`,
+        score: mem.score,
+        source: 'vector-memory',
+      });
+    }
+
+    const out = {
+      hits,
+      note: [
+        `decision:${plan.mode}`,
+        `queries:${queries.length}`,
+        `fts:${ftsLists.reduce((n, l) => n + l.length, 0)}`,
+        `vec:${vectorRows.length}`,
+        memoryRows.length ? `mem:${memoryRows.length}` : '',
+        vectorNote,
+      ].filter(Boolean).join(' '),
+      plan,
+      queries,
+    };
+    this.lastRetrieval = out;
+    return out;
+  }
+
+  /** 生成结束后补索引：不阻塞 SSE，失败只记在 vector.lastError。 */
+  scheduleVectorIndex(chatId, { limit = 96 } = {}) {
+    try {
+      const chat = chats.getChat(this.db, chatId);
+      const rt = this.runtime(chat);
+      if (!rt.embedding) return;
+      this.vectors.indexChat(chatId, { limit, settings: rt }).catch(() => {});
+    } catch { /* 索引不是主流程 */ }
   }
 
   // -------------------------------------------------------------------------
@@ -286,7 +473,12 @@ export class ChatService {
     const text = String(input ?? '').trim();
     if (!text) throw Object.assign(new Error('消息不能为空'), { status: 400 });
 
-    const { settings, prompt, spec, state: prevState } = this.prepare(chatId, text, { settingsOverride });
+    const retrieval = await this.planRetrieval(chatId, text, settingsOverride);
+    const { settings, prompt, spec, state: prevState } = this.prepare(chatId, text, {
+      settingsOverride,
+      retrievalHits: retrieval.hits,
+      retrievalNote: retrieval.note,
+    });
 
     // 先落用户消息：即使后面挂了，用户这条也在，不会出现「发了但没记录」
     const userMsg = messages.appendMessage(this.db, {
@@ -295,7 +487,7 @@ export class ChatService {
     // 首条话给会话当标题；用户自己改过标题就不再动
     chats.maybeAutoTitle(this.db, chatId, text);
     yield { type: 'user', message: publicMessage(userMsg) };
-    yield { type: 'prompt', report: prompt.report };
+    yield { type: 'prompt', report: prompt.report, retrieval: retrievalInfo(retrieval) };
 
     yield* this._streamAssistant({ chatId, prompt, settings, spec, prevState, signal });
   }
@@ -328,12 +520,15 @@ export class ChatService {
       .reverse().find((m) => m.role === 'user');
     if (!inputMsg) throw Object.assign(new Error('这之前没有用户消息'), { status: 400 });
 
+    const retrieval = await this.planRetrieval(chatId, inputMsg.body);
     const { settings, prompt, spec, state } = this.prepare(chatId, inputMsg.body, {
       historyBefore: inputMsg.id,
+      retrievalHits: retrieval.hits,
+      retrievalNote: retrieval.note,
     });
 
     yield { type: 'rolled-back', removedFrom: target.id };
-    yield { type: 'prompt', report: prompt.report };
+    yield { type: 'prompt', report: prompt.report, retrieval: retrievalInfo(retrieval) };
     yield* this._streamAssistant({ chatId, prompt, settings, spec, prevState: state, signal });
   }
 
@@ -512,9 +707,10 @@ export class ChatService {
     let usage = null;
     let aborted = false;
     let failure = null;
+    const activeProvider = this.providerFor(settings);
 
     try {
-      for await (const ev of this.provider.stream({
+      for await (const ev of activeProvider.stream({
         baseUrl: settings.baseUrl,
         apiKey: settings.apiKey,
         model: settings.model,
@@ -552,13 +748,13 @@ export class ChatService {
 
       if (!stateFound && body) {
         try {
-          const res = await this.provider.complete({
+          const res = await activeProvider.complete({
             baseUrl: settings.baseUrl,
             apiKey: settings.apiKey,
             model: settings.model,
             headers: settings.headers,
             messages: buildExtractMessages(spec, body, prevState),
-            maxTokens: 400,
+            maxTokens: 1600,
           });
           const obj = parseExtractResult(res?.text);
           if (obj) {
@@ -589,9 +785,19 @@ export class ChatService {
       chats.updateChat(this.db, chatId, { state: prevState });
     }
 
+    const estTotal = prompt?.report?.estimatedTokens || 0;
+    const actualPrompt = Number(usage?.prompt_tokens ?? usage?.input_tokens ?? 0);
+    const segmentBreakdown = (actualPrompt > 0 && estTotal > 0 && Array.isArray(prompt?.report?.segments))
+      ? Object.fromEntries(prompt.report.segments.map((s) => [
+        s.key,
+        s.kept ? Math.round((s.tokens / estTotal) * actualPrompt) : 0,
+      ]))
+      : null;
+
     const meta = {
       model: settings.model,
       usage,
+      ...(segmentBreakdown ? { segmentBreakdown } : {}),
       ms: Date.now() - startedAt,
       aborted,
       ...(spec ? { stateFound, stateExtracted } : {}),
@@ -658,6 +864,8 @@ export class ChatService {
     // 记忆压缩在 done 之前「启动」、在响应结束后继续跑：不占这一轮的响应时间，
     // 失败也不影响已生成内容。要等它完成用 chatService.memory.flush()。
     this.memory.maybeCompact(chatId);
+    // 向量索引同样后台补：同一个会话上一轮没建完的，这一轮接着建。
+    this.scheduleVectorIndex(chatId);
 
     yield { type: 'done', aborted, usage };
   }

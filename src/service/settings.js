@@ -16,13 +16,14 @@ import path from 'node:path';
 
 import { PROVIDERS } from '../providers/index.js';
 import { DEFAULT_KNOBS, normalizeKnobs } from '../core/knobs.js';
+import { normalizeRegexRules } from '../core/regex.js';
 
 export const DEFAULT_SETTINGS = {
   provider: 'openai',
   baseUrl: 'https://api.deepseek.com/v1',
   model: 'deepseek-chat',
   temperature: 1.0,
-  maxTokens: 900,
+  maxTokens: 4096,
   budget: 12000,
   tokenFactor: 1,
   apiKey: '',
@@ -39,6 +40,24 @@ export const DEFAULT_SETTINGS = {
   summaryMaxChars: 600,     // 摘要长度上限
   // 会话三旋钮（M8，对齐 Caveduck）
   ...DEFAULT_KNOBS,
+  // 世界书注入位置（M9，对齐 Eden v1-cache-history-window-anchor*-lorebook-tail）
+  lorebookPosition: 'before_char',
+  // 向量记忆（M11）：独立于聊天模型的 embedding 接口
+  embedding: false,
+  embeddingModel: 'qwen3-embedding-8b',
+  embeddingBaseUrl: '',
+  embeddingApiKey: '',
+  embeddingBatch: 16,
+  embeddingTimeoutMs: 20_000,
+  // 决策模型（M11）：System One 协议；mode=chat 时用聊天模型判 JSON
+  decision: false,
+  decisionModel: '',
+  decisionBaseUrl: '',
+  decisionMode: 'systemone',
+  decisionApiKey: '',
+  decisionTimeoutMs: 12_000,
+  // 正则改写（M13）：卡级 extensions.regex_scripts 之外，再加一套全局规则
+  regexRules: [],
 };
 
 const ENV_KEYS = {
@@ -125,7 +144,7 @@ export function normalizeSettingsPatch(patch = {}) {
   if (patch.model !== undefined) out.model = String(patch.model).trim();
   if (patch.apiKey !== undefined) out.apiKey = String(patch.apiKey).trim();
   if (patch.temperature !== undefined) out.temperature = clamp(Number(patch.temperature) || 0, 0, 2);
-  if (patch.maxTokens !== undefined) out.maxTokens = Math.round(clamp(Number(patch.maxTokens) || 0, 64, 8192));
+  if (patch.maxTokens !== undefined) out.maxTokens = Math.round(clamp(Number(patch.maxTokens) || 0, 64, 131072));
   if (patch.budget !== undefined) out.budget = Math.round(clamp(Number(patch.budget) || 0, 1000, 200000));
   if (patch.tokenFactor !== undefined) out.tokenFactor = clamp(Number(patch.tokenFactor) || 1, 0.5, 3);
   if (patch.historyLimit !== undefined) out.historyLimit = Math.round(clamp(Number(patch.historyLimit) || 0, 2, 200));
@@ -137,6 +156,36 @@ export function normalizeSettingsPatch(patch = {}) {
   if (patch.memoryThreshold !== undefined) out.memoryThreshold = Math.round(clamp(Number(patch.memoryThreshold) || 0, 6, 500));
   if (patch.memoryKeepRecent !== undefined) out.memoryKeepRecent = Math.round(clamp(Number(patch.memoryKeepRecent) || 0, 2, 40));
   if (patch.summaryMaxChars !== undefined) out.summaryMaxChars = Math.round(clamp(Number(patch.summaryMaxChars) || 0, 200, 2000));
+  if (patch.lorebookPosition !== undefined) {
+    const rawPos = String(patch.lorebookPosition).trim().toLowerCase();
+    const pos = (rawPos === 'tail' || rawPos === 'after_history') ? 'after_history'
+      : (rawPos === 'default' || rawPos === 'before_char' || rawPos === '') ? 'before_char'
+      : null;
+    if (!pos) throw new SettingsError(`lorebookPosition 不支持 ${patch.lorebookPosition}（可选：before_char / after_history）`);
+    out.lorebookPosition = pos;
+  }
+  // ---- M11：向量记忆 ----
+  if (patch.embedding !== undefined) out.embedding = !!patch.embedding;
+  if (patch.embeddingModel !== undefined) out.embeddingModel = String(patch.embeddingModel).trim();
+  if (patch.embeddingBaseUrl !== undefined) out.embeddingBaseUrl = String(patch.embeddingBaseUrl).trim();
+  if (patch.embeddingApiKey !== undefined) out.embeddingApiKey = String(patch.embeddingApiKey).trim();
+  if (patch.embeddingBatch !== undefined) out.embeddingBatch = Math.round(clamp(Number(patch.embeddingBatch) || 16, 1, 64));
+  if (patch.embeddingTimeoutMs !== undefined) out.embeddingTimeoutMs = Math.round(clamp(Number(patch.embeddingTimeoutMs) || 20_000, 1000, 120_000));
+  // ---- M11：决策模型 ----
+  if (patch.decision !== undefined) out.decision = !!patch.decision;
+  if (patch.decisionModel !== undefined) out.decisionModel = String(patch.decisionModel).trim();
+  if (patch.decisionBaseUrl !== undefined) out.decisionBaseUrl = String(patch.decisionBaseUrl).trim();
+  if (patch.decisionMode !== undefined) {
+    const mode = String(patch.decisionMode).trim().toLowerCase();
+    if (!['systemone', 'chat', 'off'].includes(mode)) {
+      throw new SettingsError(`decisionMode 不支持 ${patch.decisionMode}（可选：systemone / chat / off）`);
+    }
+    out.decisionMode = mode;
+  }
+  if (patch.decisionApiKey !== undefined) out.decisionApiKey = String(patch.decisionApiKey).trim();
+  if (patch.decisionTimeoutMs !== undefined) out.decisionTimeoutMs = Math.round(clamp(Number(patch.decisionTimeoutMs) || 12_000, 1000, 120_000));
+  // ---- M13：正则改写 ----
+  if (patch.regexRules !== undefined) out.regexRules = normalizeRegexRules(patch.regexRules);
   Object.assign(out, normalizeKnobs(patch, { onError: (msg) => { throw new SettingsError(msg); } }));
   return out;
 }
@@ -292,10 +341,17 @@ export function runtimeSettings(loaded, { env = process.env } = {}) {
 /** 给前端看的版本：key 打码，只暴露「有没有」。 */
 export function publicSettings(s) {
   const key = s.apiKey ?? '';
+  const embKey = s.embeddingApiKey ?? '';
+  const decKey = s.decisionApiKey ?? '';
+  const mask = (v) => (v ? `${v.slice(0, 4)}••••${v.slice(-4)}` : '');
   return {
     ...s,
     apiKey: key ? `${key.slice(0, 4)}••••${key.slice(-4)}` : '',
     hasKey: !!key,
+    embeddingApiKey: mask(embKey),
+    hasEmbeddingKey: !!embKey,
+    decisionApiKey: mask(decKey),
+    hasDecisionKey: !!decKey,
     headers: s.headers ?? {},
     sources: settingSources(s),
     notes: settingNotes(s),

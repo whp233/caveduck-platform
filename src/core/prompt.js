@@ -8,6 +8,8 @@
 import { estimateTokens, estimateMessage, MESSAGE_OVERHEAD } from './tokens.js';
 import { cardName } from './card.js';
 import { renderSectionsBlock } from './sections.js';
+import { applyMacros } from './macros.js';
+import { applyRegexRules } from './regex.js';
 
 /** 拼装顺序（也是检查器里的展示顺序）。 */
 export const SEGMENT_ORDER = [
@@ -21,11 +23,12 @@ export const PRIORITY = {
   post_history: 95,
   system_base: 90,
   character: 85,
+  // 召回的旧剧情比「历史窗口里最旧的那几条」更值钱：先保证它，再让 history 从新往旧拿。
+  retrieval: 82,
   history: 80,
   persona: 70,
   memory: 65,
   world: 60,
-  retrieval: 55,
   writing_rules: 50,
 };
 
@@ -79,6 +82,16 @@ export function renderWorldBlock(world, hits = []) {
   return block('世界设定', parts.join('\n'));
 }
 
+export function renderLorebookBlock(hits = []) {
+  if (!hits?.length) return '';
+  const lines = hits
+    .map((h) => (typeof h === 'string' ? h : h?.content ?? ''))
+    .map((t) => String(t ?? '').trim())
+    .filter(Boolean)
+    .map((t) => `- ${t}`);
+  return lines.length ? block('触发设定', lines.join('\n')) : '';
+}
+
 export function renderPersonaBlock(persona) {
   if (!persona) return '';
   const parts = [];
@@ -126,6 +139,65 @@ function seg(text, key) {
   return { key, text: text ?? '', tokens: text ? estimateTokens(text) : 0, chars: text ? [...text].length : 0 };
 }
 
+/** 只替换正文类字段：不碰 regex_scripts / widget 模板这类「本身可能含 {{}}」的元数据。 */
+function transformCard(card, tf) {
+  if (!card) return card;
+  let out;
+  try { out = JSON.parse(JSON.stringify(card)); } catch { return card; }
+  const d = out.data ?? out;
+  for (const key of [
+    'name', 'description', 'personality', 'scenario', 'first_mes', 'mes_example',
+    'system_prompt', 'post_history_instructions', 'creator_notes',
+  ]) {
+    if (typeof d[key] === 'string') d[key] = tf(d[key]);
+  }
+  for (const key of ['alternate_greetings', 'group_only_greetings']) {
+    if (Array.isArray(d[key])) d[key] = d[key].map((x) => (typeof x === 'string' ? tf(x) : x));
+  }
+  const sections = d?.extensions?.caveduck?.sections;
+  if (sections && typeof sections === 'object') {
+    for (const section of Object.values(sections)) {
+      if (section && typeof section === 'object' && typeof section.text === 'string') {
+        section.text = tf(section.text);
+      } else if (typeof section === 'string') {
+        // 有些卡把 sections 存成 { name: "正文" }
+      }
+    }
+    for (const [key, section] of Object.entries(sections)) {
+      if (typeof section === 'string') sections[key] = tf(section);
+    }
+  }
+  return out;
+}
+
+function transformHits(hits, tf) {
+  return (Array.isArray(hits) ? hits : []).map((h) => {
+    if (typeof h === 'string') return tf(h);
+    if (h && typeof h.content === 'string') return { ...h, content: tf(h.content) };
+    return h;
+  });
+}
+
+function transformPersona(persona, tf) {
+  if (!persona) return persona;
+  const p = persona.persona;
+  const inner = p && typeof p === 'object' && !Array.isArray(p)
+    ? Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' ? tf(v) : v]))
+    : (typeof p === 'string' ? tf(p) : p);
+  return { ...persona, name: tf(persona.name ?? ''), persona: inner };
+}
+
+function transformMemory(memory, tf) {
+  if (!memory) return memory;
+  return {
+    ...memory,
+    summary: tf(memory.summary ?? ''),
+    locked: (Array.isArray(memory.locked) ? memory.locked : []).map((x) => tf(x)),
+    facts: (Array.isArray(memory.facts) ? memory.facts : []).map((f) => ({ ...f, content: tf(f.content ?? '') })),
+    states: (Array.isArray(memory.states) ? memory.states : []).map((s) => ({ ...s, content: tf(s.content ?? '') })),
+  };
+}
+
 /**
  * 组装一次请求。
  * @param {object} ctx
@@ -137,22 +209,60 @@ function seg(text, key) {
 export function buildPrompt(ctx = {}, opts = {}) {
   const budget = Number(opts.budget ?? ctx.budget ?? DEFAULT_BUDGET);
   const placement = opts.postHistoryPlacement ?? 'system';
+  const lorebookPosition = opts.lorebookPosition === 'after_history' ? 'after_history' : 'before_char';
+  // 宏 + 正则：都在送模型之前生效，前面板（display）另走一路
+  const regexRules = Array.isArray(opts.regexRules) ? opts.regexRules : [];
+  const macroCtx = opts.macros ?? null;
+  const tf = (text) => {
+    let out = macroCtx ? applyMacros(text, macroCtx) : String(text ?? '');
+    if (regexRules.length) out = applyRegexRules(out, regexRules, 'prompt');
+    return out;
+  };
+  const transform = !!(macroCtx || regexRules.length);
+  const card = transform ? transformCard(ctx.card, tf) : ctx.card;
+  const world = transform && ctx.world
+    ? { ...ctx.world, name: tf(ctx.world.name ?? ''), description: tf(ctx.world.description ?? '') }
+    : ctx.world;
+  const lorebookHits = transform ? transformHits(ctx.lorebookHits, tf) : ctx.lorebookHits;
+  const persona = transform ? transformPersona(ctx.persona, tf) : ctx.persona;
+  const memory = transform ? transformMemory(ctx.memory, tf) : ctx.memory;
+  const retrieval = transform
+    ? (Array.isArray(ctx.retrieval) ? ctx.retrieval : []).map((s) => (
+      typeof s === 'string' ? tf(s) : { ...s, body: tf(s.body ?? '') }
+    ))
+    : ctx.retrieval;
+
   const input = String(ctx.input ?? '').trim();
+  const finalInput = transform ? tf(input) : input;
   // continuation（续写）时输入是空的：最后一条历史就是模型自己的半截回复，当作 prefill 用
   if (!input && !ctx.allowEmptyInput) throw new Error('buildPrompt: 当前输入是空的');
 
+  const tailLore = lorebookPosition === 'after_history';
+  const order = tailLore
+    ? ['system_base', 'writing_rules', 'world', 'character', 'persona', 'memory', 'retrieval', 'history', 'lorebook', 'post_history', 'input']
+    : SEGMENT_ORDER;
+
   const segments = new Map();
   segments.set('system_base', { ...seg(opts.systemBase ?? ctx.systemBase ?? SYSTEM_BASE, 'system_base'), required: true });
-  segments.set('writing_rules', seg(ctx.writingRules ?? DEFAULT_RULES, 'writing_rules'));
-  segments.set('world', seg(renderWorldBlock(ctx.world, ctx.lorebookHits), 'world'));
-  segments.set('character', seg(ctx.card ? renderCardBlock(ctx.card) : '', 'character'));
-  segments.set('persona', seg(renderPersonaBlock(ctx.persona), 'persona'));
-  segments.set('memory', seg(renderMemoryBlock(ctx.memory), 'memory'));
-  segments.set('retrieval', seg(renderRetrievalBlock(ctx.retrieval), 'retrieval'));
-  segments.set('post_history', { ...seg(ctx.stateProtocol ?? opts.stateProtocol ?? '', 'post_history'), required: true });
-  segments.set('input', { ...seg(input, 'input'), required: true });
+  segments.set('writing_rules', seg(transform ? tf(ctx.writingRules ?? DEFAULT_RULES) : (ctx.writingRules ?? DEFAULT_RULES), 'writing_rules'));
+  segments.set('world', seg(renderWorldBlock(world, tailLore ? [] : lorebookHits), 'world'));
+  segments.set('character', seg(card ? renderCardBlock(card) : '', 'character'));
+  segments.set('persona', seg(renderPersonaBlock(persona), 'persona'));
+  segments.set('memory', seg(renderMemoryBlock(memory), 'memory'));
+  segments.set('retrieval', seg(renderRetrievalBlock(retrieval), 'retrieval'));
+  if (tailLore) segments.set('lorebook', seg(renderLorebookBlock(lorebookHits), 'lorebook'));
+  const stateProtocolRaw = ctx.stateProtocol ?? opts.stateProtocol ?? '';
+  const postHistoryInstructions = String(card?.data?.post_history_instructions ?? card?.post_history_instructions ?? '').trim();
+  const postHistoryText = [
+    transform ? tf(stateProtocolRaw) : stateProtocolRaw,
+    postHistoryInstructions,
+  ].filter(Boolean).join('\n\n');
+  segments.set('post_history', { ...seg(postHistoryText, 'post_history'), required: true });
+  segments.set('input', { ...seg(finalInput, 'input'), required: true });
 
-  const historyAll = normalizeHistory(ctx.history);
+  const historyAll = normalizeHistory(ctx.history).map((m) => (
+    transform ? { ...m, content: tf(m.content) } : m
+  ));
   const historySeg = {
     key: 'history',
     messages: historyAll,
@@ -177,8 +287,9 @@ export function buildPrompt(ctx = {}, opts = {}) {
     used += s.tokens;
   }
 
-  const optional = ['character', 'history', 'persona', 'memory', 'world', 'retrieval', 'writing_rules']
-    .sort((a, b) => PRIORITY[b] - PRIORITY[a]);
+  const optionalKeys = ['character', 'history', 'persona', 'memory', 'world', 'retrieval', 'writing_rules'];
+  if (tailLore) optionalKeys.push('lorebook');
+  const optional = optionalKeys.sort((a, b) => (PRIORITY[b] ?? 62) - (PRIORITY[a] ?? 62));
 
   for (const key of optional) {
     const s = segments.get(key);
@@ -214,9 +325,9 @@ export function buildPrompt(ctx = {}, opts = {}) {
   // ---- 按固定顺序拼装 -----------------------------------------------------
   const systemParts = [];
   const reportSegs = [];
-  for (const key of SEGMENT_ORDER) {
+  for (const key of order) {
     const s = segments.get(key);
-    if (key === 'history' || key === 'post_history' || key === 'input') {
+    if (key === 'history' || key === 'post_history' || key === 'input' || key === 'lorebook') {
       reportSegs.push({
         key,
         chars: key === 'history' ? (s.picked ?? []).reduce((n, m) => n + m.content.length, 0) : s.chars,
@@ -224,7 +335,7 @@ export function buildPrompt(ctx = {}, opts = {}) {
           ? (s.picked ?? []).reduce((n, m) => n + estimateMessage(m), 0)
           : s.tokens,
         kept: kept.has(key),
-        reason: key === 'history' ? (reasons.get(key) ?? 'empty') : 'required',
+        reason: key === 'history' || key === 'lorebook' ? (reasons.get(key) ?? 'empty') : 'required',
         ...(opts.withText ? { text: key === 'history' ? '' : s.text } : {}),
       });
       continue;
@@ -241,42 +352,46 @@ export function buildPrompt(ctx = {}, opts = {}) {
   }
 
   const system = systemParts.join('\n\n');
+  const lorebookTail = tailLore && kept.has('lorebook') ? segments.get('lorebook').text : '';
   const postHistory = kept.has('post_history') ? segments.get('post_history').text : '';
   const history = kept.has('history') ? historySeg.picked : [];
 
   const messages = [];
   if (system) messages.push({ role: 'system', content: system });
   messages.push(...history);
+  if (lorebookTail) messages.push({ role: 'system', content: lorebookTail });
   if (postHistory) {
-    if (placement === 'inline' && input) {
-      messages.push({ role: 'user', content: `${postHistory}\n\n${input}` });
+    if (placement === 'inline' && finalInput) {
+      messages.push({ role: 'user', content: `${postHistory}\n\n${finalInput}` });
     } else {
       messages.push({ role: 'system', content: postHistory });
-      if (input) messages.push({ role: 'user', content: input });
+      if (finalInput) messages.push({ role: 'user', content: finalInput });
     }
-  } else if (input) {
-    messages.push({ role: 'user', content: input });
+  } else if (finalInput) {
+    messages.push({ role: 'user', content: finalInput });
   }
 
   const totalTokens = messages.reduce((n, m) => n + estimateMessage(m), 0);
 
   return {
     system,
+    lorebookTail,
     postHistory,
     history,
-    input,
+    input: finalInput,
     messages,
     report: {
       budget,
       used: totalTokens,
       remaining: budget - totalTokens,
       placement,
+      lorebookPosition,
       segments: reportSegs,
       dropped: reportSegs.filter((s) => !s.kept && s.reason === 'budget').map((s) => s.key),
       historyKept: history.length,
       historyTotal: historyAll.length,
       estimatedTokens: totalTokens,
-      separatorTokens: Math.max(0, totalTokens - (estimateTokens(system) + history.reduce((n, m) => n + estimateMessage(m), 0) + estimateTokens(postHistory) + estimateMessage({ role: 'user', content: input }))),
+      separatorTokens: Math.max(0, totalTokens - (estimateTokens(system) + history.reduce((n, m) => n + estimateMessage(m), 0) + (lorebookTail ? estimateMessage({ role: 'system', content: lorebookTail }) : 0) + estimateTokens(postHistory) + (finalInput ? estimateMessage({ role: 'user', content: finalInput }) : 0))),
       overheadPerMessage: MESSAGE_OVERHEAD,
     },
   };

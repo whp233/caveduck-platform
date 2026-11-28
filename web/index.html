@@ -27,6 +27,11 @@
         <input id="search" type="search" placeholder="搜索角色" autocomplete="off" aria-label="搜索角色">
       </label>
 
+      <nav class="rail-nav" aria-label="工作区切换">
+        <a href="#/" id="nav-home" class="rail-nav-btn">卡库书架</a>
+        <a href="#/pull" id="nav-pull" class="rail-nav-btn">三平台拉卡</a>
+      </nav>
+
       <nav id="rail-list" class="rail-list" aria-label="角色列表"></nav>
 
       <div class="rail-foot">
@@ -35,10 +40,14 @@
             <svg viewBox="0 0 20 20" aria-hidden="true" class="i"><path d="M10 4v12M4 10h12" /></svg>
             导入卡
           </button>
-          <button id="open-derive" class="btn block" type="button" title="从聊天记录提取，或用模板/AI快速建卡">提卡 / 新建</button>
+          <button id="open-derive" class="btn block" type="button" title="内嵌拉卡工作台：Caveduck / EdenChat / DZMM.ai">拉卡工坊</button>
         </div>
         <div class="rail-foot-row">
           <button id="open-settings" class="btn ghost small" type="button">模型</button>
+          <span class="rail-dot" aria-hidden="true"></span>
+          <button id="open-personas" class="btn ghost small" type="button">人设</button>
+          <span class="rail-dot" aria-hidden="true"></span>
+          <button id="open-worlds" class="btn ghost small" type="button">世界</button>
           <span class="rail-dot" aria-hidden="true"></span>
           <button id="theme-toggle" class="btn ghost small" type="button" title="切换主题" aria-label="切换主题">自动</button>
         </div>
@@ -67,6 +76,11 @@
             <p class="eyebrow">卡库</p>
             <h1 class="page-title" id="home-title">全部角色</h1>
             <p class="page-sub" id="home-sub">正在读取…</p>
+          </div>
+          <div class="row">
+            <a class="btn small primary" href="#/pull">+ 从三平台拉卡</a>
+            <a class="btn small" href="#/pull?tab=cloud">我的云端会话</a>
+            <a class="btn small" href="#/pull?tab=derive">记录 / AI建卡</a>
           </div>
         </header>
 
@@ -136,6 +150,7 @@
           <div class="chat-actions">
             <button id="open-prefs" class="btn ghost small" type="button">偏好</button>
             <button id="open-memory" class="btn ghost small" type="button">记忆</button>
+            <button id="export-chat" class="btn ghost small" type="button" title="导出为 JSONL（酒馆也能读）">导出</button>
             <button id="new-chat" class="btn ghost small" type="button">新会话</button>
             <button id="open-settings-chat" class="btn ghost small" type="button">模型</button>
           </div>
@@ -194,6 +209,272 @@
           <div id="editor-pane" class="editor-pane"></div>
         </div>
       </section>
+
+      <!-- ─────────────────────────── 内嵌三平台拉卡工作台 ─────────────────────────── -->
+      <section id="view-pull" class="view pull-hub" aria-label="三平台拉卡工作台" hidden>
+        <header class="page-head">
+          <div>
+            <p class="eyebrow">内嵌拉卡与建卡工作台</p>
+            <h1 class="page-title">三平台拉卡中心</h1>
+            <p class="page-sub">直接在本地酒馆内拉取 Caveduck / EdenChat / DZMM.ai 角色、同步云端历史会话、提取 JSX 与世界书</p>
+          </div>
+          <div class="row">
+            <div id="pull-auth-summary" class="chips wrap"></div>
+            <a href="#/" class="btn small">返回卡库</a>
+          </div>
+        </header>
+
+        <div class="pull-body">
+          <div class="chips wrap pull-tabs" role="tablist">
+            <button id="hub-tab-pull" class="chip" type="button" aria-pressed="true">链接 / UUID 在线拉取</button>
+            <button id="hub-tab-cloud" class="chip" type="button" aria-pressed="false">我的云端会话与账号绑定</button>
+            <button id="hub-tab-derive" class="chip" type="button" aria-pressed="false">记录提卡 / AI 一句话建卡</button>
+          </div>
+
+          <!-- 页签 1：链接 / UUID 在线拉取 -->
+          <div id="hub-pane-pull" class="pull-grid">
+            <section class="panel derive-pane">
+              <div class="pull-search">
+                <label class="field">
+                  <span>站内搜卡（Caveduck，不用回网页翻）</span>
+                  <div class="field-row">
+                    <input id="cd-search-q" spellcheck="false" placeholder="关键词：学院 / 病娇 / 迷雾 / 规则怪谈">
+                    <button id="cd-search-btn" class="btn small" type="button">搜索</button>
+                    <button id="cd-popular-btn" class="btn small" type="button">热门</button>
+                  </div>
+                  <span id="cd-search-hint" class="hint">搜到直接点结果，链接会自动填进下面的输入框。</span>
+                </label>
+                <div id="cd-search-results" class="chips wrap" hidden></div>
+              </div>
+
+              <div class="grid2">
+                <label class="field">
+                  <span>目标平台</span>
+                  <select id="pull-platform">
+                    <option value="auto">自动识别链接（Caveduck / Eden / DZMM）</option>
+                    <option value="caveduck">Caveduck 公开角色卡（无需 Cookie）</option>
+                    <option value="caveduck-session">Caveduck 个人会话 debug（含秘辛与 Lore）</option>
+                    <option value="eden">EdenChat 公开作品 + JSX（无需 Cookie）</option>
+                    <option value="eden-conv">EdenChat 个人会话（含 User Notes）</option>
+                    <option value="dzmm">DZMM.ai 会话（支持 prefill 提卡）</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>覆盖角色名（留空自动取原站名）</span>
+                  <input id="pull-name" placeholder="例如：迷雾山庄 / 桃枝儿">
+                </label>
+              </div>
+
+              <label class="field">
+                <span>平台链接、短写法或 UUID</span>
+                <input id="pull-target" spellcheck="false" placeholder="https://caveduck.io/zh-hans/characters/... 或 https://www.eden-chat.com/works/... 或 caveduck:UUID">
+                <span class="hint">支持完整网址、`caveduck:UUID`、`eden:UUID`、`dzmm:chatId`。公开作品自动抓立绘，无需凭据。</span>
+              </label>
+
+              <label class="field">
+                <span>自有 Cookie 或 Bearer Token（个人会话 / DZMM 可选；留空自动读取本机已绑定凭据）</span>
+                <input id="pull-auth" type="password" autocomplete="off" spellcheck="false" placeholder="已绑定时可留空，或临时填写 auth_token=... / eyJhbG...">
+                <span id="pull-auth-hint" class="hint">未填入时将自动读取本机已保存的对应平台凭据。</span>
+              </label>
+
+              <div class="grid2">
+                <label class="field">
+                  <span>补齐预设骨架</span>
+                  <select id="pull-preset">
+                    <option value="">保留原站结构（不叠加）</option>
+                    <option value="caveduck">Caveduck 互动剧本 + 状态栏</option>
+                    <option value="dzmm">DZMM 分层设定风</option>
+                    <option value="sillytavern">SillyTavern 标准叙事</option>
+                  </select>
+                </label>
+                <div class="derive-checks">
+                  <label class="field check"><input type="checkbox" id="pull-llm" checked> <span>设定不足时用当前模型归纳</span></label>
+                  <label class="field check"><input type="checkbox" id="pull-persona" checked> <span>顺带导入推荐玩家人设</span></label>
+                  <label class="field check"><input type="checkbox" id="pull-prefill"> <span>DZMM 启用 prefill 设定提取</span></label>
+                  <label class="field check"><input type="checkbox" id="pull-logs"> <span>连历史对话一起搬（Caveduck chatlogs）</span></label>
+                </div>
+              </div>
+
+              <div class="row" style="justify-content:space-between; margin-top:4px">
+                <span class="dim tiny" id="pull-status"></span>
+                <div class="row">
+                  <button id="pull-preview-btn" class="btn" type="button">拉取预览</button>
+                  <button id="pull-save-btn" class="btn" type="button">入库并编辑</button>
+                  <button id="pull-chat-btn" class="btn primary" type="button">入库并立即开聊</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="panel" aria-label="拉取结构预览">
+              <div class="panel-head">
+                <h2>解析与结构预览</h2>
+                <span id="pull-preview-meta" class="dim tiny">等待拉取</span>
+              </div>
+              <div id="pull-rich-preview" class="rich-preview">
+                <p class="dim small">贴入任一三平台角色卡/作品链接并点击「拉取预览」，这里会展示立绘封面、多开场白、世界书条目、Eden JSX 组件契约及推荐玩家人设。</p>
+              </div>
+            </section>
+          </div>
+
+          <!-- 页签 2：我的云端会话与账号绑定 -->
+          <div id="hub-pane-cloud" class="derive-pane" hidden>
+            <div class="cloud-auth-grid">
+              <section class="panel derive-pane">
+                <div class="panel-head">
+                  <h2>Caveduck</h2>
+                  <span id="auth-badge-caveduck" class="pill">未绑定</span>
+                </div>
+                <label class="field">
+                  <span>浏览器 Cookie（读取最近会话列表与 chat/debug）</span>
+                  <input id="auth-in-caveduck" type="password" autocomplete="off" spellcheck="false" placeholder="auth_token=...; cf_clearance=...">
+                </label>
+                <div class="row">
+                  <button id="auth-save-caveduck" class="btn small primary" type="button">保存本机</button>
+                  <button id="auth-clear-caveduck" class="btn small danger-ghost" type="button">清除</button>
+                </div>
+              </section>
+
+              <section class="panel derive-pane">
+                <div class="panel-head">
+                  <h2>EdenChat</h2>
+                  <span id="auth-badge-eden" class="pill">未绑定</span>
+                </div>
+                <label class="field">
+                  <span>Cookie 或 Bearer Token（读取 /user/chat-history 与私有笔记）</span>
+                  <input id="auth-in-eden" type="password" autocomplete="off" spellcheck="false" placeholder="sb-...=... 或 eyJhbG...">
+                </label>
+                <div class="row">
+                  <button id="auth-save-eden" class="btn small primary" type="button">保存本机</button>
+                  <button id="auth-clear-eden" class="btn small danger-ghost" type="button">清除</button>
+                </div>
+              </section>
+
+              <section class="panel derive-pane">
+                <div class="panel-head">
+                  <h2>DZMM.ai</h2>
+                  <span id="auth-badge-dzmm" class="pill">未绑定</span>
+                </div>
+                <label class="field">
+                  <span>Bearer Token / Cookie（读取 chat.getMessages 与 prefill 提卡）</span>
+                  <input id="auth-in-dzmm" type="password" autocomplete="off" spellcheck="false" placeholder="eyJhbG... 或 cookie 字符串">
+                </label>
+                <div class="row">
+                  <button id="auth-save-dzmm" class="btn small primary" type="button">保存本机</button>
+                  <button id="auth-clear-dzmm" class="btn small danger-ghost" type="button">清除</button>
+                </div>
+              </section>
+            </div>
+
+            <section class="panel derive-pane">
+              <div class="panel-head">
+                <h2>云端最近会话列表（仅用你保存的自有凭据，不传外部服务器）</h2>
+                <div class="row">
+                  <select id="cloud-platform" style="width:auto">
+                    <option value="caveduck">Caveduck 最近会话</option>
+                    <option value="eden">EdenChat 聊天历史</option>
+                  </select>
+                  <button id="cloud-prev-btn" class="btn small" type="button" hidden>上一页</button>
+                  <button id="cloud-next-btn" class="btn small" type="button" hidden>下一页</button>
+                  <button id="cloud-refresh-btn" class="btn small primary" type="button">拉取云端列表</button>
+                </div>
+              </div>
+              <p id="cloud-status" class="dim tiny">绑定上方对应平台的 Cookie/Token 后，点「拉取云端列表」即可在酒馆内直接浏览并一键导入或提取 debug 设定。</p>
+              <div id="cloud-session-list" class="session-list"></div>
+            </section>
+          </div>
+
+          <!-- 页签 3：记录粘贴 / .jsonl / AI 向导 -->
+          <div id="hub-pane-derive" class="pull-grid" hidden>
+            <section class="panel derive-pane">
+              <div class="panel-head"><h2>粘贴记录 / JSON 提卡</h2></div>
+              <div class="grid2">
+                <label class="field">
+                  <span>角色名（留空自动识别）</span>
+                  <input id="derive-name" placeholder="例如：桃枝儿">
+                </label>
+                <label class="field">
+                  <span>来源格式</span>
+                  <select id="derive-format">
+                    <option value="auto">自动识别（三平台 JSON / ST / DZMM / 文本）</option>
+                    <option value="caveduck-public">Caveduck 公开 /api/character JSON</option>
+                    <option value="caveduck-debug">Caveduck debug / session JSON</option>
+                    <option value="eden-work">EdenChat 公开 /api/works JSON</option>
+                    <option value="eden-chat">EdenChat 对话 JSON</option>
+                    <option value="dzmm-doc">DZMM 分层设定文本</option>
+                    <option value="dzmm-chat">DZMM chat.getMessages JSON</option>
+                    <option value="sillytavern-jsonl">SillyTavern .jsonl 记录</option>
+                    <option value="raw-text">普通对话文本</option>
+                  </select>
+                </label>
+              </div>
+
+              <label class="field">
+                <span>粘贴导出 JSON / .jsonl / 聊天记录 / 设定文本，或选择文件</span>
+                <div class="row">
+                  <input id="derive-file" type="file" accept=".json,.jsonl,.txt,.log" hidden>
+                  <button id="derive-pick-file" class="btn small" type="button">选文件填入…</button>
+                  <label class="field check">
+                    <input type="checkbox" id="derive-llm" checked>
+                    <span>记录不足时调模型自动归纳</span>
+                  </label>
+                </div>
+                <textarea id="derive-text" rows="8" class="mono" placeholder="把 Caveduck /api/chat/debug 返回的 JSON、SillyTavern .jsonl、DZMM 分层文档或普通对话记录贴在这里…"></textarea>
+              </label>
+
+              <label class="field">
+                <span>补齐预设骨架</span>
+                <select id="derive-preset">
+                  <option value="">不叠加额外预设</option>
+                  <option value="caveduck">Caveduck 互动剧本 + 状态栏</option>
+                  <option value="dzmm">DZMM 分层设定风</option>
+                  <option value="sillytavern">SillyTavern 标准叙事</option>
+                </select>
+              </label>
+
+              <div id="derive-preview" class="mem-summary" hidden></div>
+
+              <div class="row" style="justify-content:space-between">
+                <span class="dim tiny" id="derive-status"></span>
+                <div class="row">
+                  <button id="derive-preview-btn" class="btn" type="button">解析预览</button>
+                  <button id="derive-save-btn" class="btn" type="button">入库并编辑</button>
+                  <button id="derive-chat-btn" class="btn primary" type="button">入库并开聊</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="panel derive-pane">
+              <div class="panel-head"><h2>模板 / AI 一句话建卡向导</h2></div>
+              <div class="grid2">
+                <label class="field">
+                  <span>角色名字</span>
+                  <input id="wiz-name" placeholder="例如：林雾">
+                </label>
+                <label class="field">
+                  <span>写作预设风格</span>
+                  <select id="wiz-preset">
+                    <option value="caveduck">Caveduck 互动剧本 + 状态栏</option>
+                    <option value="dzmm">DZMM 分层设定风（含附属 NPC 槽位）</option>
+                    <option value="sillytavern">SillyTavern 标准叙事卡</option>
+                  </select>
+                </label>
+              </div>
+
+              <label class="field">
+                <span>一句话灵感 / 核心矛盾 / 场景氛围</span>
+                <textarea id="wiz-concept" rows="6" placeholder="例如：雨夜古董店店主，嘴上不饶人却偷偷留着玩家十年前寄来的挂号信，表面冷淡实则时刻注意你的动向…"></textarea>
+              </label>
+
+              <p class="dim tiny">AI 生成将调用当前设置的模型（如 OpenCode Go GLM 5.3 / --fake 离线模式）。</p>
+              <div class="row" style="justify-content:flex-end; margin-top:auto">
+                <button id="wiz-blank-btn" class="btn" type="button">套模板建空白卡</button>
+                <button id="wiz-ai-btn" class="btn primary" type="button">AI 一句话成卡</button>
+                <button id="wiz-chat-btn" class="btn primary" type="button">AI 成卡并开聊</button>
+              </div>
+            </section>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -234,6 +515,7 @@
             <button id="model-fetch" class="btn small" type="button">拉取列表</button>
           </div>
           <datalist id="model-options"></datalist>
+          <div id="model-quick-chips" class="chips wrap" hidden></div>
           <span id="model-hint" class="hint">模型名手打容易错，点「拉取列表」从网关取。</span>
         </label>
         <label class="field">
@@ -262,15 +544,102 @@
           <input name="temperature" type="range" min="0" max="2" step="0.1">
         </label>
         <label class="field">
-          <span>单轮上限 <output id="out-maxTokens">900</output></span>
-          <input name="maxTokens" type="range" min="128" max="8192" step="64">
-          <span class="hint">推理模型（deepseek-flash / reasoner 等）的思考也算在这里，建议 2000 以上。</span>
+          <span>单轮上限（含思考预算） <output id="out-maxTokens">4096</output></span>
+          <input name="maxTokens" type="number" min="64" max="131072" step="256">
+          <div class="chips wrap" id="maxtokens-chips">
+            <button class="chip maxtokens-chip" type="button" data-val="4096">4096</button>
+            <button class="chip maxtokens-chip" type="button" data-val="8192">8192</button>
+            <button class="chip maxtokens-chip" type="button" data-val="16384">16384（推荐思考）</button>
+            <button class="chip maxtokens-chip" type="button" data-val="32768">32768</button>
+            <button class="chip maxtokens-chip" type="button" data-val="65536">65536</button>
+          </div>
+          <span class="hint">GLM 5.3 / MuseSpark / DeepSeek 等推理模型的思考预算也算在这里；默认 4096，最大支持 131072。</span>
         </label>
         <label class="field">
           <span>上下文预算 <input name="budget" type="number" min="1000" max="200000" step="500"></span>
         </label>
         <label class="field">
           <span>历史条数 <input name="historyLimit" type="number" min="2" max="200" step="2"></span>
+        </label>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>记忆与决策（可选）</legend>
+        <p class="hint">向量记忆让「旧剧情」按语义召回，不再只靠关键词命中；决策模型在每轮前判断「要不要回忆 / 是不是场外指令」。两项都可以不配 —— 不配就退回全文检索 + 启发式，不会挡住正常对话。</p>
+
+        <label class="field check"><input type="checkbox" name="embedding"> <span>启用向量记忆（embedding）</span></label>
+        <div class="grid2">
+          <label class="field">
+            <span>向量模型</span>
+            <div class="field-row">
+              <input name="embeddingModel" list="embedding-model-options" spellcheck="false" placeholder="qwen3-embedding-8b" autocomplete="off">
+              <button id="embedding-models-btn" class="btn small" type="button">拉取列表</button>
+            </div>
+            <datalist id="embedding-model-options"></datalist>
+          </label>
+          <label class="field">
+            <span>向量接口 Base URL（留空复用上面的 baseUrl）</span>
+            <input name="embeddingBaseUrl" spellcheck="false" placeholder="https://opencode.ai/inference/go/openai/v1">
+          </label>
+        </div>
+        <div class="grid2">
+          <label class="field">
+            <span>向量接口 Key（留空复用主 key）</span>
+            <input name="embeddingApiKey" type="password" autocomplete="off" placeholder="sk-…">
+          </label>
+          <label class="field">
+            <span>批量大小</span>
+            <input name="embeddingBatch" type="number" min="1" max="64" step="1">
+            <span class="hint">一次请求多少段文本；网关限流就调小。</span>
+          </label>
+        </div>
+        <div class="row">
+          <button id="embedding-test-btn" class="btn small" type="button">测一下向量接口</button>
+          <button id="vector-reindex-btn" class="btn small" type="button">重建当前会话索引</button>
+          <span id="embedding-hint" class="dim tiny"></span>
+        </div>
+
+        <hr>
+
+        <label class="field check"><input type="checkbox" name="decision"> <span>启用决策模型</span></label>
+        <div class="grid2">
+          <label class="field">
+            <span>决策模型</span>
+            <div class="field-row">
+              <input name="decisionModel" list="decision-model-options" spellcheck="false" placeholder="gemini-decision-1" autocomplete="off">
+              <button id="decision-models-btn" class="btn small" type="button">拉取列表</button>
+            </div>
+            <datalist id="decision-model-options"></datalist>
+          </label>
+          <label class="field">
+            <span>决策协议</span>
+            <select name="decisionMode">
+              <option value="systemone">System One（OpenCode Go 的 /systemone）</option>
+              <option value="chat">聊天模型判 JSON（任意网关）</option>
+              <option value="off">关闭</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>决策接口 Base URL（留空自动从 baseUrl 推导 .../systemone/v1）</span>
+          <input name="decisionBaseUrl" spellcheck="false" placeholder="https://opencode.ai/inference/go/systemone/v1">
+        </label>
+        <label class="field">
+          <span>决策接口 Key（留空复用主 key）</span>
+          <input name="decisionApiKey" type="password" autocomplete="off" placeholder="sk-…">
+        </label>
+        <div class="row">
+          <button id="decision-test-btn" class="btn small" type="button">测一下决策模型</button>
+          <span id="decision-hint" class="dim tiny"></span>
+        </div>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>改写规则（正则）</legend>
+        <label class="field">
+          <span>一行一条：<code>查找 =&gt; 替换</code></span>
+          <textarea name="regexRules" rows="4" spellcheck="false" class="mono" placeholder="\*([^*]+)\* => 「$1」"></textarea>
+          <span class="hint">送进模型之前改写（历史 / 世界书 / 人设 / 输入都算）。卡自带的 <code>regex_scripts</code> 也会一起套用；编译不过的规则自动跳过。</span>
         </label>
       </fieldset>
       </div>
@@ -331,109 +700,6 @@
     </div>
   </dialog>
 
-  <!-- ══════════════════════════════ 提卡 / 建卡向导 ══════════════════════════════ -->
-  <dialog id="derive-dialog" closedby="any" aria-labelledby="derive-title" class="sheet">
-    <div class="sheet-body">
-      <header class="sheet-head">
-        <div>
-          <p class="eyebrow">入库</p>
-          <h2 id="derive-title">提卡 / 向导新建</h2>
-        </div>
-        <button class="icon-btn" type="button" id="derive-close" aria-label="关闭">×</button>
-      </header>
-
-      <div class="chips" role="tablist">
-        <button id="tab-derive" class="chip" type="button" aria-pressed="true">从聊天记录 / 导出提卡</button>
-        <button id="tab-wizard" class="chip" type="button" aria-pressed="false">模板 / AI 一句话建卡</button>
-      </div>
-
-      <div id="pane-derive" class="derive-pane">
-        <div class="grid2">
-          <label class="field">
-            <span>角色名（留空自动识别）</span>
-            <input id="derive-name" placeholder="例如：桃枝儿">
-          </label>
-          <label class="field">
-            <span>来源格式</span>
-            <select id="derive-format">
-              <option value="auto">自动识别（Caveduck / Eden / ST / DZMM / 文本）</option>
-              <option value="caveduck-debug">Caveduck debug / session JSON</option>
-              <option value="sillytavern-jsonl">SillyTavern .jsonl 记录</option>
-              <option value="eden-chat">Eden Chat JSON</option>
-              <option value="dzmm-doc">DZMM 分层设定文本</option>
-              <option value="raw-text">普通对话文本</option>
-            </select>
-          </label>
-        </div>
-
-        <label class="field">
-          <span>粘贴导出 JSON / .jsonl / 聊天记录 / 设定文本，或选择文件</span>
-          <div class="row">
-            <input id="derive-file" type="file" accept=".json,.jsonl,.txt,.log" hidden>
-            <button id="derive-pick-file" class="btn small" type="button">选文件填入…</button>
-            <label class="field check">
-              <input type="checkbox" id="derive-llm" checked>
-              <span>对话记录不足时调模型自动归纳</span>
-            </label>
-          </div>
-          <textarea id="derive-text" rows="7" class="mono" placeholder="把 Caveduck /api/chat/debug 返回的 JSON、SillyTavern .jsonl、DZMM 分层文档或普通对话记录贴在这里…"></textarea>
-        </label>
-
-        <div class="grid2">
-          <label class="field">
-            <span>补齐预设骨架</span>
-            <select id="derive-preset">
-              <option value="">不叠加额外预设</option>
-              <option value="caveduck">Caveduck 互动剧本 + 状态栏</option>
-              <option value="dzmm">DZMM 分层设定风</option>
-              <option value="sillytavern">SillyTavern 标准叙事</option>
-            </select>
-          </label>
-        </div>
-
-        <div id="derive-preview" class="mem-summary" hidden></div>
-
-        <div class="sheet-foot">
-          <span class="dim tiny" id="derive-status"></span>
-          <div class="row">
-            <button id="derive-preview-btn" class="btn" type="button">解析预览</button>
-            <button id="derive-save-btn" class="btn primary" type="button">保存到卡库并编辑</button>
-          </div>
-        </div>
-      </div>
-
-      <div id="pane-wizard" class="derive-pane" hidden>
-        <div class="grid2">
-          <label class="field">
-            <span>角色名字</span>
-            <input id="wiz-name" placeholder="例如：林雾">
-          </label>
-          <label class="field">
-            <span>写作预设风格</span>
-            <select id="wiz-preset">
-              <option value="caveduck">Caveduck 互动剧本 + 状态栏</option>
-              <option value="dzmm">DZMM 分层设定风（含附属 NPC 槽位）</option>
-              <option value="sillytavern">SillyTavern 标准叙事卡</option>
-            </select>
-          </label>
-        </div>
-
-        <label class="field">
-          <span>一句话灵感 / 核心矛盾 / 场景氛围</span>
-          <textarea id="wiz-concept" rows="4" placeholder="例如：雨夜古董店店主，嘴上不饶人却偷偷留着玩家十年前寄来的挂号信，表面冷淡实则时刻注意你的动向…"></textarea>
-        </label>
-
-        <div class="sheet-foot">
-          <span class="dim tiny">AI 生成将调用当前设置的模型（--fake 可离线试用）</span>
-          <div class="row">
-            <button id="wiz-blank-btn" class="btn" type="button">套模板建空白卡</button>
-            <button id="wiz-ai-btn" class="btn primary" type="button">AI 一句话成卡</button>
-          </div>
-        </div>
-      </div>
-    </div>
-  </dialog>
-
   <!-- ══════════════════════════════ 会话偏好（三旋钮） ══════════════════════════════ -->
   <dialog id="prefs-dialog" closedby="any" aria-labelledby="prefs-title" class="sheet narrow">
     <div class="sheet-body">
@@ -446,6 +712,27 @@
       </header>
       <p id="prefs-world" class="hint"></p>
       <div class="prefs-grid">
+        <div class="grid2">
+          <label class="field">
+            <span>当前会话模型（留空跟随全局）</span>
+            <input id="pref-model" list="model-options" spellcheck="false" placeholder="如 glm-5.3 / muse-spark-1.3-contributor">
+            <div class="chips wrap" style="margin-top:4px">
+              <button class="chip pref-model-chip" type="button" data-model="glm-5.3">GLM 5.3</button>
+              <button class="chip pref-model-chip" type="button" data-model="muse-spark-1.3-contributor">MuseSpark 1.3</button>
+              <button class="chip pref-model-chip" type="button" data-model="">跟随全局</button>
+            </div>
+          </label>
+          <label class="field">
+            <span>单轮上限（留空跟随全局）</span>
+            <input id="pref-max-tokens" type="number" min="64" max="131072" step="256" placeholder="默认跟随全局（如 16384）">
+          </label>
+        </div>
+        <label class="field">
+          <span>玩家人设（Persona）</span>
+          <select id="pref-persona">
+            <option value="">（跟随默认 / 不注入）</option>
+          </select>
+        </label>
         <label class="field">
           <span>正反馈倾向（Positive Bias）</span>
           <select id="pref-positive-bias">
@@ -469,12 +756,82 @@
             <option value="auto">自动接力（auto）—— 末尾锚定上轮位置/物品/状态防跳戏</option>
           </select>
         </label>
+        <label class="field">
+          <span>世界书注入位置（Eden Lorebook Anchor）</span>
+          <select id="pref-lorebook-pos">
+            <option value="before_char">前置世界段（before_char·默认）</option>
+            <option value="after_history">历史尾部注入（after_history / lorebook-tail）</option>
+          </select>
+        </label>
       </div>
       <div class="sheet-foot">
         <span class="dim tiny">只保存在当前会话，立即影响下一轮提示词</span>
         <div class="row">
           <button id="prefs-cancel" class="btn" type="button">取消</button>
           <button id="prefs-save" class="btn primary" type="button">保存偏好</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ══════════════════════════════ 玩家人设（Persona） ══════════════════════════════ -->
+  <dialog id="persona-dialog" closedby="any" aria-labelledby="persona-title" class="sheet">
+    <div class="sheet-body">
+      <header class="sheet-head">
+        <div><p class="eyebrow">玩家身份</p><h2 id="persona-title">玩家人设（Persona）</h2></div>
+        <button class="icon-btn" type="button" id="persona-close" aria-label="关闭">×</button>
+      </header>
+      <div id="persona-list" class="mem-list"></div>
+      <div class="derive-pane">
+        <div class="grid2">
+          <label class="field"><span>人设名字</span><input id="p-name" placeholder="例如：林深 / 转校生"></label>
+          <label class="field check"><input type="checkbox" id="p-default"> <span>设为新建会话默认人设</span></label>
+        </div>
+        <div class="grid2">
+          <label class="field"><span>外貌</span><input id="p-appearance" placeholder="身高 / 发色 / 穿着特征"></label>
+          <label class="field"><span>性格</span><input id="p-personality" placeholder="冷静、观察力强、少言"></label>
+        </div>
+        <label class="field"><span>来由与备注（description / origin）</span><textarea id="p-desc" rows="3" placeholder="背景来历、与角色的初始关系或注意事项…"></textarea></label>
+      </div>
+      <div class="sheet-foot">
+        <span class="dim tiny" id="persona-editing">新建人设</span>
+        <div class="row">
+          <button id="persona-reset" class="btn" type="button">清空重填</button>
+          <button id="persona-save" class="btn primary" type="button">保存人设</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ══════════════════════════════ 共享世界观（Worlds） ══════════════════════════════ -->
+  <dialog id="world-dialog" closedby="any" aria-labelledby="world-title" class="sheet wide">
+    <div class="sheet-body">
+      <header class="sheet-head">
+        <div><p class="eyebrow">共享设定</p><h2 id="world-title">世界观与世界书</h2></div>
+        <button class="icon-btn" type="button" id="world-close" aria-label="关闭">×</button>
+      </header>
+      <div class="grid2">
+        <label class="field">
+          <span>选择世界观</span>
+          <select id="world-select"></select>
+        </label>
+        <div class="row" style="align-self:end">
+          <button id="world-new" class="btn small" type="button">+ 新建世界</button>
+          <button id="world-del" class="btn small danger-ghost" type="button">删除当前</button>
+        </div>
+      </div>
+      <label class="field"><span>世界名称</span><input id="world-name" placeholder="例如：雾港镇 / 环城夜线"></label>
+      <label class="field"><span>世界总览设定</span><textarea id="world-desc" rows="3" placeholder="全局时代背景、核心规则与地理氛围…"></textarea></label>
+      <div class="row">
+        <strong class="small">共享世界书词条</strong>
+        <button id="world-add-entry" class="btn small" type="button">+ 新增词条</button>
+      </div>
+      <div id="world-entries" class="mem-list"></div>
+      <div class="sheet-foot">
+        <span class="dim tiny">绑定到此世界的所有角色会自动按关键词注入这些设定</span>
+        <div class="row">
+          <button id="world-cancel" class="btn" type="button">关闭</button>
+          <button id="world-save" class="btn primary" type="button">保存世界观</button>
         </div>
       </div>
     </div>

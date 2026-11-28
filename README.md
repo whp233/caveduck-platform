@@ -1,7 +1,7 @@
 # caveduck-platform
 
-类 Caveduck 的本地 AI 角色扮演平台。**M0–M7 全部跑通**：数据层 / 卡系统 / 对话管线 / 状态栏 / 记忆压缩 / 12 段卡编辑器 / 重生成续写 / 三家 provider / 设置优先级与网关配置。
-当前版本 **0.7.0**。
+类 Caveduck / EdenChat / DZMM 的本地 AI 角色扮演平台。**M0–M13 全部跑通**：数据层 / 卡系统 / 对话管线 / 状态栏 / 记忆压缩 / 12 段卡编辑器 / 重生成与平行分支 / 世界书与玩家人设 / 内嵌三平台拉卡中心（`#/pull`）/ **向量记忆 + 决策模型** / **Caveduck 一键抓卡与历史搬运** / **宏、正则、聊天记录导入导出**。
+当前版本 **0.12.0**。
 
 ```
 docs/01-research.md     调研：先例 / 原站功能面 / 技术点实测 / DZMM 方法论
@@ -16,17 +16,19 @@ docs/09-m6-report.md    M6 打磨：重生成 / 续写 / 编辑历史 / 提示�
 docs/10-m5-report.md    M5 报告：12 段结构 / 状态栏编辑 / 编辑器界面
 docs/11-m7-report.md    M7 报告：设置优先级反了 / 自定义请求头 / 拉模型列表
 docs/12-ui2-report.md   界面重做：四视图 + 左栏索引 / 设计系统 / 截图矩阵
+docs/13-tavo-parity.md  Tavo 功能对标：31 条已证实能力 + 缺口矩阵（P0/P1/P2）
+docs/14-m11-m13-report.md M11–M13 报告：向量/决策真机数据 / Caveduck 抓卡 / P0 补齐
 docs/notes/m7-review.md 红队审查：3 个致命 + 8 个严重 + 7 个存疑，带探针脚本输出
 docs/shots/ui2-*.png    界面截图（亮暗 × 首页/角色页/对话/设置/编辑器/记忆/提示词/移动端）
-src/core/               crc32 / png / charx / card / cardio / tokens / prompt / state / memory —— 纯逻辑
-src/providers/          openai / anthropic / gemini / fake / auth（请求头）/ models（拉列表）/ gateways（预设）
-src/service/            library（卡库）/ chat（对话生命周期）/ settings（设置）/ memory（压缩）
-src/store/              db(迁移) / characters / chats / messages / memories / search(FTS)
+src/core/               crc32 / png / charx / card / cardio / tokens / prompt / state / memory / vector / macros / regex —— 纯逻辑
+src/providers/          openai / anthropic / gemini / fake / embeddings / decisions / auth / models / gateways
+src/service/            library / chat / settings / memory / derive / puller / platformAuth / vector / decision / logImport / chatIO
+src/store/              db(迁移) / characters / chats / messages / memories / search(FTS) / embeddings
 src/server/app.js       node:http 路由 + API + SSE + 静态文件
-src/cli/import.js       命令行：导入 / 列表 / 详情 / 导出 / 删除
+src/cli/import.js       命令行：导入 / 在线拉取(--pull) / 提卡(--derive) / 列表 / 导出 / 删除
 tools/shot.mjs          零依赖无头截图 + 控制台回归（npm run shot）
-web/                    四视图界面（原生 ES 模块，无构建：index.html / style.css / app.js）
-tests/                  m0 42 · m1 71 · m2 58 · m3 38 · m4 43 · m5 28 · m6 19 · providers 14 · m7 38 = 351
+web/                    五视图界面（原生 ES 模块，无构建：index.html / style.css / app.js，含 #/pull 拉卡中心）
+tests/                  m0 42 · m1 71 · m2 58 · m3 38 · m4 43 · m5 28 · m6 19 · providers 14 · m7 38 · m8 15 · m9 13 · m10 5 · m11 44 · m12 11 · m13 24 = 463
 ```
 
 ## 跑起来
@@ -34,9 +36,9 @@ tests/                  m0 42 · m1 71 · m2 58 · m3 38 · m4 43 · m5 28 · m6
 完整步骤见 **[docs/07-usage.md](docs/07-usage.md)**。最短路径：
 
 ```bash
-npm run start:fake     # 不用 key，先把界面跑通 → http://127.0.0.1:8787
-npm start              # 真模型（先在界面「模型」里填 Base URL / 模型 / key）
-npm test               # 351 项验收
+npm run start:fake     # 不用 key，先把界面跑通 → http://127.0.0.1:8787（占用时自动顺延 8788+）
+npm start              # 真模型（先在界面「模型」里填 Base URL / 模型 / key；支持 --port 8788）
+npm test               # 463 项验收（M0–M13）
 ```
 
 第一次用：点左下角 **「模型」**（手机上是右上角齿轮）填 Base URL（如 `https://api.deepseek.com/v1`）、模型名、API key。保存即生效，存在 `data/settings.json`。
@@ -47,12 +49,16 @@ npm test               # 351 项验收
 CAVEDUCK_API_KEY=sk-… CAVEDUCK_MODEL=deepseek-chat CAVEDUCK_BASE_URL=https://api.deepseek.com/v1 npm start
 ```
 
-导入卡：
+导入卡 / 从三平台拉取或聊天记录提卡：
 
 ```bash
 node src/cli/import.js 卡.png     # SillyTavern PNG（chara / ccv3 块）
 node src/cli/import.js 卡.charx   # CHARX 卡包
 node src/cli/import.js card.json  # 裸 JSON（v1 / v2 / v3 都吃）
+node src/cli/import.js --pull https://caveduck.io/zh-hans/characters/<uuid>
+node src/cli/import.js --pull https://www.eden-chat.com/works/<uuid>
+node src/cli/import.js --pull https://www.dzmm.ai/chat/<chatId> --token <jwt> [--prefill]
+node src/cli/import.js --derive session.json --save
 ```
 
 或者把文件拖进网页。
@@ -65,15 +71,32 @@ node src/cli/import.js card.json  # 裸 JSON（v1 / v2 / v3 都吃）
 | GET | `/api/characters?q=` | 卡列表（摘要 / 会话数 / 头像） |
 | POST | `/api/characters` | 新建空卡 |
 | POST | `/api/characters/import?filename=x.png` | 原始字节导入（octet-stream） |
-| GET/PATCH/DELETE | `/api/characters/:id` | 详情 / 改名改段落 / 删除 |
-| GET | `/api/characters/:id/editor` | 编辑器数据（基础字段 + 12 段 + 状态栏定义） |
-| PATCH | `/api/characters/:id/sections`、`/fields`、`/widget` | 12 段 / 基础字段 / 状态栏模板分别保存 |
+| POST | `/api/characters/pull` | 三平台在线只读拉取（`createChat: true` 入库直聊 · `withLogs: true` 连 Caveduck 历史一起搬 · 有 Cookie 时角色链接自动升级 debug） |
+| GET/PUT | `/api/platform-auth` | 本机三平台 Cookie/Token 凭据绑定状态（打码回显，存 `.gitignore` 文件） |
+| POST | `/api/platform/recent` | 拉取当前绑定账号在 Caveduck / EdenChat 的最近会话列表（Caveduck 0 基分页） |
+| POST | `/api/platform/search` | Caveduck 站内搜卡 `{q, page, pageSize}` |
+| POST | `/api/platform/browse` | Caveduck 热门 / 新品 `{view: 'popular'\|'recent'}` |
+| POST | `/api/platform/chatlogs` | 预览某会话的 chatlogs 轮数与最新状态（不落库） |
+| GET | `/api/vector/status?chatId=` | 向量索引进度 + 决策模型配置（只读，不联网） |
+| POST | `/api/vector/reindex` | 重建某会话索引 `{chatId, force, limit}` |
+| POST | `/api/embeddings/test` | 用草稿值打一发 embedding，返回维度与样本余弦 |
+| POST | `/api/decision/test` | 用草稿值打一发 System One 三题探针 |
+| GET | `/api/chats/:id/export` | 导出 JSONL（SillyTavern 可读） |
+| POST | `/api/chats/import` | 导入 JSONL 到新会话 `{characterId, title, data}` |
+| POST | `/api/characters/derive`、`/wizard` | 从导出 JSON / `.jsonl` / DZMM / 文本归纳提卡，或 AI 一句话向导建卡 |
+| GET/PATCH/DELETE | `/api/characters/:id` | 详情 / 改名改段落 / 绑定 `worldId` / 删除 |
+| GET | `/api/characters/:id/editor` | 编辑器数据（基础字段 + 12 段 + 世界书 + 多开场白 + 状态栏定义） |
+| PATCH | `/api/characters/:id/sections`、`/fields`、`/book`、`/greetings`、`/widget` | 12 段 / 基础字段 / 世界书 / 多开场白 / 状态栏模板分别保存 |
+| GET/POST/PATCH/DELETE | `/api/worlds`、`/api/worlds/:id` | 共享世界观与世界书词条管理 |
+| GET/POST/PATCH/DELETE | `/api/personals`、`/api/personals/:id` | 玩家人设（Persona）管理与默认人设设定 |
 | POST | `/api/characters/:id/duplicate` | 复制 |
 | GET | `/api/characters/:id/export?format=png\|charx\|json&spec=v3\|v2` | 导出 |
 | GET/PUT | `/api/settings` | 模型设置（key 打码回显，带 `sources` / `notes` / `gateways` / `demoMode`） |
 | GET/POST | `/api/models` | 拉网关的模型列表；`POST` 可带未保存的草稿 `provider/baseUrl/apiKey/headers` |
-| GET/POST | `/api/chats?characterId=` | 会话列表 / 新建 |
-| GET/PATCH/DELETE | `/api/chats/:id` | 会话详情 / 改标题置顶 / 删除 |
+| GET/POST | `/api/chats?characterId=` | 会话列表 / 新建（可选 `greetingIndex` / `personalId`） |
+| GET/PATCH/DELETE | `/api/chats/:id` | 会话详情 / 改标题置顶 / 切换 `personalId` 与偏好 / 删除 |
+| PATCH | `/api/chats/:id/settings` | 三旋钮（`positiveBiasLevel` / `userImpersonationLevel` / `contextRelayMode`）与 `lorebookPosition` |
+| POST/PATCH | `/api/chats/:id/messages/:mid/variant` | 生成平行分支变体 / 切换当前选中分支 |
 | POST | `/api/chats/:id/messages` | **SSE**：`{content}` → user / prompt / reasoning / delta / usage / state / message / error / done |
 | POST | `/api/chats/:id/prompt?text=1` | 只组装不发送；带全文分段（检查器） |
 | POST | `/api/chats/:id/regenerate` | SSE：重生成（可带 messageId 从某轮重来） |
@@ -237,6 +260,36 @@ state_vars    模型每轮只能填这些字段
 - **编辑**：原地改正文（FTS 索引同步更新），改完可选「从这重来」
 - **看全文**：提示词预算面板里点「看全文」，逐段原文 + 最终 messages 一次摊开
 
+## 向量记忆与决策模型（M11）
+
+两条独立于聊天模型的可选链路，都不配也能正常聊：
+
+| 能力 | 协议 / 端点 | 行为 |
+|---|---|---|
+| 向量记忆 | OpenAI 兼容 `POST /embeddings`；`baseUrl` 空时复用聊天 base | 消息与 `key_moment` 增量建索引（按模型分区、正文指纹失效）；语义召回与 FTS 用 RRF 融合 |
+| 决策模型 | System One `POST {base}/systemone`（`/openai/v1` 自动推导 `/systemone/v1`） | 每轮判三题：`need_memory` / `ooc` / `intent`；失败或超时退回启发式，不阻塞对话 |
+
+- **索引是增量且可中断的**：每轮后台补 96 条，导入 189 条旧会话不会在第一条消息上卡 30 秒；设置页有「重建当前会话索引」。
+- **召回不会被历史挤掉**：`retrieval` 优先级 82 > `history` 80，且每条命中截断到 300 字（`src/core/prompt.js`、`src/service/chat.js`）。
+- **真机数据**（2026-11-28，OpenCode Go）：`qwen3-embedding-8b` 4096 维，80 条消息 11.9–18.4s；`gemini-decision-1` 单次 791ms，need_memory 0.90 / ooc 0.01 / intent act 0.99。
+- **决策模型的 output 是 `decision`**：用 `/chat/completions` 会得到 400 `ModelProtocolUnsupported`（已实测）；所以单独走 System One，模型列表里 `type=decision` 的项也单独筛。
+
+## Caveduck 快速抓卡（M12）
+
+- **站内搜卡 / 热门**：拉卡台顶部直接搜，点结果自动填链接并预览，不用回网页复制。
+- **链接自动升级**：已绑定 Cookie 时，贴 `characters/<uuid>` 会先查 `last-chat-session`，拿到会话就走 `chat/debug`（含秘辛与 Lore）；失败静默回退公开卡。
+- **一键搬历史**：拉个人会话时勾「连历史对话一起搬」，分页抓 `chatlogs`（0 基、最多 200 页），逐轮写 `state_patch`、最新状态写 `chat.state`、长期记忆写 `chat.summary`，压缩进度停在最近 12 条。
+- **最近会话**：页码改 0 基，多语言 `{en, "zh-hans"}` 取值，不再出现 `[object Object]`。
+
+## 宏 / 正则 / 聊天记录（M13）
+
+对齐 Tavo / SillyTavern 的四个 P0（`docs/13-tavo-parity.md`）：
+
+- **宏**：`{{char}}` `{{user}}` `{{description}}` `{{personality}}` `{{scenario}}` `{{persona}}` `{{input}}` `{{lastMessage}}` `{{time}}` `{{date}}` `{{weekday}}` `{{isotime}}`；未知宏原样保留（`src/core/macros.js`）。
+- **卡级 `post_history_instructions`**：拼在状态协议之后、历史末尾（`src/core/prompt.js`）。
+- **正则改写**：设置面板一行一条 `查找 => 替换`，prompt 侧生效；卡自带 `extensions.regex_scripts` 一起套用；非法正则跳过（`src/core/regex.js`）。
+- **聊天记录**：`GET /api/chats/:id/export` 导出 JSONL（同时写 `mes` 与 `body`，SillyTavern 直接能读）；`POST /api/chats/import` 回灌，兼容 ST 的 `is_user`/`mes`/`send_date`。对话页右上角「导出」直接下载。
+
 ## 下一步
 
-分支对话 · 世界书条目编辑 · 多开场白管理 · 群聊 / 表情图 / TTS。详见 `HANDOFF.md`。
+群聊 / 表情图 / TTS / 导演层；Tavo P1 缺口（语音连接、翻译、JS API、工具调用）见 `docs/13-tavo-parity.md`。已完成的里程碑与交接细节在 `HANDOFF.md`。
