@@ -33,3 +33,4 @@ data/platform-auth.json.tmp
 research/eden_raw/
 
 data/*.bak*
+.superpowers/

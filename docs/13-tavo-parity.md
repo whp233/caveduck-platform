@@ -88,7 +88,7 @@ Tavo 是 Bitbear 做的**本地优先 AI 角色扮演前端**：Android / iOS Ap
 | 消息翻译 | ✅ 已有 | `src/service/translate.js` + `POST /api/chats/:id/messages/:messageId/translate`（M15）：复用辅助模型或独立翻译配置 |
 | 聊天记录导入导出 | ✅ 已有 | `src/service/chatIO.js`（M13/M14）：JSONL + `.txt` 导出、兼容 ST 字段、角色页「导入记录」与窗口拖入导入 |
 | 预设包导入 / 按会话切换 | ✅ 已有 | `src/core/promptPresets.js` + `src/store/extras.js` + `/api/prompt-presets*`（M15）：导入 ST `prompts[]`/`prompt_order[]`，内置 `builtin-novel-direct` 并支持按会话切换 |
-| 主题定制 / CSS / 导入导出 | ❌ 缺 | `web/app.js` 支持自动/亮/暗与思考过程开关；`web/style.css` 有意保留固定 OKLCH/单黄铜设计 token，不注入外部 CSS |
+| 主题定制 / CSS / 导入导出 | ❌ 缺 | `web/app.js` 支持四套内置主题与思考过程开关；`web/style.css` 有意保留固定设计 token，不注入外部 CSS |
 | 会话克隆 / 统计 / 全局会话筛选 | ✅ 已有 | `src/service/chat.js`（M14）+ `#/chats` `#view-chats` + `GET /api/chats?q=&characterId=&pinned=&isGroup=`（M15） |
 | 快捷回复库 | ✅ 已有 | `quick_reply` 表 + `/api/quick-replies*` + `#quick-replies-bar` + `/命令`（M15） |
 | 应用内备份 / 恢复 | ✅ 已有 | `src/service/backup.js`（M14/M15，schema v5）：支持界面一键打包 `.zip` 备份与在线原子恢复（含 v5 新表与立绘/可选设置） |
@@ -151,7 +151,7 @@ Tavo 是 Bitbear 做的**本地优先 AI 角色扮演前端**：Android / iOS Ap
 1. ✅ **快捷回复库**：`quick_reply` 表、输入框快捷栏 `#quick-replies-bar` 与 `/命令` 触发（M15）。
 2. ✅ **生图**：`/imagine` 生成、同词重画、下载与助手附图注入（M15）。
 3. ✅ **图片输入**：多模态原图直传（OpenAI / Anthropic / Gemini）与 `visionMode: auto|native|caption` 视觉转述（M15）。
-4. ❌ **主题定制**：刻意保留 `web/style.css` 固定 OKLCH/单黄铜设计 token（支持自动/亮/暗三档），不注入外部 CSS/脚本。
+4. ❌ **主题定制**：刻意保留 `web/style.css` 固定设计 token（内置四套主题），不注入外部 CSS/脚本。
 5. ✅ **消息翻译**：独立翻译配置 / 辅助模型回退 + 对话消息内联「翻译 / 重译」（M15）。
 6. ✅ **向量/决策补全**：设置/索引进度 UI + System One 决策模型（M11）+ 世界书条目向量化与旧模型清理（M14）。
 7. ✅ **工具调用 / MCP / 插件**：三家模型统一工具调用循环 + 外部 HTTP/Stdio MCP + 本地 `POST /mcp` + `node:vm` `.tpg` 沙箱（M15）。

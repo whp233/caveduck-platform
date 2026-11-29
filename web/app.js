@@ -498,14 +498,43 @@ async function renderRecent() {
   if (!items.length) { box.hidden = true; return; }
   box.hidden = false;
   const nameOf = (id) => state.items.find((i) => i.id === id)?.name ?? '角色';
-  list.replaceChildren(...items.map((c) => el('button', {
-    class: 'recent-card',
+  const avatarOf = (id) => state.items.find((i) => i.id === id)?.avatarUrl ?? '';
+  const [first, ...rest] = items;
+  const heroName = nameOf(first.characterId);
+  const heroAvatar = avatarOf(first.characterId);
+  const hero = el('button', {
+    class: 'recent-hero',
     type: 'button',
-    onclick: () => { location.hash = `#/chat/${encodeURIComponent(c.id)}`; },
+    onclick: () => { location.hash = `#/chat/${encodeURIComponent(first.id)}`; },
   },
-  el('span', { class: 'recent-name', text: nameOf(c.characterId) }),
-  el('span', { class: 'recent-title', text: c.title || '未命名会话' }),
-  el('span', { class: 'recent-meta', text: `${c.messageCount} 条${c.lastMessageAt ? ` · ${fmtDay(c.lastMessageAt)}` : ''}` }))));
+  heroAvatar
+    ? el('img', { class: 'recent-hero-img', src: heroAvatar, alt: '' })
+    : el('span', { class: 'recent-hero-img recent-hero-ph', text: heroName.slice(0, 1) }),
+  el('span', { class: 'recent-hero-shade' }),
+  el('span', { class: 'recent-hero-copy' },
+    el('small', { text: '接着上次 · 最近更新' }),
+    el('strong', { text: heroName }),
+    el('span', { text: `${first.title || '未命名会话'}${first.messageCount ? ` · ${first.messageCount} 条` : ''}${first.lastMessageAt ? ` · ${fmtDay(first.lastMessageAt)}` : ''}` })),
+  el('span', { class: 'recent-hero-cta', text: '继续阅读 →' }));
+
+  const rows = rest.map((c) => {
+    const name = nameOf(c.characterId);
+    const avatar = avatarOf(c.characterId);
+    return el('button', {
+      class: 'recent-row',
+      type: 'button',
+      onclick: () => { location.hash = `#/chat/${encodeURIComponent(c.id)}`; },
+    },
+    avatar
+      ? el('img', { class: 'recent-row-ava', src: avatar, alt: '' })
+      : el('span', { class: 'recent-row-ava recent-row-ph', text: name.slice(0, 1) }),
+    el('span', { class: 'recent-row-copy' },
+      el('b', { text: name }),
+      el('small', { text: c.title || '未命名会话' })),
+    el('span', { class: 'recent-row-meta', text: `${c.messageCount} 条${c.lastMessageAt ? ` · ${fmtDay(c.lastMessageAt)}` : ''}` }),
+    el('span', { class: 'recent-row-go', 'aria-hidden': 'true', text: '›' }));
+  });
+  list.replaceChildren(hero, ...rows);
 }
 
 // ---------------------------------------------------------------- 角色页
@@ -1034,6 +1063,93 @@ async function imagineForPrompt(promptText) {
   } catch (err) { say(`生图失败：${err.message}`, true); }
 }
 
+function fmtBytes(n) {
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let v = n; let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+  return `${v >= 10 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+
+/** 把正文里的「对白」单独着色：只动文本节点，代码/链接/按钮不碰。 */
+function wrapDialogue(root) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = node.parentElement;
+      if (!parent || parent.closest('pre, code, a, button, textarea')) return NodeFilter.FILTER_REJECT;
+      return node.nodeValue.includes('「') ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+    },
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  for (const node of nodes) {
+    const text = node.nodeValue;
+    const frag = document.createDocumentFragment();
+    let cursor = 0;
+    for (const match of text.matchAll(/「[^」]*」/g)) {
+      if (match.index > cursor) frag.append(document.createTextNode(text.slice(cursor, match.index)));
+      frag.append(el('span', { class: 'dlg', text: match[0] }));
+      cursor = match.index + match[0].length;
+    }
+    if (cursor < text.length) frag.append(document.createTextNode(text.slice(cursor)));
+    node.replaceWith(frag);
+  }
+}
+
+function attachmentNode(a) {
+  if (!a) return null;
+  const name = a.name || '附件';
+  const isImage = !!a.url && (String(a.mime || '').startsWith('image/') || /\.(png|jpe?g|webp|gif|avif)$/i.test(name));
+  if (isImage) {
+    return el('img', { class: 'msg-attach-img', src: a.url, alt: name, loading: 'lazy', title: '点击查看大图' });
+  }
+  const size = fmtBytes(a.size);
+  const card = el('div', { class: 'msg-file-card' },
+    el('span', { class: 'msg-file-icon', 'aria-hidden': 'true', text: '📄' }),
+    el('span', { class: 'msg-file-copy' },
+      el('b', { text: name }),
+      el('small', { text: [size, '附件'].filter(Boolean).join(' · ') })));
+  if (a.url) {
+    card.append(el('a', { class: 'msg-file-dl', href: a.url, download: name, text: '下载' }));
+  } else if (a.textContent) {
+    card.append(el('button', {
+      class: 'msg-file-dl',
+      type: 'button',
+      text: '下载',
+      onclick: () => {
+        const url = URL.createObjectURL(new Blob([a.textContent], { type: 'text/plain;charset=utf-8' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = name;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+      },
+    }));
+  }
+  return card;
+}
+
+const lightboxDialog = $('#lightbox');
+function openLightbox(src, caption = '') {
+  if (!lightboxDialog || !src) return;
+  const img = $('#lightbox-img');
+  img.src = src;
+  img.alt = caption || '查看大图';
+  $('#lightbox-cap').textContent = caption;
+  if (!lightboxDialog.open) lightboxDialog.showModal();
+}
+$('#lightbox-close')?.addEventListener('click', () => lightboxDialog?.close());
+lightboxDialog?.addEventListener('click', (event) => { if (event.target === lightboxDialog) lightboxDialog.close(); });
+document.addEventListener('click', (event) => {
+  if (!(event.target instanceof Element)) return;
+  const img = event.target.closest('.msg-scene-fig img, .msg-attachments img, .msg-attach-img, .msg-generated img');
+  if (!img) return;
+  event.preventDefault();
+  openLightbox(img.getAttribute('src'), img.getAttribute('alt') || '');
+});
+
 function bubble(m, { last = false } = {}) {
   const role = m.role === 'user' ? 'user' : 'assistant';
   const rawBody = String(m.body || m.raw || '').replace(/\s+$/, '');
@@ -1042,6 +1158,7 @@ function bubble(m, { last = false } = {}) {
   const renderedBody = applyDisplayRegex(body, role === 'user' ? 'user' : 'char');
   const bubbleNode = el('div', { class: 'bubble md-body' });
   bubbleNode.innerHTML = renderMarkdownHtml(renderedBody);
+  wrapDialogue(bubbleNode);
 
   const makeSceneFigure = (img) => {
     const mediaEl = img.videoUrl
@@ -1082,9 +1199,7 @@ function bubble(m, { last = false } = {}) {
   const kids = [el('div', { class: 'who', text: speakerLabel })];
 
   if (Array.isArray(m.meta?.attachments) && m.meta.attachments.length) {
-    kids.push(el('div', { class: 'msg-attachments' }, ...m.meta.attachments
-      .filter((a) => a.url)
-      .map((a) => el('img', { src: a.url, alt: a.name || '附图' }))));
+    kids.push(el('div', { class: 'msg-attachments' }, ...m.meta.attachments.map(attachmentNode).filter(Boolean)));
   }
   if (role === 'assistant' && m.meta?.director?.beat) {
     kids.push(el('details', { class: 'msg-extra-details' },
@@ -2660,10 +2775,10 @@ async function openSettings() {
     f.elements.model.value = s.model ?? '';
     f.elements.headers.value = formatHeaders(s.headers);
     f.elements.temperature.value = s.temperature ?? 1;
-    f.elements.maxTokens.value = s.maxTokens ?? 4096;
+    f.elements.maxTokens.value = s.maxTokens ?? 16384;
     $$('.maxtokens-chip').forEach((b) => {
       b.onclick = () => {
-        f.elements.maxTokens.value = b.dataset.val ?? '4096';
+        f.elements.maxTokens.value = b.dataset.val ?? '16384';
         syncOutputs();
         markSource('maxTokens', 'draft');
       };
@@ -4599,6 +4714,23 @@ async function route() {
   state.hasRouted = true;
 }
 
+// ---------------------------------------------------------------- 设置分区
+// 五页签只切显隐，不改表单结构：保存时所有字段仍然一起提交。
+function activateSettingsTab(name) {
+  $$('#settings-tabs button').forEach((btn) => {
+    const on = btn.dataset.settingsTab === name;
+    btn.setAttribute('aria-selected', String(on));
+    btn.classList.toggle('active', on);
+  });
+  $$('#settings-form fieldset[data-settings-tab]').forEach((fs) => {
+    fs.hidden = fs.dataset.settingsTab !== name;
+  });
+}
+$$('#settings-tabs button').forEach((btn) => {
+  btn.addEventListener('click', () => activateSettingsTab(btn.dataset.settingsTab));
+});
+activateSettingsTab('connection');
+
 window.addEventListener('hashchange', () => { route().catch((err) => say(err.message, true)); });
 route().catch((err) => say(err.message, true));
 
@@ -4610,32 +4742,41 @@ $('#editor-back').addEventListener('click', async () => {
 $('#editor-save').addEventListener('click', saveEditor);
 
 // ---------------------------------------------------------------- 主题
-// auto 跟随系统；light / dark 手动钉住。写在 <html style="color-scheme"> 上，
-// CSS 里的 light-dark() 与原生控件（滚动条、输入框）会一起跟着变。
+// V7 定稿四套主题。写到 <html data-theme> 上，CSS token 与原生控件一起换；
+// 老版本存下的 auto/light/dark 自动映射，不让升级后变成默认色。
 const THEME_KEY = 'caveduck-theme';
-const THEME_LABEL = { auto: '自动', light: '亮', dark: '暗' };
+const THEMES = ['dynamic', 'paper', 'charcoal', 'warm'];
+const THEME_LABEL = { dynamic: '微光烟熏', paper: '暖纸阅读', charcoal: '极简炭黑', warm: '深夜书房' };
 
-function applyTheme(mode, { persist = true } = {}) {
-  const m = ['auto', 'light', 'dark'].includes(mode) ? mode : 'auto';
-  document.documentElement.style.colorScheme = m === 'auto' ? 'light dark' : m;
+function normalizeTheme(value) {
+  if (THEMES.includes(value)) return value;
+  if (value === 'light') return 'paper';
+  return 'dynamic'; // dark / auto / 空值
+}
+
+function applyTheme(theme, { persist = true } = {}) {
+  const t = normalizeTheme(theme);
+  const root = document.documentElement;
+  root.dataset.theme = t;
+  root.style.colorScheme = t === 'paper' ? 'light' : 'dark';
   const btn = $('#theme-toggle');
   if (btn) {
-    btn.textContent = THEME_LABEL[m];
-    btn.setAttribute('aria-label', `主题：${THEME_LABEL[m]}（点击切换）`);
+    btn.textContent = THEME_LABEL[t];
+    btn.setAttribute('aria-label', `主题：${THEME_LABEL[t]}（点击切换）`);
   }
-  if (persist) { try { localStorage.setItem(THEME_KEY, m); } catch { /* 隐私模式 */ } }
+  if (persist) { try { localStorage.setItem(THEME_KEY, t); } catch { /* 隐私模式 */ } }
 }
 
 $('#theme-toggle').addEventListener('click', () => {
-  const cur = document.documentElement.style.colorScheme;
-  const next = cur === 'light dark' || cur === '' ? 'light' : cur === 'light' ? 'dark' : 'auto';
+  const cur = normalizeTheme(document.documentElement.dataset.theme);
+  const next = THEMES[(THEMES.indexOf(cur) + 1) % THEMES.length];
   withViewTransition(() => applyTheme(next));
 });
 
-// ?theme=dark 只影响这一次渲染，不写 localStorage —— 截图与回归脚本用
+// ?theme=paper 之类的参数只影响这一次渲染，不写 localStorage —— 截图与回归脚本用
 const themeParam = new URLSearchParams(location.search).get('theme');
 if (themeParam) {
   applyTheme(themeParam, { persist: false });
 } else {
-  try { applyTheme(localStorage.getItem(THEME_KEY) || 'auto'); } catch { applyTheme('auto'); }
+  try { applyTheme(localStorage.getItem(THEME_KEY) || 'dynamic'); } catch { applyTheme('dynamic'); }
 }

@@ -23,7 +23,7 @@ export const DEFAULT_SETTINGS = {
   baseUrl: 'https://api.deepseek.com/v1',
   model: 'deepseek-chat',
   temperature: 1.0,
-  maxTokens: 4096,
+  maxTokens: 16384,
   budget: 12000,
   tokenFactor: 1,
   apiKey: '',

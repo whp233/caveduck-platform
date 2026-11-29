@@ -153,8 +153,8 @@ await check('pull() 不传 inline 凭据时自动复用本机已保存 Cookie �
 section('3 HTTP 路由 /api/platform-auth、/api/platform/recent、createChat 与 maxTokens 上限放大');
 // ---------------------------------------------------------------------------
 
-await check('思考输出上限默认 4096、最大支持 131072；会话 maxTokens 支持覆写与留空清除', () => {
-  assert.equal(DEFAULT_SETTINGS.maxTokens, 4096);
+await check('思考输出上限默认 16384、最大支持 131072；会话 maxTokens 支持覆写与留空清除', () => {
+  assert.equal(DEFAULT_SETTINGS.maxTokens, 16384);
   const s = saveSettings({ dataDir }, { maxTokens: 32768 });
   assert.equal(loadSettings({ dataDir }).maxTokens, 32768);
   assert.equal(s.maxTokens, 32768);

@@ -4,7 +4,7 @@
 
 M0–M14 ✅ · **M15–M16 收口 ✅**（含 Group 1–4 全部 Tavo 对齐能力、`tavern-home` 加固移植、Caveduck 多图/视频/富文本本地化、故事助推器 `storyBooster` 与多图情境回复 `multiImageReply`）
 
-仍故意未做：`web/style.css` 外部自定义主题 CSS 注入（保留 OKLCH/单黄铜固定 token，支持自动/亮/暗三档）；千条以上长历史虚拟滚动（已有分页向上加载）。
+仍故意未做：`web/style.css` 外部自定义主题 CSS 注入（内置四套固定主题：微光烟熏 / 暖纸阅读 / 极简炭黑 / 深夜书房）；千条以上长历史虚拟滚动（已有分页向上加载）。
 
 ```
 npm test            → 507 项全绿（M0–M16 + providers：42 + 71 + 58 + 38 + 43 + 28 + 19 + 14 + 38 + 15 + 13 + 5 + 44 + 11 + 24 + 17 + 13 + 14）
@@ -104,7 +104,7 @@ npm run shot -- --url http://127.0.0.1:8788/ --out docs/shots/x.png
 ### UI2：界面重做（commit `f075948`，截图 `8729d24`）
 
 四视图（`#/` 书架、`#/c/:id` 角色页、`#/chat/:id` 对话、`#/edit/<id>` 编辑器）+ 左栏索引，**详情抽屉删除**。
-设计系统仍在 `web/style.css:14-68`（OKLCH + `light-dark()`、单一黄铜强调色、细线代替阴影、字号刻度、68ch 行长、`prefers-reduced-motion` 全分支）。
+设计系统在 `web/style.css` 顶部四套主题 token（语义 token 不变，只换调色板；正文 16.5px / 1.92 行高、680px 阅读列、细线代替阴影、`prefers-reduced-motion` 全分支）。
 新截图 `docs/shots/ui2-*.png`；`tools/shot.mjs` 是零依赖无头 Edge 截图 + 控制台回归工具（`npm run shot`）。细节：`docs/12-ui2-report.md`。
 
 ## 现在能干什么
@@ -115,7 +115,7 @@ npm run shot -- --url http://127.0.0.1:8788/ --out docs/shots/x.png
 - 状态栏：`extensions.widget` 三件套；校验、补抽、模板渲染、默认收起成一行摘要
 - 记忆：滚动摘要 + 锁定笔记 / 事实 / 角色状态面板
 - 模型：三家协议 + 9 个网关预设 + 自定义请求头 + 拉模型列表；设置值不会被环境变量或 `--fake` 悄悄压掉
-- 界面：四视图、双主题、View Transitions、移动端抽屉、a11y
+- 界面：四视图、四主题、View Transitions、移动端抽屉、a11y
 
 ## 关键实现决定（别推翻）
 
@@ -163,6 +163,6 @@ git log --oneline -5
 - ✅ 多 provider 原生接口（Anthropic / Gemini）
 - ✅ 卡编辑器（12 段表单 + 状态栏字段编辑）
 - ✅ reroll / 续写 / 改历史后重生成 / 提示词全文检查器
-- ✅ 界面整备（design token / 双主题 / 动效 / a11y）
+- ✅ 界面整备（design token / 四主题 / 动效 / a11y）
 - ✅ 设置优先级修正 + 自定义请求头 + 拉模型列表 + 网关预设
 - ✅ 零依赖无头截图工具 `tools/shot.mjs` 与界面截图

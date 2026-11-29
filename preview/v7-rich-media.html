@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Caveduck V7.3 · 生产实装</title>
+<style>
+  :root{color-scheme:dark}
+  *{box-sizing:border-box}
+  body{margin:0;padding:2.5rem 1.5rem 4rem;background:#0c0d10;color:#e7e7ea;font-family:"Segoe UI Variable Text","PingFang SC","Microsoft YaHei UI",sans-serif}
+  .wrap{width:min(100%,1180px);margin:0 auto}
+  header{display:flex;flex-wrap:wrap;align-items:baseline;gap:.75rem;margin-bottom:.5rem}
+  h1{margin:0;font-size:1.35rem;font-weight:600;letter-spacing:.01em}
+  .sub{color:#8a8b94;font-size:.8rem}
+  .note{margin:0 0 2rem;color:#75767f;font-size:.75rem;line-height:1.8}
+  h2{margin:2rem 0 .9rem;font-size:.8rem;font-weight:500;letter-spacing:.14em;color:#8f9099}
+  h2:first-of-type{margin-top:0}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:1.25rem}
+  figure{margin:0;padding:.7rem;border:1px solid rgba(255,255,255,.08);border-radius:.9rem;background:rgba(255,255,255,.025)}
+  figure img{display:block;width:100%;height:auto;border-radius:.55rem;background:#111}
+  figcaption{display:flex;justify-content:space-between;gap:.75rem;padding:.7rem .15rem .1rem;color:#b9bac1;font-size:.78rem}
+  figcaption span:last-child{color:#6f7079;white-space:nowrap}
+  .phone{max-width:430px}
+  @media (max-width:640px){body{padding:1.5rem 1rem 3rem}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header><h1>Caveduck · V7.3 生产实装</h1><span class="sub">四主题 / 长文阅读 / 五页签设置 / 富媒体</span></header>
+  <p class="note">这是 <code>web/</code> 真实前端在 Edge 里的渲染截图（本地 <code>--fake</code> 数据，1440×1000 与 390×844），不是设计稿。四套主题都在同一套语义 token 上切换；正文 16.5px / 1.92 行高、680px 阅读列；设置面板五页签只切显隐，保存仍提交全部字段。</p>
+
+  <h2>暖纸阅读</h2>
+  <div class="grid">
+    <figure>
+      <img src="./home-paper.png" alt="暖纸主题首页：接着上次的大图续聊卡与最近会话">
+      <figcaption><span>首页 · 接着上次</span><span>1440×1000</span></figcaption>
+    </figure>
+    <figure>
+      <img src="./chat-paper.png" alt="暖纸主题对话：680px 阅读列、对话着色与场景插画">
+      <figcaption><span>对话 · 阅读列与场景插画</span><span>1440×1000</span></figcaption>
+    </figure>
+    <figure>
+      <img src="./settings-paper.png" alt="暖纸主题设置面板：连接与默认页签">
+      <figcaption><span>设置 · 连接与默认</span><span>1440×1000</span></figcaption>
+    </figure>
+    <figure>
+      <img src="./settings-params.png" alt="暖纸主题生成参数页签，默认单轮上限 16384">
+      <figcaption><span>设置 · 生成参数（默认 16K）</span><span>1440×1000</span></figcaption>
+    </figure>
+    <figure>
+      <img src="./lightbox.png" alt="暖纸主题下点击消息图片打开的大图灯箱">
+      <figcaption><span>图片灯箱</span><span>1440×1000</span></figcaption>
+    </figure>
+  </div>
+
+  <h2>移动端</h2>
+  <div class="grid">
+    <figure class="phone">
+      <img src="./mobile-home.png" alt="移动端暖纸首页">
+      <figcaption><span>移动端首页</span><span>390×844</span></figcaption>
+    </figure>
+    <figure class="phone">
+      <img src="./mobile-chat.png" alt="移动端暖纸对话与输入区">
+      <figcaption><span>移动端对话</span><span>390×844</span></figcaption>
+    </figure>
+    <figure class="phone">
+      <img src="./mobile-settings.png" alt="移动端设置页签横向滚动">
+      <figcaption><span>移动端设置五页签</span><span>390×844</span></figcaption>
+    </figure>
+  </div>
+
+  <h2>深色主题</h2>
+  <div class="grid">
+    <figure>
+      <img src="./home-dynamic.png" alt="微光烟熏主题首页">
+      <figcaption><span>微光烟熏 · 首页</span><span>1440×1000</span></figcaption>
+    </figure>
+    <figure>
+      <img src="./chat-dynamic.png" alt="微光烟熏主题对话">
+      <figcaption><span>微光烟熏 · 对话</span><span>1440×1000</span></figcaption>
+    </figure>
+  </div>
+</div>
+</body>
+</html>

@@ -70,6 +70,7 @@ const USAGE = `用法: node tools/shot.mjs --url <URL> --out <PNG 路径> [选�
   --full                 整页截图（临时拉高视口，注意 100vh 布局会重排）
   --wait <ms>            页面 load 之后再等多久，默认 600
   --click <selector>     先点击再截图；可重复，按出现顺序执行
+  --scroll-to <selector> 截图前把该元素滚到视口中间；可重复
   --timeout <ms>         等 Page.loadEventFired 的上限，默认 30000
 
 行为控制:
@@ -78,7 +79,12 @@ const USAGE = `用法: node tools/shot.mjs --url <URL> --out <PNG 路径> [选�
   --keep-profile         不删临时 user-data-dir（排查浏览器侧问题时用）
   -h, --help             打印本帮助
 
-退出码: 0 正常 / 1 页面报错或 load 超时 / 2 工具自身失败`;
+断言（在真实 file:// / http 链路里跑，in-app 预览代理不吐本地脚本，别用它替代）:
+  --eval <PATH>          截图完成后把该 JS 文件作为表达式在页面里执行（IIFE，可 await），
+                         返回值进 stdout JSON 的 evals 数组；可重复，按顺序执行
+  --eval-fail            任一 --eval 返回 false/null/undefined 或执行抛错时，退出码记 1
+
+退出码: 0 正常 / 1 页面报错、load 超时或 --eval-fail 断言未过 / 2 工具自身失败`;
 
 function parseArgs(argv) {
   const cfg = {
@@ -91,10 +97,13 @@ function parseArgs(argv) {
     wait: 600,
     preWait: 0,
     clicks: [],
+    scrolls: [],
     timeout: 30_000,
     allowErrors: false,
     failOnLog: false,
     keepProfile: false,
+    evals: [],
+    evalFail: false,
     help: false,
   };
 
@@ -124,11 +133,14 @@ function parseArgs(argv) {
       case '--full': cfg.full = true; break;
       case '--wait': cfg.wait = Number(next()); break;
       case '--click': cfg.clicks.push(next()); break;
+      case '--scroll-to': cfg.scrolls.push(next()); break;
       case '--pre-wait': cfg.preWait = Number(next()); break; // 点击前先等一会：给异步路由/请求留时间
       case '--timeout': cfg.timeout = Number(next()); break;
       case '--allow-errors': cfg.allowErrors = true; break;
       case '--fail-on-log': cfg.failOnLog = true; break;
       case '--keep-profile': cfg.keepProfile = true; break;
+      case '--eval': cfg.evals.push(next()); break;
+      case '--eval-fail': cfg.evalFail = true; break;
       case '-h':
       case '--help': cfg.help = true; break;
       default:
@@ -491,6 +503,19 @@ async function clickSelector(cdp, sessionId, selector) {
   await sleep(180); // 给点击后的过渡/请求一点时间，真正的稳定等待交给 --wait
 }
 
+async function scrollToSelector(cdp, sessionId, selector) {
+  const expression = `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return null;
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    const r = el.getBoundingClientRect();
+    return { top: Math.round(r.top), height: Math.round(r.height) };
+  })()`;
+  const { result } = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: false }, sessionId);
+  if (!result?.value) throw new Error(`--scroll-to 选择器未命中任何元素：${selector}`);
+  await sleep(120);
+}
+
 // 等字体就绪 + 两帧 rAF，避免截到「字体换了一半」的中间态
 async function settleLayout(cdp, sessionId) {
   const expression = `(async () => {
@@ -671,6 +696,7 @@ async function shoot(cfg) {
 
   const buckets = { console: [], pageErrors: [], logErrors: [] };
   const warnings = [];
+  const evalResults = [];
   let child = null;
   let cdp = null;
   let sessionId = '';
@@ -747,6 +773,10 @@ async function shoot(cfg) {
     }
 
     mark('clicks-done');
+    for (const selector of cfg.scrolls) {
+      log(`滚动到：${selector}`);
+      await scrollToSelector(cdp, sessionId, selector);
+    }
     // 等字体就绪 + 两帧 rAF；给个上限，别让一个迟迟不加载的 webfont 把工具挂死
     let settled = {};
     try {
@@ -782,9 +812,48 @@ async function shoot(cfg) {
     if (stats.blank === true) warnings.push('截图只有一种颜色，疑似空白页');
     if (stats.blank === null) warnings.push(stats.reason || '空白检测被跳过');
 
+    // ── --eval 断言：截图已落盘，这里随便折腾 DOM 都不影响视觉记录 ──
+    if (cfg.evals.length > 0) {
+      for (const file of cfg.evals) {
+        const abs = path.resolve(file);
+        let source;
+        try {
+          source = await fs.readFile(abs, 'utf8');
+        } catch (err) {
+          throw new Error(`--eval 文件读不到：${abs}（${err?.message || err}）`);
+        }
+        let value;
+        try {
+          const { result, exceptionDetails } = await send('Runtime.evaluate', {
+            expression: source,
+            awaitPromise: true,
+            returnByValue: true,
+          });
+          if (exceptionDetails) {
+            throw new Error(exceptionDetails.exception?.description || exceptionDetails.text || '页面内执行抛错');
+          }
+          value = result?.value === undefined ? null : result?.value;
+        } catch (err) {
+          evalResults.push({ file: abs, ok: false, error: err?.message || String(err) });
+          log(`断言 ${path.basename(file)}：执行失败 —— ${err?.message || err}`);
+          continue;
+        }
+        const okValue = !(value === false || value === null);
+        evalResults.push({ file: abs, ok: okValue, value });
+        const preview = (() => {
+          try {
+            const text = JSON.stringify(value);
+            return text === undefined ? 'undefined' : (text.length > 2000 ? `${text.slice(0, 2000)}…` : text);
+          } catch { return String(value); }
+        })();
+        log(`断言 ${path.basename(file)}：${okValue ? '通过' : '未通过'} → ${preview}`);
+      }
+    }
+
     const pageFailed = buckets.console.length > 0 || buckets.pageErrors.length > 0 || !loaded;
     const logFailed = cfg.failOnLog && buckets.logErrors.length > 0;
-    const ok = cfg.allowErrors ? !logFailed : !pageFailed && !logFailed;
+    const evalFailed = cfg.evalFail && evalResults.some((r) => !r.ok);
+    const ok = cfg.allowErrors ? !logFailed && !evalFailed : !pageFailed && !logFailed && !evalFailed;
 
     summary = {
       ok,
@@ -800,7 +869,8 @@ async function shoot(cfg) {
       dark: cfg.dark,
       full: cfg.full,
       clicks: cfg.clicks,
-    preWait: cfg.preWait,
+      scrolls: cfg.scrolls,
+      preWait: cfg.preWait,
       wait: cfg.wait,
       readyState: settled.readyState || '',
       loadTimedOut: !loaded,
@@ -809,6 +879,7 @@ async function shoot(cfg) {
       consoleErrors: buckets.console,
       pageErrors: buckets.pageErrors,
       logErrors: buckets.logErrors,
+      evals: evalResults,
       warnings,
       durationMs: Date.now() - startedAt,
     };
