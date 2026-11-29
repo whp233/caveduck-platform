@@ -1,7 +1,7 @@
 # caveduck-platform
 
 类 Caveduck / EdenChat / DZMM 的本地 AI 角色扮演平台。**M0–M16 全部跑通**：数据层（Migration v5）/ 卡系统 / 9–10 段动态提示词管线 / 状态栏 / 分层与向量记忆 / 14 项卡编辑器（含表情差分、情境多图 CG 库与音色）/ 群聊 4 模式、导演层与故事助推器 / ST 预设包与快捷回复 / 多模态附图、`/imagine` 生图、多图情境回复、Caveduck 动态封面与富媒体本地化、内联翻译、独立 TTS / 通用 URL 导入 / 工具调用 + MCP（Client & Server）+ `.tpg` VM 插件沙箱。
-当前版本 **0.15.0**。
+当前版本 **0.16.0**。
 
 ```
 docs/01-research.md     调研：先例 / 原站功能面 / 技术点实测 / DZMM 方法论
@@ -254,13 +254,13 @@ state_vars    模型每轮只能填这些字段
 | 对话 | `#/chat/:id` | 流式消息、状态栏、提示词预算条 + 看全文、记忆 |
 | 卡编辑器 | `#/edit/<id>` | 14 项分区表单 |
 
-设计系统在 `web/style.css:14-68` 的 `:root`（旧文档提到的 `web/tokens.json` 目前没有任何文件引用，颜色以 CSS 为准）：
+设计系统在 `web/style.css` 顶部 token 区（旧文档提到的 `web/tokens.json` 目前没有任何文件引用，颜色以 CSS 为准）：
 
-- **颜色**：一套值走 `light-dark(亮, 暗)`，跟着 `<html style="color-scheme">` 走；亮色是纸、暗色是墨，**唯一强调色是黄铜**
-- **层次**：细线 + 纸面，阴影只给浮层；字号是一张刻度表（display / xl / lg / body / sm / xs / micro），行长 68ch
-- **主题**：左栏底部「自动 / 亮 / 暗」，跟随系统或手动钉住，原生控件一起切；`?theme=dark` 只影响本次渲染（给截图脚本用）
+- **颜色**：四套主题（微光烟熏 / 暖纸阅读 / 极简炭黑 / 深夜书房），语义 token 不变，只换调色板；暖纸是米白纸面 + 朱红，其余三套是不同温度的烟熏玻璃
+- **层次**：细线 + 纸面，阴影只给浮层；字号是一张刻度表（display / xl / lg / body / sm / xs / micro），正文 16.5px / 1.92 行高，行长 680px
+- **主题**：左栏底部主题按钮循环四套，写 localStorage；`?theme=paper|charcoal|warm|dynamic` 只影响本次渲染（给截图脚本用），旧的 `light/dark/auto` 自动映射
 - **动效**：视图切换用 View Transitions（卡封面 → 对话头像共享元素），全部有 `prefers-reduced-motion` 分支
-- **交互细节**：消息操作悬浮在气泡上方不占高度；推理模型的 `reasoning` 流式展开成「思考过程 · N 字」；设置面板页头页脚固定、只滚中间；≤900px 左栏变抽屉 + 遮罩
+- **交互细节**：消息操作悬浮在气泡上方不占高度；推理模型的 `reasoning` 流式展开成「思考过程 · N 字」；设置面板五页签、页头页脚固定只滚中间；≤900px 左栏变抽屉 + 遮罩
 - **a11y**：skip-link、可见焦点环、消息区 `role="log" aria-live="polite"`、原生 `<dialog>`、图标按钮都有 `aria-label`
 
 截图与回归用零依赖工具：`npm run shot -- --url http://127.0.0.1:8787/ --out docs/shots/x.png --viewport 1440x900 [--dark] [--full] [--click "#open-settings"]`，stdout 一行 JSON，含 `consoleErrors` / `pageErrors`。

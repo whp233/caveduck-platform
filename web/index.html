@@ -1,11 +1,20 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dynamic">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<!-- 让浏览器在任何渲染之前就知道支持亮/暗两套，避免首屏白闪 -->
+<!-- 多主题：首屏前由内联脚本定好 data-theme，避免 localStorage 里的暖纸主题闪一下深色 -->
 <meta name="color-scheme" content="light dark">
 <title>caveduck</title>
+<script>
+  // 首屏前先定主题，避免 localStorage 里的暖纸主题闪一下深色。
+  try {
+    var saved = new URLSearchParams(location.search).get('theme') || localStorage.getItem('caveduck-theme') || 'dynamic';
+    var theme = ['dynamic', 'paper', 'charcoal', 'warm'].indexOf(saved) >= 0 ? saved : (saved === 'light' ? 'paper' : 'dynamic');
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.style.colorScheme = theme === 'paper' ? 'light' : 'dark';
+  } catch (e) { /* 隐私模式 */ }
+</script>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -55,7 +64,7 @@
           <span class="rail-dot" aria-hidden="true"></span>
           <button id="open-worlds" class="btn ghost small" type="button">世界</button>
           <span class="rail-dot" aria-hidden="true"></span>
-          <button id="theme-toggle" class="btn ghost small" type="button" title="切换主题" aria-label="切换主题">自动</button>
+          <button id="theme-toggle" class="btn ghost small" type="button" title="切换主题" aria-label="切换主题">微光烟熏</button>
         </div>
         <input id="file" type="file" multiple accept=".png,.charx,.json,image/png,application/json" hidden aria-label="选择角色卡文件">
       </div>
@@ -552,16 +561,24 @@
         <button class="icon-btn" type="button" id="settings-close" aria-label="关闭">×</button>
       </header>
 
+      <nav class="sheet-tabs" id="settings-tabs" role="tablist" aria-label="设置分区">
+        <button type="button" role="tab" data-settings-tab="connection" aria-selected="true">连接与默认</button>
+        <button type="button" role="tab" data-settings-tab="aux" aria-selected="false">辅助模型</button>
+        <button type="button" role="tab" data-settings-tab="params" aria-selected="false">生成参数</button>
+        <button type="button" role="tab" data-settings-tab="advanced" aria-selected="false">高级设置</button>
+        <button type="button" role="tab" data-settings-tab="headers" aria-selected="false">请求头</button>
+      </nav>
+
       <div class="sheet-scroll">
         <p id="settings-notes" class="notice" hidden></p>
 
-      <fieldset class="group">
+      <fieldset class="group" data-settings-tab="connection">
         <legend>快速配置</legend>
         <div id="gateway-chips" class="chips wrap"></div>
         <p class="hint">点一下把接口、地址和请求头一起填好，再填 key 即可。</p>
       </fieldset>
 
-      <fieldset class="group">
+      <fieldset class="group" data-settings-tab="connection">
         <legend>接口</legend>
         <label class="field">
           <span>协议 <em id="src-provider" class="src"></em></span>
@@ -590,7 +607,7 @@
         </label>
       </fieldset>
 
-      <fieldset class="group">
+      <fieldset class="group" data-settings-tab="headers">
         <legend>自定义请求头</legend>
         <label class="field">
           <span>一行一个 <code>Key: Value</code> <em id="src-headers" class="src"></em></span>
@@ -600,23 +617,23 @@
         <div id="header-presets" class="chips wrap"></div>
       </fieldset>
 
-      <fieldset class="group grid2">
+      <fieldset class="group grid2" data-settings-tab="params">
         <legend>生成参数</legend>
         <label class="field">
           <span>温度 <output id="out-temp">1.0</output></span>
           <input name="temperature" type="range" min="0" max="2" step="0.1">
         </label>
         <label class="field">
-          <span>单轮上限（含思考预算） <output id="out-maxTokens">4096</output></span>
+          <span>单轮上限（含思考预算） <output id="out-maxTokens">16384</output></span>
           <input name="maxTokens" type="number" min="64" max="131072" step="256">
           <div class="chips wrap" id="maxtokens-chips">
             <button class="chip maxtokens-chip" type="button" data-val="4096">4096</button>
             <button class="chip maxtokens-chip" type="button" data-val="8192">8192</button>
-            <button class="chip maxtokens-chip" type="button" data-val="16384">16384（推荐思考）</button>
+            <button class="chip maxtokens-chip" type="button" data-val="16384">16384（推荐：思考 8K + 正文 8K）</button>
             <button class="chip maxtokens-chip" type="button" data-val="32768">32768</button>
             <button class="chip maxtokens-chip" type="button" data-val="65536">65536</button>
           </div>
-          <span class="hint">GLM 5.3 / MuseSpark / DeepSeek 等推理模型的思考预算也算在这里；默认 4096，最大支持 131072。</span>
+          <span class="hint">GLM 5.3 / MuseSpark / DeepSeek 等推理模型的思考预算也算在这里；默认 16384（约等于 8K 思考 + 8K 正文），最大支持 131072。</span>
         </label>
         <label class="field">
           <span>上下文预算 <input name="budget" type="number" min="1000" max="200000" step="500"></span>
@@ -626,7 +643,7 @@
         </label>
       </fieldset>
 
-      <fieldset class="group">
+      <fieldset class="group" data-settings-tab="aux">
         <legend>记忆与决策（可选）</legend>
         <p class="hint">向量记忆让「旧剧情」按语义召回，不再只靠关键词命中；决策模型在每轮前判断「要不要回忆 / 是不是场外指令」。两项都可以不配 —— 不配就退回全文检索 + 启发式，不会挡住正常对话。</p>
 
@@ -698,7 +715,7 @@
         </div>
       </fieldset>
 
-      <fieldset class="group">
+      <fieldset class="group" data-settings-tab="aux">
         <legend>缓存优化与辅助模型</legend>
         <label class="field">
           <span>提示词 KV-Cache 优化（双区段管线）</span>
@@ -735,7 +752,7 @@
         </div>
       </fieldset>
 
-      <fieldset class="group">
+      <fieldset class="group" data-settings-tab="advanced">
         <legend>改写规则（正则）</legend>
         <label class="field">
           <span>一行一条：<code>查找 =&gt; 替换</code>（可选前缀 <code>[display|char/gi]</code>）</span>
@@ -744,7 +761,7 @@
         </label>
       </fieldset>
 
-      <fieldset class="group">
+      <fieldset class="group" data-settings-tab="advanced">
         <legend>多模态、生图（/imagine）、翻译与语音（TTS）</legend>
         <div class="grid2">
           <label class="field">
@@ -851,7 +868,7 @@
         </div>
       </fieldset>
 
-      <fieldset class="group">
+      <fieldset class="group" data-settings-tab="advanced">
         <legend>完整备份与恢复</legend>
         <p class="hint">打包导出本地数据库（角色卡 / 会话 / 记忆 / 世界观）与立绘资源，不用停服务手动复制文件夹。</p>
         <label class="field check"><input type="checkbox" id="backup-include-secrets"> <span>备份里顺带包含本机 API Key 与平台 Cookie（分享给他人时请勿勾选）</span></label>
@@ -1258,6 +1275,12 @@
         </div>
       </div>
     </div>
+  </dialog>
+
+  <dialog id="lightbox" class="lightbox-dialog" closedby="any" aria-label="查看大图">
+    <button type="button" class="icon-btn lightbox-close" id="lightbox-close" aria-label="关闭大图">×</button>
+    <img id="lightbox-img" alt="">
+    <p id="lightbox-cap" class="lightbox-cap"></p>
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
