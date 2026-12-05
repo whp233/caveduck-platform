@@ -38,6 +38,161 @@ const fileInput = $('#file');
 const messagesEl = $('#messages');
 const inputEl = $('#input');
 
+// ---- M19 输入与聊天体验增强状态 ----
+const SEND_MODE_KEY = 'caveduck.sendMode';
+const CHAT_LAYOUT_KEY = 'caveduck.chatLayout';
+const DRAFT_PREFIX = 'caveduck.draft.';
+const isTouchDevice = () => window.matchMedia?.('(max-width: 900px), (pointer: coarse)')?.matches ?? false;
+let imeComposing = false;
+let sendMode = (() => {
+  try {
+    const saved = localStorage.getItem(SEND_MODE_KEY);
+    if (saved === 'enter' || saved === 'ctrl-enter') return saved;
+  } catch { /* ignore */ }
+  return isTouchDevice() ? 'ctrl-enter' : 'enter';
+})();
+let chatLayout = (() => {
+  try {
+    const saved = localStorage.getItem(CHAT_LAYOUT_KEY);
+    if (saved === 'bubble' || saved === 'book') return saved;
+  } catch { /* ignore */ }
+  return 'bubble';
+})();
+
+function autoResizeTextarea(area, maxH = 220) {
+  if (!area) return;
+  if (!area.value) {
+    area.style.height = '';
+    return;
+  }
+  area.style.height = 'auto';
+  area.style.height = `${Math.min(area.scrollHeight, maxH)}px`;
+}
+
+function saveDraft(chatId, text) {
+  if (!chatId) return;
+  try {
+    if (text) localStorage.setItem(`${DRAFT_PREFIX}${chatId}`, text);
+    else localStorage.removeItem(`${DRAFT_PREFIX}${chatId}`);
+  } catch { /* quota */ }
+}
+
+function loadDraft(chatId) {
+  if (!chatId) return '';
+  try { return localStorage.getItem(`${DRAFT_PREFIX}${chatId}`) || ''; } catch { return ''; }
+}
+
+function applySendModeUI() {
+  const btn = $('#send-mode-toggle');
+  const hint = $('#composer-hint-text');
+  if (btn) btn.textContent = sendMode === 'enter' ? 'Enter 发送' : 'Ctrl+Enter 发送';
+  if (hint) {
+    hint.textContent = sendMode === 'enter'
+      ? 'Shift + Enter 换行 · 选中按 * 或 「 包裹'
+      : 'Enter 换行 · Ctrl/⌘ + Enter 发送 · 选中按 * 或 「 包裹';
+  }
+}
+
+function applyChatLayoutUI() {
+  document.documentElement.dataset.chatLayout = chatLayout;
+  const btn = $('#chat-layout-toggle');
+  if (btn) btn.textContent = chatLayout === 'bubble' ? '气泡模式' : '书页模式';
+}
+
+function updateScrollBottomBtn({ hasNew = false } = {}) {
+  const btn = $('#scroll-bottom-btn');
+  if (!btn) return;
+  const show = !state.stickToBottom && messagesEl.scrollHeight > messagesEl.clientHeight + 120;
+  btn.hidden = !show;
+  if (!show) {
+    btn.classList.remove('has-new');
+    btn.textContent = '↓ 回到底部';
+  } else if (hasNew) {
+    btn.classList.add('has-new');
+    btn.textContent = '↓ 新回复';
+  }
+}
+
+function mountThinkingStatus(label = '正在整理记忆与上下文…') {
+  let box = $('#thinking');
+  if (!box) {
+    box = el('div', { class: 'thinking-status', id: 'thinking' },
+      el('span', { class: 'thinking-dots', 'aria-hidden': 'true' }, el('i'), el('i'), el('i')),
+      el('span', { class: 'thinking-label', text: label }));
+    messagesEl.append(box);
+  } else {
+    const lbl = box.querySelector('.thinking-label');
+    if (lbl) lbl.textContent = label;
+  }
+  return box;
+}
+
+function setThinkingStatus(label) {
+  const box = $('#thinking');
+  const lbl = box?.querySelector('.thinking-label');
+  if (lbl) lbl.textContent = label;
+}
+
+function removeThinkingStatus() {
+  $('#thinking')?.remove();
+}
+
+/**
+ * 流式增量 Markdown 渲染器（rAF 节流）：
+ * 实时隐藏末尾正在输出的 ```state ... JSON 块与 [mood:...] 标签，
+ * 让玩家在流式过程中直接看到最终排版，消除结束瞬间整屏突变。
+ */
+function createStreamRenderer(bubbleEl, onAfterPaint = null) {
+  let pendingText = null;
+  let rafId = 0;
+
+  const paint = (rawText) => {
+    let working = String(rawText ?? '');
+    let updatingState = false;
+    // 识别并折叠末尾正在吐的 ```state 块（无论是否已闭合）
+    const stateStart = working.search(/```(?:state|json)/i);
+    if (stateStart >= 0) {
+      working = working.slice(0, stateStart).trimEnd();
+      updatingState = true;
+    }
+    working = working.replace(/\[(?:mood|expr|expression|表情)\s*[:：]\s*[^\]]+\]/gi, '').trimEnd();
+    const cleaned = applyDisplayRegex(working, 'char');
+    bubbleEl.classList.add('md-body');
+    bubbleEl.innerHTML = renderMarkdownHtml(cleaned);
+    wrapDialogue(bubbleEl);
+    if (updatingState) {
+      bubbleEl.append(el('div', { class: 'stream-state-pill', text: '正在更新角色状态…' }));
+    }
+    if (onAfterPaint) onAfterPaint();
+  };
+
+  return {
+    update(rawText) {
+      pendingText = rawText;
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (pendingText !== null) {
+          const snap = pendingText;
+          pendingText = null;
+          paint(snap);
+        }
+      });
+    },
+    flush() {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (pendingText !== null) {
+        const snap = pendingText;
+        pendingText = null;
+        paint(snap);
+      }
+    },
+  };
+}
+
 // ---------------------------------------------------------------- 小工具
 let toastTimer = null;
 function say(msg, isErr = false) {
@@ -1183,7 +1338,10 @@ async function showChat(chatId) {
     renderMessages(chat.messages ?? []);
     paintWidget(chat.state);
     updateMeta(chat);
+    inputEl.value = loadDraft(chatId);
+    autoResizeTextarea(inputEl);
     syncSendState();
+    updateScrollBottomBtn();
     if (!window.matchMedia('(max-width: 900px)').matches) inputEl.focus();
   } catch (err) {
     messagesEl.replaceChildren(el('p', { class: 'notice', text: err.message }));
@@ -1706,53 +1864,95 @@ function bubble(m, { last = false } = {}) {
       el('span', { text: m.meta.translation.text })));
   }
 
-  const node = el('div', { class: `msg ${role}`, dataset: { id: m.id ?? '' } }, ...kids);
+  const node = el('div', {
+    class: `msg ${role}`,
+    dataset: { id: m.id ?? '', ...(last ? { last: '1' } : {}) },
+  });
 
-  if (m.id) {
+  const makeFoot = () => {
+    if (!m.id) return null;
     const actions = [];
+    const moreItems = [];
     const variants = Array.isArray(m.meta?.variants) ? m.meta.variants : [];
-    const vIdx = Number.isInteger(m.meta?.variantIndex) ? m.meta.variantIndex : Math.max(0, variants.length - 1);
+    const totalVars = Math.max(1, variants.length);
+    const vIdx = variants.length
+      ? (Number.isInteger(m.meta?.variantIndex) ? m.meta.variantIndex : variants.length - 1)
+      : 0;
     if (variants.length > 1) node.dataset.hasVariants = '1';
+    const hasUser = (state.chat?.messages ?? []).some((x) => x.role === 'user');
+
+    const closeMenu = (btn) => btn?.closest('.msg-more')?.removeAttribute('open');
+    const menuBtn = (text, fn, cls = '') => {
+      const b = el('button', { class: `link-btn ${cls}`.trim(), type: 'button', text });
+      b.addEventListener('click', () => { closeMenu(b); fn(b); });
+      return b;
+    };
 
     if (role === 'assistant') {
-      if (variants.length > 1) {
+      // 酒馆式 Swipe：最后一条在末尾点 ▶ 直接保留原稿并生成新变体
+      if (variants.length > 1 || (last && hasUser)) {
+        const atEnd = vIdx >= totalVars - 1;
         actions.push(el('span', { class: 'variant-pager' },
           el('button', {
             class: 'link-btn',
             type: 'button',
             text: '◀',
-            'aria-label': '上一分支',
-            onclick: () => selectVariant(m.id, (vIdx - 1 + variants.length) % variants.length),
+            disabled: variants.length <= 1 ? 'disabled' : null,
+            title: '上一条变体',
+            'aria-label': '上一条变体',
+            onclick: () => {
+              if (variants.length > 1) selectVariant(m.id, (vIdx - 1 + variants.length) % variants.length);
+            },
           }),
-          el('span', { text: `${vIdx + 1}/${variants.length}` }),
+          el('span', { class: 'variant-count', text: `${vIdx + 1}/${totalVars}` }),
           el('button', {
             class: 'link-btn',
             type: 'button',
-            text: '▶',
-            'aria-label': '下一分支',
-            onclick: () => selectVariant(m.id, (vIdx + 1) % variants.length),
+            text: atEnd && last && hasUser ? '▶+' : '▶',
+            title: atEnd && last && hasUser ? '保留原稿并刷一条新回复' : '下一条变体',
+            'aria-label': atEnd && last && hasUser ? '刷一条新回复' : '下一条变体',
+            onclick: () => {
+              if (atEnd && last && hasUser) branchReply(m.id);
+              else if (variants.length > 1) selectVariant(m.id, (vIdx + 1) % variants.length);
+            },
           })));
       }
-      if (last && (state.chat?.messages ?? []).some((x) => x.role === 'user')) {
-        actions.push(el('button', { class: 'link-btn', type: 'button', text: '新分支', onclick: () => branchReply(m.id) }));
-      }
-      actions.push(el('button', { class: 'link-btn', type: 'button', text: '编辑', onclick: () => startEdit(node, m) }));
-      actions.push(el('button', { class: 'link-btn', type: 'button', text: '重生成', onclick: () => regenerate(m.id) }));
       if (last) actions.push(el('button', { class: 'link-btn', type: 'button', text: '续写', onclick: () => continueReply() }));
-      const ttsBtn = el('button', { class: 'link-btn', type: 'button', text: '朗读' });
-      ttsBtn.addEventListener('click', () => speakText(renderedBody, ttsBtn, m.characterId));
-      actions.push(ttsBtn);
-      actions.push(el('button', { class: 'link-btn', type: 'button', text: m.meta?.translation ? '重译' : '翻译', onclick: () => translateMsg(m.id, !!m.meta?.translation) }));
+      actions.push(el('button', { class: 'link-btn', type: 'button', text: '编辑', onclick: () => startEdit(node, m, { last }) }));
+      actions.push(el('button', { class: 'link-btn', type: 'button', text: '复制', onclick: () => copyText(body) }));
+
+      moreItems.push(menuBtn('重生成（覆写）', () => regenerate(m.id)));
+      moreItems.push(menuBtn('朗读', (b) => speakText(renderedBody, b, m.characterId)));
+      moreItems.push(menuBtn(m.meta?.translation ? '重新翻译' : '翻译', () => translateMsg(m.id, !!m.meta?.translation)));
+      moreItems.push(menuBtn('删除', () => deleteMsg(m.id), 'danger'));
     } else {
-      actions.push(el('button', { class: 'link-btn', type: 'button', text: '编辑', onclick: () => startEdit(node, m) }));
-      actions.push(el('button', { class: 'link-btn', type: 'button', text: '从这重来', onclick: () => regenerate(m.id, { fromUser: true }) }));
-      actions.push(el('button', { class: 'link-btn', type: 'button', text: m.meta?.translation ? '重译' : '翻译', onclick: () => translateMsg(m.id, !!m.meta?.translation) }));
+      actions.push(el('button', { class: 'link-btn', type: 'button', text: '编辑', onclick: () => startEdit(node, m, { last }) }));
+      actions.push(el('button', { class: 'link-btn', type: 'button', text: '复制', onclick: () => copyText(body) }));
+      moreItems.push(menuBtn('从这重来', () => regenerate(m.id, { fromUser: true })));
+      moreItems.push(menuBtn(m.meta?.translation ? '重新翻译' : '翻译', () => translateMsg(m.id, !!m.meta?.translation)));
+      moreItems.push(menuBtn('删除', () => deleteMsg(m.id), 'danger'));
     }
-    actions.push(el('button', { class: 'link-btn', type: 'button', text: '删除', onclick: () => deleteMsg(m.id) }));
-    actions.push(el('button', { class: 'link-btn', type: 'button', text: '复制', onclick: () => copyText(body) }));
-    node.append(el('div', { class: 'msg-foot' },
+
+    const more = el('details', { class: 'msg-more' },
+      el('summary', { class: 'link-btn', title: '更多操作', 'aria-label': '更多操作', text: '···' }),
+      el('div', { class: 'msg-more-menu' }, ...moreItems));
+
+    return el('div', { class: 'msg-foot' },
       el('span', { class: 'stamp', text: m.createdAt ? fmtTime(m.createdAt) : '' }),
-      ...actions));
+      ...actions,
+      more);
+  };
+
+  const foot = makeFoot();
+  if (foot) kids.push(foot);
+
+  if (role === 'assistant') {
+    const avatarUrl = m.speakerAvatarUrl || state.chat?.avatarUrl || null;
+    const avatarEl = el('div', { class: 'msg-avatar', 'aria-hidden': 'true' },
+      avatarUrl ? el('img', { src: avatarUrl, alt: speakerLabel, loading: 'lazy' }) : speakerLabel.slice(0, 1));
+    node.append(el('div', { class: 'msg-row' }, avatarEl, el('div', { class: 'msg-col' }, ...kids)));
+  } else {
+    node.append(...kids);
   }
   return node;
 }
@@ -1818,34 +2018,76 @@ function renderMessages(list, { preserveScroll = false } = {}) {
       el('p', { text: '开场白、场景和角色设定已经在提示词里了。直接说第一句话就行；还没配模型的话，点右上角「模型」。' })));
   }
   list.forEach((m, i) => messagesEl.append(bubble(m, { last: i === list.length - 1 && m.role === 'assistant' })));
-  const choiceBar = $('#choice-deck-bar');
-  if (choiceBar) {
-    const lastAst = [...list].reverse().find((x) => x.role === 'assistant');
-    const deck = lastAst ? extractChoiceDeckOptions(lastAst.body || lastAst.raw || '') : { options: [] };
-    choiceBar.hidden = !deck.options.length;
-    choiceBar.replaceChildren(...deck.options.map((opt) => el('button', {
-      type: 'button',
-      class: 'chip',
-      text: opt,
-      onclick: () => {
-        inputEl.value = opt;
-        syncSendState();
-        inputEl.focus();
-      },
-    })));
-  }
+  renderChoiceDeck(list);
   if (preserveScroll) messagesEl.scrollTop = prevTop;
   else scrollToBottom(true);
 }
 
 function scrollToBottom(force = false) {
-  if (!force && !state.stickToBottom) return;
+  if (force) state.stickToBottom = true;
+  if (!force && !state.stickToBottom) {
+    updateScrollBottomBtn({ hasNew: true });
+    return;
+  }
   messagesEl.scrollTop = messagesEl.scrollHeight;
+  updateScrollBottomBtn();
+}
+
+function renderChoiceDeck(list = []) {
+  const choiceBar = $('#choice-deck-bar');
+  if (!choiceBar) return;
+  const lastAst = [...list].reverse().find((x) => x.role === 'assistant');
+  const deck = lastAst ? extractChoiceDeckOptions(lastAst.body || lastAst.raw || '') : { options: [] };
+  choiceBar.hidden = !deck.options.length;
+  choiceBar.replaceChildren(...deck.options.map((opt) => el('button', {
+    type: 'button',
+    class: 'chip',
+    text: opt,
+    onclick: () => {
+      inputEl.value = opt;
+      autoResizeTextarea(inputEl);
+      syncSendState();
+      inputEl.focus();
+    },
+  })));
+}
+
+/** 局部更新单条消息 DOM 与内存列表，避免流式结束/编辑/切换分支时整屏重建闪烁。 */
+function syncSingleMessageNode(msg, { replaceEl = null, isLast = null } = {}) {
+  if (!msg || !msg.id) return false;
+  if (!state.chat) return false;
+  const list = state.chat.messages ?? (state.chat.messages = []);
+  const prevLast = list.at(-1);
+  const idx = list.findIndex((x) => x.id === msg.id);
+  if (idx >= 0) list[idx] = msg;
+  else {
+    list.push(msg);
+    state.chat.totalMessages = (state.chat.totalMessages ?? list.length - 1) + 1;
+  }
+  const computedLast = isLast ?? (list.at(-1)?.id === msg.id && msg.role === 'assistant');
+
+  // 如果之前最后一条助手消息不再是最后一条，静默重绘那一条以移除「续写/刷卡」按钮
+  if (prevLast && prevLast.id !== msg.id && prevLast.role === 'assistant') {
+    const prevNode = $(`.msg[data-id="${prevLast.id}"]`, messagesEl);
+    if (prevNode) prevNode.replaceWith(bubble(prevLast, { last: false }));
+  }
+
+  const nextNode = bubble(msg, { last: computedLast });
+  const existing = replaceEl || $(`.msg[data-id="${msg.id}"]`, messagesEl);
+  if (existing && existing.parentNode === messagesEl) {
+    existing.replaceWith(nextNode);
+  } else {
+    messagesEl.append(nextNode);
+  }
+  renderChoiceDeck(list);
+  updateMeta(state.chat);
+  return true;
 }
 
 messagesEl.addEventListener('scroll', () => {
   const gap = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
   state.stickToBottom = gap < 80;
+  updateScrollBottomBtn();
 });
 
 function setStreaming(on) {
@@ -1913,13 +2155,20 @@ function streamSend(chatId, payload, onEvent) {
 }
 
 /** 挂一个「正在生成」的助手气泡（可带思考块与说话人名）。返回 { node, bubble }。 */
-function mountAssistantTurn(speakerName = '') {
-  const bubble = el('div', { class: 'bubble', text: '' });
+function mountAssistantTurn(speakerName = '', avatarUrl = null) {
+  const label = speakerName || state.chat?.characterName || '角色';
+  const resolvedAvatar = avatarUrl || state.chat?.avatarUrl || null;
+  const bubbleEl = el('div', { class: 'bubble md-body', text: '' });
+  const col = el('div', { class: 'msg-col' },
+    el('div', { class: 'who', text: label }),
+    bubbleEl);
+  const avatarEl = el('div', { class: 'msg-avatar', 'aria-hidden': 'true' },
+    resolvedAvatar ? el('img', { src: resolvedAvatar, alt: label }) : label.slice(0, 1));
   const node = el('div', { class: 'msg assistant streaming' },
-    el('div', { class: 'who', text: speakerName || state.chat?.characterName || '角色' }),
-    bubble);
+    el('div', { class: 'msg-row' }, avatarEl, col));
   messagesEl.append(node);
-  return { node, bubble };
+  const renderer = createStreamRenderer(bubbleEl, () => scrollToBottom());
+  return { node, col, bubble: bubbleEl, renderer };
 }
 
 /**
@@ -1932,7 +2181,7 @@ function appendReasoning(turn, text) {
     const pre = el('pre');
     box = el('details', { class: 'thinking', open: '' }, el('summary', { text: '思考中…' }), pre);
     box._pre = pre;
-    turn.node.insertBefore(box, turn.bubble);
+    (turn.col || turn.node).insertBefore(box, turn.bubble);
   }
   box._pre.textContent += text;
   box.querySelector('summary').textContent = `思考过程 · ${box._pre.textContent.length} 字`;
@@ -1955,9 +2204,12 @@ async function regenerate(messageId, { fromUser = false, skipConfirm = false } =
     }
   }
   setStreaming(true);
+  mountThinkingStatus('正在重新构思回复…');
+  scrollToBottom(true);
   let failed = null;
   let turn = null;
   let text = '';
+  let finalMsg = null;
 
   try {
     await streamRequest(`/api/chats/${encodeURIComponent(state.chatId)}/regenerate`, { messageId, fromUser }, (type, ev) => {
@@ -1965,15 +2217,27 @@ async function regenerate(messageId, { fromUser = false, skipConfirm = false } =
         $$('.msg[data-id]', messagesEl).forEach((n) => {
           if (Number(n.dataset.id) >= ev.removedFrom) n.remove();
         });
+        if (state.chat?.messages) {
+          state.chat.messages = state.chat.messages.filter((m) => Number(m.id) < ev.removedFrom);
+        }
+      } else if (type === 'prompt') {
+        renderPromptReport(ev.report);
+        setThinkingStatus('等待模型首字…');
       } else if (type === 'reasoning') {
-        if (!turn) turn = mountAssistantTurn();
+        if (!turn) { removeThinkingStatus(); turn = mountAssistantTurn(); }
         appendReasoning(turn, ev.text);
         scrollToBottom();
       } else if (type === 'delta') {
-        if (!turn) turn = mountAssistantTurn();
+        if (!turn) { removeThinkingStatus(); turn = mountAssistantTurn(); }
         text += ev.text;
-        turn.bubble.textContent = text;
-        scrollToBottom();
+        turn.renderer.update(text);
+      } else if (type === 'state') {
+        paintWidget(ev.state);
+        if (state.chat) state.chat.state = ev.state;
+      } else if (type === 'mood') {
+        updateSpriteBadge(ev.mood, ev.url);
+      } else if (type === 'message' && ev.message) {
+        finalMsg = ev.message;
       } else if (type === 'error') {
         failed = ev.message;
       }
@@ -1982,9 +2246,16 @@ async function regenerate(messageId, { fromUser = false, skipConfirm = false } =
     failed = err.name === 'AbortError' ? null : err.message;
   } finally {
     state.controller = null;
+    removeThinkingStatus();
+    turn?.renderer?.flush();
     setStreaming(false);
     if (failed) messagesEl.append(el('div', { class: 'notice', text: `出错了：${failed}` }));
-    await refreshChat();
+    if (!failed && finalMsg && turn) {
+      syncSingleMessageNode(finalMsg, { replaceEl: turn.node, isLast: true });
+      if (state.stickToBottom) scrollToBottom();
+    } else {
+      await refreshChat();
+    }
   }
 }
 
@@ -1993,44 +2264,74 @@ async function branchReply(messageId) {
   if (state.streaming || !state.chatId) return;
   const target = $(`.msg.assistant[data-id="${messageId}"]`, messagesEl) ?? $$('.msg.assistant', messagesEl).at(-1);
   const targetBubble = target?.querySelector('.bubble');
+  const targetCol = target?.querySelector('.msg-col') || target;
   target?.querySelector('.thinking')?.remove();
+  const renderer = targetBubble ? createStreamRenderer(targetBubble, () => scrollToBottom()) : null;
   setStreaming(true);
+  mountThinkingStatus('正在生成新分支…');
+  scrollToBottom(true);
   let failed = null;
   let text = '';
+  let finalMsg = null;
   try {
     await streamRequest(`/api/chats/${encodeURIComponent(state.chatId)}/messages/${messageId}/variant`, {}, (type, ev) => {
-      if (type === 'prompt') renderPromptReport(ev.report);
-      else if (type === 'reasoning') {
-        if (target && targetBubble) appendReasoning({ node: target, bubble: targetBubble }, ev.text);
+      if (type === 'prompt') {
+        renderPromptReport(ev.report);
+        setThinkingStatus('等待模型首字…');
+      } else if (type === 'reasoning') {
+        removeThinkingStatus();
+        if (target && targetBubble) appendReasoning({ node: target, col: targetCol, bubble: targetBubble }, ev.text);
         target?.classList.add('streaming');
         scrollToBottom();
       } else if (type === 'delta') {
+        removeThinkingStatus();
         text += ev.text;
-        if (targetBubble) targetBubble.textContent = text;
+        renderer?.update(text);
         target?.classList.add('streaming');
-        scrollToBottom();
+      } else if (type === 'state') {
+        paintWidget(ev.state);
+        if (state.chat) state.chat.state = ev.state;
+      } else if (type === 'mood') {
+        updateSpriteBadge(ev.mood, ev.url);
+      } else if (type === 'message' && ev.message) {
+        finalMsg = ev.message;
       } else if (type === 'error') failed = ev.message;
     });
   } catch (err) {
     failed = err.name === 'AbortError' ? null : err.message;
   } finally {
     state.controller = null;
+    removeThinkingStatus();
+    renderer?.flush();
     target?.classList.remove('streaming');
     setStreaming(false);
     if (failed) say(failed, true);
-    await refreshChat();
+    if (!failed && finalMsg) {
+      syncSingleMessageNode(finalMsg, { replaceEl: target, isLast: true });
+      if (state.stickToBottom) scrollToBottom();
+    } else {
+      await refreshChat();
+    }
   }
 }
 
 async function selectVariant(messageId, index) {
   if (state.streaming || !state.chatId) return;
   try {
-    await api(`/api/chats/${encodeURIComponent(state.chatId)}/messages/${messageId}/variant`, {
+    const res = await api(`/api/chats/${encodeURIComponent(state.chatId)}/messages/${messageId}/variant`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ index }),
     });
-    await refreshChat();
+    if (res?.state) {
+      if (state.chat) state.chat.state = res.state;
+      paintWidget(res.state);
+    }
+    if (res?.message) {
+      syncSingleMessageNode(res.message);
+    } else {
+      await refreshChat({ preserveScroll: true });
+    }
   } catch (err) { say(err.message, true); }
 }
 
@@ -2040,22 +2341,36 @@ async function continueReply() {
   const nodes = $$('.msg.assistant', messagesEl);
   const target = nodes.at(-1);
   const targetBubble = target?.querySelector('.bubble');
-  const baseText = targetBubble?.textContent ?? '';
+  const targetCol = target?.querySelector('.msg-col') || target;
+  const lastMsgObj = [...(state.chat?.messages ?? [])].reverse().find((m) => m.role === 'assistant');
+  const baseText = lastMsgObj?.body ?? targetBubble?.textContent ?? '';
+  const renderer = targetBubble ? createStreamRenderer(targetBubble, () => scrollToBottom()) : null;
   setStreaming(true);
+  mountThinkingStatus('正在续写…');
   let failed = null;
   let text = '';
+  let finalMsg = null;
 
   try {
     await streamRequest(`/api/chats/${encodeURIComponent(state.chatId)}/continue`, {}, (type, ev) => {
-      if (type === 'reasoning') {
-        if (target && targetBubble) appendReasoning({ node: target, bubble: targetBubble }, ev.text);
+      if (type === 'prompt') {
+        renderPromptReport(ev.report);
+        setThinkingStatus('等待模型续写…');
+      } else if (type === 'reasoning') {
+        removeThinkingStatus();
+        if (target && targetBubble) appendReasoning({ node: target, col: targetCol, bubble: targetBubble }, ev.text);
         target?.classList.add('streaming');
         scrollToBottom();
       } else if (type === 'delta') {
+        removeThinkingStatus();
         text += ev.text;
-        if (targetBubble) targetBubble.textContent = baseText + text;
+        renderer?.update(baseText + text);
         target?.classList.add('streaming');
-        scrollToBottom();
+      } else if (type === 'state') {
+        paintWidget(ev.state);
+        if (state.chat) state.chat.state = ev.state;
+      } else if (type === 'message' && ev.message) {
+        finalMsg = ev.message;
       } else if (type === 'error') {
         failed = ev.message;
       }
@@ -2064,44 +2379,56 @@ async function continueReply() {
     failed = err.name === 'AbortError' ? null : err.message;
   } finally {
     state.controller = null;
+    removeThinkingStatus();
+    renderer?.flush();
     target?.classList.remove('streaming');
     setStreaming(false);
     if (failed) messagesEl.append(el('div', { class: 'notice', text: `出错了：${failed}` }));
-    await refreshChat();
+    if (!failed && finalMsg) {
+      syncSingleMessageNode(finalMsg, { replaceEl: target, isLast: true });
+      if (state.stickToBottom) scrollToBottom();
+    } else {
+      await refreshChat();
+    }
   }
 }
 
 /** 原地编辑一条消息，保存后可选择从这里重生成。 */
-function startEdit(node, message) {
+function startEdit(node, message, { last = false } = {}) {
   const bubbleEl = node.querySelector('.bubble');
   if (!bubbleEl || node.querySelector('.bubble-edit')) return;
   const area = el('textarea', { class: 'bubble-edit', rows: '3' });
   area.value = message.body ?? '';
+  const cancelEdit = () => {
+    node.replaceWith(bubble(message, { last }));
+  };
   const doSave = async () => {
     const body = area.value.trim();
     if (!body) { say('正文不能为空', true); return; }
     try {
-      await api(`/api/chats/${encodeURIComponent(state.chatId)}/messages/${message.id}`, {
+      const updated = await api(`/api/chats/${encodeURIComponent(state.chatId)}/messages/${message.id}`, {
         method: 'PATCH',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ body }),
       });
-      await refreshChat({ preserveScroll: true });
+      syncSingleMessageNode(updated || { ...message, body }, { replaceEl: node, isLast: last });
       say('已保存');
       if (message.role === 'user' && await askConfirm('要从这条重新生成后面的回复吗？', { title: '重新生成', okText: '重新生成' })) {
         await regenerate(message.id, { fromUser: true, skipConfirm: true });
       }
     } catch (err) { say(err.message, true); }
   };
+  area.addEventListener('input', () => autoResizeTextarea(area, Math.round(window.innerHeight * 0.5)));
   area.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { e.preventDefault(); refreshChat({ preserveScroll: true }); }
+    if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
     else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); doSave(); }
   });
   const actions = el('div', { class: 'edit-actions' },
-    el('button', { class: 'btn small primary', type: 'button', text: '保存', onclick: doSave }),
-    el('button', { class: 'btn small', type: 'button', text: '取消', onclick: () => refreshChat({ preserveScroll: true }) }));
+    el('button', { class: 'btn small primary', type: 'button', text: '保存 (Ctrl+Enter)', onclick: doSave }),
+    el('button', { class: 'btn small', type: 'button', text: '取消 (Esc)', onclick: cancelEdit }));
 
   bubbleEl.replaceWith(el('div', { class: 'bubble editing' }, area, actions));
+  autoResizeTextarea(area, Math.round(window.innerHeight * 0.5));
   area.focus();
   area.setSelectionRange(area.value.length, area.value.length);
 }
@@ -2180,12 +2507,15 @@ async function refreshQuickRepliesBar() {
       }
     },
   }));
-  chips.push(el('button', {
-    type: 'button',
-    class: 'btn tiny ghost',
-    text: '+ 快捷/预设',
-    onclick: () => openExtensionsDialog('qr'),
-  }));
+  bar.hidden = !chips.length;
+  if (chips.length) {
+    chips.push(el('button', {
+      type: 'button',
+      class: 'btn tiny ghost',
+      text: '+ 管理',
+      onclick: () => openExtensionsDialog('qr'),
+    }));
+  }
   bar.replaceChildren(...chips);
 }
 
@@ -2255,7 +2585,10 @@ async function send() {
   }
 
   const outboundAttachments = [...state.attachments];
+  const currentChatId = state.chatId;
   inputEl.value = '';
+  saveDraft(currentChatId, '');
+  autoResizeTextarea(inputEl);
   state.attachments = [];
   renderAttachStrip();
   syncSendState();
@@ -2268,8 +2601,8 @@ async function send() {
       ? [el('div', { class: 'msg-attachments' }, ...outboundAttachments.filter((a) => a.url).map((a) => el('img', { src: a.url, alt: a.name })))]
       : []),
     el('div', { class: 'bubble', text: sendContent || '[图片]' }));
-  const waiting = el('div', { class: 'chat-hint', id: 'thinking' }, el('p', { class: 'dim', text: '…' }));
-  messagesEl.append(placeholder, waiting);
+  messagesEl.append(placeholder);
+  mountThinkingStatus('正在整理记忆与上下文…');
   scrollToBottom(true);
 
   let turn = null;
@@ -2277,63 +2610,82 @@ async function send() {
   let failed = null;
   let userSaved = false;
   let lastSpeakerName = '';
+  let lastSpeakerAvatar = null;
   let lastFinishedText = '';
+  let turnCount = 0;
+  let latestAssistantMsg = null;
 
   try {
-    await streamSend(state.chatId, {
+    await streamSend(currentChatId, {
       content: sendContent,
       attachments: outboundAttachments,
       manualDirectorNote,
     }, (type, ev) => {
       if (type === 'user' && ev.message) {
         userSaved = true;
-        placeholder.dataset.id = ev.message.id;
-        placeholder.append(el('div', { class: 'stamp', text: fmtTime(ev.message.createdAt) }));
+        syncSingleMessageNode(ev.message, { replaceEl: placeholder, isLast: false });
       } else if (type === 'turn_start') {
         lastSpeakerName = ev.speakerName || '';
+        lastSpeakerAvatar = ev.avatarUrl || null;
         turn = null;
         text = '';
+        turnCount++;
+        mountThinkingStatus(`${lastSpeakerName || '角色'} 准备发言…`);
       } else if (type === 'retry') {
+        setThinkingStatus(ev.reason || '连接波动，正在自动重试…');
         say(ev.reason || '正在自动重试…');
       } else if (type === 'prompt') {
         renderPromptReport(ev.report);
-        $('#thinking')?.remove();
+        setThinkingStatus('等待模型首字…');
       } else if (type === 'reasoning') {
-        if (!turn) { $('#thinking')?.remove(); turn = mountAssistantTurn(lastSpeakerName); }
+        if (!turn) { removeThinkingStatus(); turn = mountAssistantTurn(lastSpeakerName, lastSpeakerAvatar); }
         appendReasoning(turn, ev.text);
         scrollToBottom();
       } else if (type === 'delta') {
-        if (!turn) { $('#thinking')?.remove(); turn = mountAssistantTurn(lastSpeakerName); }
+        if (!turn) { removeThinkingStatus(); turn = mountAssistantTurn(lastSpeakerName, lastSpeakerAvatar); }
         text += ev.text;
         lastFinishedText = text;
-        turn.bubble.textContent = text;
-        scrollToBottom();
+        turn.renderer.update(text);
       } else if (type === 'mood') {
         updateSpriteBadge(ev.mood, ev.url);
       } else if (type === 'error') {
         failed = ev.message;
       } else if (type === 'state') {
         paintWidget(ev.state);
+        if (state.chat) state.chat.state = ev.state;
         if (ev.dropped?.length) console.warn('状态字段被丢弃：', ev.dropped);
-      } else if (type === 'message' && ev.message?.body) {
-        lastFinishedText = ev.message.body;
+      } else if (type === 'message' && ev.message) {
+        latestAssistantMsg = ev.message;
+        if (ev.message.body) lastFinishedText = ev.message.body;
+        if (turn) {
+          turn.renderer.flush();
+          syncSingleMessageNode(ev.message, { replaceEl: turn.node, isLast: true });
+          turn = null;
+        }
       }
     });
   } catch (err) {
     failed = err.name === 'AbortError' ? null : err.message;
   } finally {
     state.controller = null;
-    $('#thinking')?.remove();
+    removeThinkingStatus();
+    turn?.renderer?.flush();
     setStreaming(false);
     if (failed && !userSaved && !inputEl.value.trim()) {
       inputEl.value = sendContent;
+      saveDraft(currentChatId, sendContent);
+      autoResizeTextarea(inputEl);
       syncSendState();
     }
     if (failed) say(`出错了：${failed}`, true);
-    const fresh = await refreshChat();
-    if (state.stickToBottom) scrollToBottom();
-    if (!failed && fresh?.tts?.autoPlay && lastFinishedText) {
-      speakText(lastFinishedText, null, fresh.characterId);
+    if (failed || (!latestAssistantMsg && turnCount <= 1)) {
+      await refreshChat();
+    } else if (state.stickToBottom) {
+      scrollToBottom();
+    }
+    if (!isTouchDevice() && !failed) inputEl.focus();
+    if (!failed && state.chat?.tts?.autoPlay && lastFinishedText) {
+      speakText(lastFinishedText, null, state.chat.characterId);
     }
   }
 }
@@ -2369,7 +2721,7 @@ function renderPromptReport(report) {
     ...(report.segments ?? []).map((s) => `${s.kept ? '✔' : '✘'} ${String(s.key).padEnd(14)} ${String(s.tokens).padStart(6)} tok  ${s.cacheZone === 'dynamic' && report.cache?.mode === 'auto' ? '[尾] ' : ''}${s.reason ?? ''}`),
   ];
   if (report.dropped?.length) lines.push('', `因预算被丢：${report.dropped.join(', ')}`);
-  $('#prompt-report').textContent = lines.join('\n');
+  const pr = $('#prompt-report'); if (pr) pr.textContent = lines.join('\n');
 }
 
 /** 提示词全文检查器：把这一段真正发出去的内容摊开看（含被丢段的原文）。 */
@@ -4939,18 +5291,75 @@ $('#rail-open').addEventListener('click', openRail);
 $('#rail-close').addEventListener('click', closeRail);
 $('#scrim').addEventListener('click', closeRail);
 
-inputEl.addEventListener('input', () => {
-  syncSendState();
-  // field-sizing: content 已能自适应高度；只在老浏览器里用 JS 兜底
-  if (!window.CSS?.supports?.('field-sizing', 'content')) {
-    inputEl.style.height = 'auto';
-    inputEl.style.height = `${Math.min(inputEl.scrollHeight, 200)}px`;
-  }
+applySendModeUI();
+applyChatLayoutUI();
+
+$('#send-mode-toggle')?.addEventListener('click', () => {
+  sendMode = sendMode === 'enter' ? 'ctrl-enter' : 'enter';
+  try { localStorage.setItem(SEND_MODE_KEY, sendMode); } catch { /* ignore */ }
+  applySendModeUI();
+  say(sendMode === 'enter' ? '已切换：Enter 发送，Shift+Enter 换行' : '已切换：Enter 换行，Ctrl/⌘+Enter 发送');
 });
+
+$('#chat-layout-toggle')?.addEventListener('click', () => {
+  chatLayout = chatLayout === 'bubble' ? 'book' : 'bubble';
+  try { localStorage.setItem(CHAT_LAYOUT_KEY, chatLayout); } catch { /* ignore */ }
+  applyChatLayoutUI();
+});
+
+$('#scroll-bottom-btn')?.addEventListener('click', () => {
+  scrollToBottom(true);
+});
+
+// 点击空白处自动收起已打开的消息「更多」菜单
+document.addEventListener('click', (e) => {
+  $$('.msg-more[open]').forEach((d) => {
+    if (!d.contains(e.target)) d.removeAttribute('open');
+  });
+});
+
+inputEl.addEventListener('compositionstart', () => { imeComposing = true; });
+inputEl.addEventListener('compositionend', () => {
+  // 延迟一帧复位，兼容 Safari 上屏回车紧跟 keydown 的时序
+  setTimeout(() => { imeComposing = false; }, 0);
+});
+
+inputEl.addEventListener('input', () => {
+  saveDraft(state.chatId, inputEl.value);
+  autoResizeTextarea(inputEl);
+  syncSendState();
+});
+
+const RP_WRAP_PAIRS = { '*': ['*', '*'], '「': ['「', '」'], '(': ['(', ')'], '（': ['（', '）'], '"': ['"', '"'] };
 inputEl.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-    e.preventDefault();
-    send();
+  const isIme = imeComposing || e.isComposing || e.keyCode === 229;
+  if (isIme) return;
+
+  // 选中文字时按 * / 「 / ( / " 自动包裹，方便 RP 动作与对白输入
+  if (RP_WRAP_PAIRS[e.key] && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const start = inputEl.selectionStart;
+    const end = inputEl.selectionEnd;
+    if (start !== end) {
+      e.preventDefault();
+      const [openCh, closeCh] = RP_WRAP_PAIRS[e.key];
+      const selected = inputEl.value.slice(start, end);
+      inputEl.setRangeText(`${openCh}${selected}${closeCh}`, start, end, 'select');
+      inputEl.setSelectionRange(start + openCh.length, end + openCh.length);
+      saveDraft(state.chatId, inputEl.value);
+      autoResizeTextarea(inputEl);
+      syncSendState();
+      return;
+    }
+  }
+
+  if (e.key === 'Enter') {
+    const shouldSend = sendMode === 'enter'
+      ? (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey)
+      : (e.ctrlKey || e.metaKey);
+    if (shouldSend) {
+      e.preventDefault();
+      send();
+    }
   }
 });
 
@@ -4976,7 +5385,15 @@ window.addEventListener('drop', (e) => {
   e.preventDefault();
   dragDepth = 0;
   document.body.classList.remove('dragging');
-  importFiles(e.dataTransfer.files);
+  const files = [...(e.dataTransfer?.files ?? [])];
+  if (!files.length) return;
+  const inChat = !$('#view-chat')?.hidden && !!state.chatId;
+  const isCardFile = (f) => /\.(charx|json|jsonl|ndjson)$/i.test(f.name || '');
+  if (inChat && files.every((f) => !isCardFile(f))) {
+    uploadComposerFiles(files);
+  } else {
+    importFiles(files);
+  }
 });
 
 document.addEventListener('keydown', (e) => {

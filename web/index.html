@@ -205,6 +205,7 @@
           </div>
           <div class="chat-actions">
             <button id="chat-group-edit" class="btn ghost small" type="button" hidden>群成员</button>
+            <button id="prompt-inspect" class="btn ghost small" type="button" title="查看本轮提示词全文与 Token 预算"><span>预算</span><span id="prompt-pill" class="pill tiny" hidden></span></button>
             <button id="open-prefs" class="btn ghost small" type="button">偏好</button>
             <button id="open-memory" class="btn ghost small" type="button">记忆</button>
             <button id="export-chat" class="btn ghost small" type="button" title="导出为 JSONL（酒馆也能读）">导出</button>
@@ -232,22 +233,13 @@
         <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions"></div>
 
         <div class="composer-dock">
+          <button id="scroll-bottom-btn" class="scroll-bottom-btn" type="button" hidden aria-label="回到底部">↓ 回到底部</button>
           <div id="choice-deck-bar" class="choice-deck-bar" hidden></div>
-          <div id="quick-replies-bar" class="quick-replies-bar"></div>
+          <div id="quick-replies-bar" class="quick-replies-bar" hidden></div>
           <div id="attach-strip" class="attach-strip" hidden></div>
-          <details id="prompt-panel" class="prompt-panel">
-            <summary>
-              <span>提示词预算</span>
-              <span id="prompt-pill" class="pill" hidden>—</span>
-              <button id="prompt-inspect" class="btn ghost tiny" type="button">看全文</button>
-            </summary>
-            <div id="prompt-bar" class="budget-bar" aria-hidden="true"></div>
-            <pre id="prompt-report">还没发送。</pre>
-          </details>
 
           <div class="composer">
-            <textarea id="input" rows="1" placeholder="说点什么…（支持 @角色名、/imagine 画画、/director、粘贴图片）" aria-label="消息内容" title="Enter 发送，Shift + Enter 换行"></textarea>
-            <span class="composer-hint">Enter 发送 · Shift + Enter 换行</span>
+            <textarea id="input" rows="1" placeholder="说点什么…（支持 @角色名、/imagine 画画、拖放或粘贴图片）" aria-label="消息内容"></textarea>
             <div class="composer-actions">
               <input id="attach-image-input" type="file" multiple accept="image/*,.txt,.md,.json,.csv,.log" hidden aria-label="附加图片或文本文件">
               <button id="attach-image-btn" class="btn ghost tiny" type="button" title="附带图片（多模态）或文本文件">附图</button>
@@ -259,6 +251,13 @@
                 <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="6" y="6" width="8" height="8" rx="1.5" /></svg>
               </button>
             </div>
+          </div>
+          <div class="composer-meta-row">
+            <div class="composer-meta-left">
+              <button id="send-mode-toggle" class="composer-meta-btn" type="button" title="切换发送快捷键">Enter 发送</button>
+              <button id="chat-layout-toggle" class="composer-meta-btn" type="button" title="切换对话气泡 / 书页阅读风格">气泡模式</button>
+            </div>
+            <span id="composer-hint-text" class="composer-meta-hint">Shift + Enter 换行 · 选中按 * 或 「 包裹</span>
           </div>
         </div>
       </section>

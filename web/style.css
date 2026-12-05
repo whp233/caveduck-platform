@@ -1101,7 +1101,6 @@ body.dragging::after {
   font-size: 15px; line-height: 1.6;
   resize: none;
   max-block-size: 200px;
-  field-sizing: content;
   outline: none;
 }
 .composer-actions { display: flex; gap: 6px; flex: none; }
@@ -1960,4 +1959,353 @@ html[data-theme="paper"] .composer { box-shadow: 0 18px 40px -28px rgba(74,55,35
 }
 @media (max-width: 540px) {
   .msg-attach-img { inline-size: 108px; block-size: 76px; }
+}
+
+/* ============================================================================
+   M19 Chat & Composer UX Overhaul
+   ============================================================================ */
+#prompt-inspect { display: inline-flex; align-items: center; gap: 5px; }
+#prompt-inspect .pill.tiny {
+  font-size: 11px;
+  padding: 1px 6px;
+  line-height: 1.4;
+}
+
+/* 聊天气泡与头像布局（默认气泡模式，可切换书页模式） */
+.messages {
+  padding-block: 22px 136px;
+  gap: 20px;
+}
+
+.msg {
+  max-inline-size: 700px;
+  inline-size: 100%;
+  margin-inline: auto;
+  padding-block-end: 0;
+}
+
+.msg-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-inline-size: 0;
+}
+
+.msg-avatar {
+  flex: none;
+  inline-size: 34px;
+  block-size: 34px;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  display: grid;
+  place-items: center;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--ink-2);
+  margin-block-start: 2px;
+}
+.msg-avatar img {
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.msg-col {
+  flex: 1;
+  min-inline-size: 0;
+  display: grid;
+  gap: 5px;
+}
+
+/* 默认：清晰区分双方的对话气泡模式 */
+.msg.user {
+  align-self: end;
+  justify-items: end;
+}
+.msg.user .who { display: none; }
+.msg.user .bubble {
+  max-inline-size: min(84%, 560px);
+  padding: 10px 15px;
+  border: 1px solid color-mix(in oklab, var(--brass) 28%, var(--line));
+  border-radius: 16px 16px 4px 16px;
+  background: color-mix(in oklab, var(--brass) 11%, var(--surface));
+  color: var(--ink);
+  font-size: 15.5px;
+  line-height: 1.75;
+}
+.msg.assistant .bubble {
+  color: var(--ink);
+}
+
+/* 书页阅读流模式（一键切换） */
+html[data-chat-layout="book"] .msg-avatar { display: none; }
+html[data-chat-layout="book"] .msg.user {
+  align-self: stretch;
+  justify-items: stretch;
+}
+html[data-chat-layout="book"] .msg.user .who { display: block; }
+html[data-chat-layout="book"] .msg.user .bubble {
+  max-inline-size: 680px;
+  padding: 2px 0 2px 16px;
+  border: 0;
+  border-inline-start: 2px solid color-mix(in oklab, var(--brass) 45%, transparent);
+  border-radius: 0;
+  background: none;
+}
+
+/* 操作栏移至消息底部：读完长文顺手点，不遮挡角色名 */
+.msg .msg-foot {
+  position: static;
+  inset: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  margin-block-start: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  backdrop-filter: none;
+  opacity: 0.42;
+  pointer-events: auto;
+  white-space: nowrap;
+  transition: opacity var(--dur) var(--ease);
+}
+.msg:hover .msg-foot,
+.msg:focus-within .msg-foot,
+.msg[data-last="1"] .msg-foot,
+.msg[data-has-variants="1"] .msg-foot {
+  opacity: 1;
+}
+.msg.user .msg-foot {
+  justify-content: flex-end;
+}
+
+.variant-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--surface);
+  font-size: var(--fs-micro);
+  color: var(--ink-2);
+  margin-inline-end: 4px;
+}
+.variant-pager .link-btn {
+  padding: 1px 5px;
+  line-height: 1.3;
+}
+.variant-pager .variant-count {
+  font-variant-numeric: tabular-nums;
+  padding-inline: 2px;
+}
+
+/* 低频操作收进“更多”弹出菜单 */
+.msg-more {
+  position: relative;
+  display: inline-block;
+}
+.msg-more > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.msg-more > summary::-webkit-details-marker { display: none; }
+.msg-more-menu {
+  position: absolute;
+  inset-block-end: calc(100% + 6px);
+  inset-inline-start: 0;
+  min-inline-size: 120px;
+  display: grid;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  box-shadow: 0 12px 28px -10px rgba(0, 0, 0, .42);
+  z-index: 20;
+}
+.msg.user .msg-more-menu {
+  inset-inline-start: auto;
+  inset-inline-end: 0;
+}
+.msg-more-menu .link-btn {
+  text-align: start;
+  padding: 6px 10px;
+  border-radius: var(--r-sm);
+  color: var(--ink);
+  font-size: var(--fs-xs);
+}
+.msg-more-menu .link-btn:hover {
+  background: var(--surface-2);
+}
+.msg-more-menu .link-btn.danger {
+  color: var(--danger);
+}
+
+/* 自动撑高的消息编辑框 */
+.bubble.editing {
+  inline-size: 100%;
+  max-inline-size: 100%;
+}
+.bubble-edit {
+  min-block-size: 84px;
+  max-block-size: 55vh;
+  resize: vertical;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  font-family: var(--font-reading);
+}
+
+/* 等待首字状态条（呼吸动效，替代冰冷静态 …） */
+.thinking-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: var(--fs-xs);
+  align-self: flex-start;
+  margin-inline: auto;
+  width: fit-content;
+}
+.thinking-dots {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+}
+.thinking-dots i {
+  display: block;
+  inline-size: 5px;
+  block-size: 5px;
+  border-radius: 50%;
+  background: var(--brass);
+  opacity: .3;
+  animation: think-pulse 1.2s infinite ease-in-out;
+}
+.thinking-dots i:nth-child(2) { animation-delay: .2s; }
+.thinking-dots i:nth-child(3) { animation-delay: .4s; }
+@keyframes think-pulse {
+  0%, 80%, 100% { opacity: .25; transform: scale(.85); }
+  40% { opacity: 1; transform: scale(1.1); }
+}
+
+/* 流式输出遇到末尾 state JSON 块时的优雅占位 */
+.stream-state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-block-start: 8px;
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  border: 1px dashed var(--line-strong);
+  background: var(--surface-2);
+  color: var(--ink-3);
+  font-family: var(--font);
+  font-size: var(--fs-micro);
+}
+
+/* 回到底部悬浮按钮 */
+.composer-dock {
+  position: sticky;
+  bottom: 0;
+  padding: 14px max(var(--pad-page), calc((100% - 720px) / 2)) 12px;
+  gap: 6px;
+}
+.scroll-bottom-btn {
+  position: absolute;
+  inset-block-start: -38px;
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  padding: 5px 13px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-strong);
+  background: color-mix(in oklab, var(--surface) 92%, transparent);
+  backdrop-filter: blur(12px);
+  color: var(--ink);
+  font-size: var(--fs-xs);
+  box-shadow: 0 8px 20px -8px rgba(0, 0, 0, .4);
+  cursor: pointer;
+  z-index: 5;
+  transition: transform var(--dur) var(--ease), border-color var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+.scroll-bottom-btn:hover {
+  transform: translateX(-50%) translateY(-2px);
+  border-color: var(--brass);
+  color: var(--brass);
+}
+.scroll-bottom-btn.has-new {
+  border-color: var(--brass);
+  color: var(--brass);
+}
+
+/* 修复输入区结构与自适应高度 */
+.composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 8px 10px 8px 14px;
+}
+.composer textarea {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  inline-size: auto;
+  min-block-size: 36px;
+  max-block-size: 220px;
+  overflow-y: auto;
+  padding: 7px 0;
+  line-height: 1.55;
+  font-size: 15px;
+}
+
+.composer-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-inline: 4px;
+  font-size: var(--fs-micro);
+  color: var(--ink-3);
+}
+.composer-meta-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.composer-meta-btn {
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink-3);
+  font-size: var(--fs-micro);
+  cursor: pointer;
+  transition: color var(--dur) var(--ease), border-color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+.composer-meta-btn:hover {
+  color: var(--ink);
+  border-color: var(--line-strong);
+  background: var(--surface);
+}
+.composer-meta-hint {
+  opacity: .75;
+  text-align: end;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 900px) {
+  .composer-meta-hint { display: none; }
+  .msg-avatar { inline-size: 28px; block-size: 28px; }
+  .msg-row { gap: 8px; }
+  .msg .msg-foot { opacity: .88; }
 }
