@@ -23,6 +23,7 @@ import {
   extractExpressionMap, normalizeEmotionName,
   extractSceneMediaList, normalizeSceneTag,
 } from '../core/expressions.js';
+import { buildCardGallery, buildGalleryStats } from '../core/gallery.js';
 import { unpackCharx } from '../core/charx.js';
 
 export const DEFAULT_DATA_DIR = path.join(import.meta.dirname, '..', '..', 'data');
@@ -129,12 +130,15 @@ export class Library {
     if (!row) return null;
     const character = chars.getCharacter(this.store.db, id);
     const check = validateCard(character.card);
+    const gallery = buildCardGallery(character.card, { avatarUrl: row.avatarUrl });
     return {
       ...row,
       card: character.card,
       check,
       expressions: extractExpressionMap(character.card),
       sceneMedia: extractSceneMediaList(character.card),
+      gallery,
+      galleryStats: buildGalleryStats(gallery),
       media: character.card?.data?.extensions?.caveduck?.media ?? null,
       sourceHtml: character.card?.data?.extensions?.caveduck?.source_html ?? null,
       voice: character.card?.data?.extensions?.caveduck?.voice ?? null,

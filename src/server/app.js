@@ -383,6 +383,16 @@ export function createServer({ library, chatService, deriveService, puller: cust
           const detail = library.detail(id);
           return detail ? sendJson(res, 200, detail) : sendError(res, 404, '角色不存在');
         }
+        if (sub === '/gallery' && method === 'GET') {
+          const detail = library.detail(id);
+          if (!detail) return sendError(res, 404, '角色不存在');
+          return sendJson(res, 200, {
+            id: detail.id,
+            name: detail.name,
+            items: detail.gallery ?? [],
+            stats: detail.galleryStats ?? { total: 0, unlocked: 0, locked: 0, restricted: 0, videos: 0, expressions: 0 },
+          });
+        }
         if (sub === '' && method === 'PATCH') {
           const body = await readJson(req);
           const updated = library.update(id, body);

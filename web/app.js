@@ -26,6 +26,7 @@ const state = {
   quickReplies: [],
   appSettings: {},
   activeAudio: null,
+  cardGallery: null,
 };
 
 const stage = $('#stage');
@@ -65,6 +66,36 @@ function el(tag, props = {}, ...kids) {
   return node;
 }
 
+// Caveduck StoredImage 式按需视频生命周期：仅在视口附近（rootMargin: 50px, threshold: 0.1）播，离屏暂停
+const coverVideoObserver = typeof IntersectionObserver !== 'undefined'
+  ? new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const video = entry.target;
+      if (!(video instanceof HTMLVideoElement)) continue;
+      if (entry.isIntersecting) {
+        if (!video.getAttribute('src') && video.dataset.lazySrc) {
+          video.src = video.dataset.lazySrc;
+        }
+        video.play().catch(() => {});
+      } else {
+        video.pause();
+      }
+    }
+  }, { rootMargin: '50px', threshold: 0.1 })
+  : null;
+
+function observeVideoPlayback(video, src) {
+  if (!(video instanceof HTMLVideoElement) || !src) return video;
+  if (coverVideoObserver) {
+    video.dataset.lazySrc = src;
+    video.src = src;
+    coverVideoObserver.observe(video);
+  } else {
+    video.src = src;
+  }
+  return video;
+}
+
 /**
  * Caveduck 式封面：一张逻辑图 = 视频 + 海报 + 静态图。
  * playVideo=true 时优先 <video autoplay muted loop playsinline poster>，
@@ -72,21 +103,21 @@ function el(tag, props = {}, ...kids) {
  */
 function coverNode(media, { className = '', alt = '', playVideo = false, fallbackUrl = '' } = {}) {
   const cover = media?.cover ?? null;
-  const posterUrl = cover?.poster?.url || cover?.static?.url || fallbackUrl || '';
+  const posterUrl = cover?.poster?.url || cover?.large?.url || cover?.standard?.url || cover?.static?.url || fallbackUrl || '';
   const videoUrl = cover?.video?.url || '';
   if (playVideo && videoUrl) {
     const video = el('video', {
       class: className || null,
-      src: videoUrl,
       poster: posterUrl || null,
       autoplay: 'autoplay',
       loop: 'loop',
       muted: 'muted',
       playsinline: 'playsinline',
+      preload: 'metadata',
     });
     video.muted = true;          // Chrome 只对静音视频放行自动播放
     video.autoplay = true;
-    return video;
+    return observeVideoPlayback(video, videoUrl);
   }
   if (posterUrl) return el('img', { class: className || null, src: posterUrl, alt, loading: 'lazy' });
   return null;
@@ -557,21 +588,350 @@ async function openCard(id) {
   }
 }
 
+function preloadAdjacentGalleryItems(items = [], index = 0, preloadsRef = []) {
+  preloadsRef.length = 0;
+  if (!Array.isArray(items) || items.length <= 1) return;
+  const unlockedIdx = items.map((it, i) => ((!it.locked && !it.restricted) ? i : -1)).filter((i) => i >= 0);
+  const pos = unlockedIdx.indexOf(index);
+  if (unlockedIdx.length <= 1 || pos < 0) return;
+  const targets = [
+    unlockedIdx[(pos - 1 + unlockedIdx.length) % unlockedIdx.length],
+    unlockedIdx[(pos + 1) % unlockedIdx.length],
+  ];
+  for (const idx of [...new Set(targets)]) {
+    if (idx === index) continue;
+    const it = items[idx];
+    const url = it?.largeUrl || it?.fullUrl || it?.posterUrl || '';
+    if (!url || it?.videoUrl) continue;
+    const img = new Image();
+    if (it.srcset) img.srcset = it.srcset;
+    img.src = url;
+    preloadsRef.push(img);
+  }
+}
+
+function galleryItemPreviewUrl(it = {}) {
+  return it.thumbUrl || it.posterUrl || it.fullUrl || it.largeUrl || it.videoUrl || '';
+}
+
+function galleryItemLightboxEntry(it = {}) {
+  return {
+    src: it.largeUrl || it.fullUrl || it.posterUrl || it.thumbUrl || '',
+    videoUrl: it.videoUrl || '',
+    poster: it.posterUrl || it.thumbUrl || '',
+    srcset: it.srcset || '',
+    caption: it.caption || '',
+  };
+}
+
+function openAlbumModal(d) {
+  const dlg = $('#album-dialog');
+  const gridEl = $('#album-grid');
+  const filtersEl = $('#album-filters');
+  const titleEl = $('#album-dialog-title');
+  const items = state.cardGallery?.items ?? [];
+  if (!dlg || !gridEl || !items.length) return;
+  if (titleEl) titleEl.textContent = `${d.name || '角色'} · 全部媒体 (${items.length})`;
+
+  let filter = 'all';
+  const cats = [
+    { key: 'all', label: `全部 (${items.length})` },
+    ...(items.some((x) => x.kind === 'expression') ? [{ key: 'expression', label: `表情 (${items.filter((x) => x.kind === 'expression').length})` }] : []),
+    ...(items.some((x) => x.kind === 'scene' || x.kind === 'snapshot') ? [{ key: 'scene', label: '场景/快照' }] : []),
+    ...(items.some((x) => x.locked || x.restricted) ? [{ key: 'locked', label: `未解锁 (${items.filter((x) => x.locked || x.restricted).length})` }] : []),
+  ];
+
+  const paintGrid = () => {
+    const filtered = items.filter((it) => {
+      if (filter === 'all') return true;
+      if (filter === 'locked') return it.locked || it.restricted;
+      if (filter === 'scene') return it.kind === 'scene' || it.kind === 'snapshot' || it.kind === 'inline' || it.kind === 'prologue';
+      return it.kind === filter;
+    });
+    gridEl.replaceChildren(...filtered.map((it) => {
+      const locked = !!(it.locked || it.restricted);
+      const thumbUrl = galleryItemPreviewUrl(it);
+      const btn = el('button', {
+        type: 'button',
+        class: `album-grid-item${locked ? ' is-locked' : ''}${state.cardGallery?.index === it.index ? ' active' : ''}`,
+        title: it.caption || '',
+        onclick: () => {
+          if (locked) {
+            say(it.restricted ? '该图片在原站设为隐藏/受限' : `该图片需在原站解锁${it.cost ? `（${it.cost} 羽毛）` : ''}`);
+            return;
+          }
+          state.cardGallery.select(it.index);
+          const unlocked = items.filter((x) => !x.locked && !x.restricted);
+          const uIdx = unlocked.findIndex((x) => x.index === it.index);
+          dlg.close();
+          openLightbox({
+            items: unlocked.map(galleryItemLightboxEntry),
+            index: Math.max(0, uIdx),
+          });
+        },
+      },
+      thumbUrl ? el('img', { src: thumbUrl, alt: it.caption || '', loading: 'lazy' }) : null,
+      it.videoUrl ? el('span', { class: 'album-tag', text: 'MP4' }) : null,
+      locked ? el('span', { class: 'album-lock-badge', text: '🔒' }) : null,
+      it.caption ? el('span', { class: 'album-grid-cap', text: it.caption }) : null);
+      return btn;
+    }));
+  };
+
+  if (filtersEl) {
+    const renderFilters = () => {
+      filtersEl.replaceChildren(...cats.map((c) => el('button', {
+        type: 'button',
+        class: 'chip',
+        'aria-pressed': filter === c.key ? 'true' : 'false',
+        text: c.label,
+        onclick: () => { filter = c.key; renderFilters(); paintGrid(); },
+      })));
+    };
+    renderFilters();
+  }
+  paintGrid();
+  if (!dlg.open) dlg.showModal();
+}
+$('#album-dialog-close')?.addEventListener('click', () => $('#album-dialog')?.close());
+$('#album-dialog')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });
+
+function renderCardPortraitCarousel(d) {
+  const portrait = $('#card-portrait');
+  const stripEl = $('#card-album-strip');
+  if (!portrait) return;
+
+  const fallbackItems = (() => {
+    const c = d.media?.cover ?? null;
+    const poster = c?.poster?.url || c?.large?.url || c?.standard?.url || c?.static?.url || d.avatarUrl || '';
+    const video = c?.video?.url || '';
+    if (!poster && !video) return [];
+    return [{
+      index: 0,
+      kind: 'cover',
+      caption: d.name || '角色封面',
+      videoUrl: video,
+      posterUrl: poster,
+      fullUrl: poster,
+      largeUrl: c?.enlargement?.url || c?.large?.url || poster,
+      thumbUrl: c?.thumb?.url || poster,
+      locked: false,
+      restricted: false,
+    }];
+  })();
+
+  const items = Array.isArray(d.gallery) && d.gallery.length ? d.gallery : fallbackItems;
+  const unlockedIndices = items.map((it, idx) => ((!it.locked && !it.restricted) ? idx : -1)).filter((i) => i >= 0);
+
+  if (!items.length) {
+    state.cardGallery = null;
+    portrait.classList.remove('is-contain');
+    portrait.replaceChildren(document.createTextNode((d.name || '?').slice(0, 1)));
+    if (stripEl) { stripEl.hidden = true; stripEl.replaceChildren(); }
+    return;
+  }
+
+  const galleryState = {
+    items,
+    index: unlockedIndices[0] ?? 0,
+    contain: false,
+    preloads: [],
+    select: null,
+  };
+  state.cardGallery = galleryState;
+
+  const stepUnlocked = (delta) => {
+    if (unlockedIndices.length <= 1) return;
+    const pos = unlockedIndices.indexOf(galleryState.index);
+    const base = pos >= 0 ? pos : 0;
+    const nextIdx = unlockedIndices[(base + delta + unlockedIndices.length) % unlockedIndices.length];
+    select(nextIdx);
+  };
+
+  const renderStage = () => {
+    const cur = items[galleryState.index] ?? items[0];
+    portrait.classList.toggle('is-contain', galleryState.contain);
+    portrait.replaceChildren();
+
+    let mediaNode = null;
+    if (cur.videoUrl && !cur.locked && !cur.restricted) {
+      const video = el('video', {
+        class: 'portrait-media',
+        poster: cur.posterUrl || cur.thumbUrl || null,
+        autoplay: 'autoplay',
+        loop: 'loop',
+        muted: 'muted',
+        playsinline: 'playsinline',
+        preload: 'metadata',
+      });
+      video.muted = true;
+      video.autoplay = true;
+      mediaNode = observeVideoPlayback(video, cur.videoUrl);
+    } else {
+      const src = cur.fullUrl || cur.posterUrl || cur.thumbUrl || '';
+      const img = el('img', {
+        class: 'portrait-media',
+        src,
+        srcset: cur.srcset || null,
+        alt: cur.caption || d.name || '',
+        loading: 'eager',
+      });
+      img.addEventListener('error', () => {
+        if (cur.posterUrl && img.src !== cur.posterUrl) { img.removeAttribute('srcset'); img.src = cur.posterUrl; return; }
+        if (items.length === 1) portrait.textContent = (d.name || '?').slice(0, 1);
+      });
+      mediaNode = img;
+    }
+
+    // 原站同款交互：点击主图切换 object-cover / object-contain（不裁头），右上角点放大镜开灯箱
+    mediaNode.addEventListener('click', () => {
+      galleryState.contain = !galleryState.contain;
+      portrait.classList.toggle('is-contain', galleryState.contain);
+    });
+    portrait.append(mediaNode);
+
+    const badges = el('div', { class: 'portrait-badges' },
+      cur.nsfw ? el('span', { class: 'portrait-badge warn', text: 'NSFW' }) : null,
+      cur.videoUrl ? el('span', { class: 'portrait-badge', text: 'MP4' }) : null,
+      cur.caption && cur.kind !== 'cover' ? el('span', { class: 'portrait-badge soft', text: cur.caption }) : null,
+    );
+    if (badges.childNodes.length) portrait.append(badges);
+
+    portrait.append(el('button', {
+      type: 'button',
+      class: 'portrait-zoom',
+      title: '查看大图（支持键盘/滑动切换）',
+      'aria-label': '查看大图',
+      onclick: (ev) => {
+        ev.stopPropagation();
+        const unlocked = items.filter((x) => !x.locked && !x.restricted);
+        const uIdx = Math.max(0, unlocked.findIndex((x) => x.index === cur.index));
+        openLightbox({ items: unlocked.map(galleryItemLightboxEntry), index: uIdx });
+      },
+    }, '⤢'));
+
+    if (unlockedIndices.length > 1) {
+      portrait.append(
+        el('button', {
+          type: 'button',
+          class: 'portrait-nav prev',
+          'aria-label': '上一张立绘',
+          onclick: (ev) => { ev.stopPropagation(); stepUnlocked(-1); },
+        }, '‹'),
+        el('button', {
+          type: 'button',
+          class: 'portrait-nav next',
+          'aria-label': '下一张立绘',
+          onclick: (ev) => { ev.stopPropagation(); stepUnlocked(1); },
+        }, '›'),
+        el('div', {
+          class: 'portrait-count',
+          text: `${Math.max(1, unlockedIndices.indexOf(cur.index) + 1)} / ${unlockedIndices.length}`,
+        }),
+      );
+    }
+
+    preloadAdjacentGalleryItems(items, galleryState.index, galleryState.preloads);
+  };
+
+  const renderStrip = () => {
+    if (!stripEl) return;
+    if (items.length <= 1) {
+      stripEl.hidden = true;
+      stripEl.replaceChildren();
+      return;
+    }
+    stripEl.hidden = false;
+    const STRIP_MAX = 60;
+    const shown = items.slice(0, STRIP_MAX);
+    const overflow = Math.max(0, items.length - STRIP_MAX);
+    const nodes = shown.map((it) => {
+      const locked = !!(it.locked || it.restricted);
+      const isActive = it.index === galleryState.index;
+      const thumbUrl = galleryItemPreviewUrl(it);
+      return el('button', {
+        type: 'button',
+        class: `album-thumb${isActive ? ' active' : ''}${locked ? ' is-locked' : ''}`,
+        dataset: { idx: String(it.index) },
+        title: it.caption || '',
+        'aria-label': it.caption || `第 ${it.index + 1} 张`,
+        onclick: () => {
+          if (locked) {
+            say(it.restricted ? '该图片在原站设为隐藏/受限' : `该图片需在原站解锁${it.cost ? `（${it.cost} 羽毛）` : ''}`);
+            return;
+          }
+          select(it.index);
+        },
+      },
+      thumbUrl ? el('img', { src: thumbUrl, alt: it.caption || '', loading: 'lazy' }) : null,
+      it.videoUrl ? el('span', { class: 'album-thumb-video', text: '▶' }) : null,
+      locked ? el('span', { class: 'album-thumb-lock', text: '🔒' }) : null);
+    });
+
+    if (overflow > 0 || items.length > 8) {
+      nodes.push(el('button', {
+        type: 'button',
+        class: 'album-thumb album-more',
+        title: '查看全部相册',
+        onclick: () => openAlbumModal(d),
+      }, overflow > 0 ? `+${overflow}\n查看全部` : `全部\n${items.length} 张`));
+    }
+    stripEl.replaceChildren(...nodes);
+    const activeBtn = stripEl.querySelector(`.album-thumb[data-idx="${galleryState.index}"]`);
+    activeBtn?.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' });
+  };
+
+  function select(idx) {
+    if (idx < 0 || idx >= items.length) return;
+    galleryState.index = idx;
+    renderStage();
+    renderStrip();
+  }
+  galleryState.select = select;
+
+  // 缩略图条支持鼠标滚轮横向滚动（贴近 Swiper mousewheel 体验）
+  if (stripEl && !stripEl.dataset.wheelBound) {
+    stripEl.dataset.wheelBound = '1';
+    stripEl.addEventListener('wheel', (ev) => {
+      if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX) && stripEl.scrollWidth > stripEl.clientWidth) {
+        ev.preventDefault();
+        stripEl.scrollLeft += ev.deltaY;
+      }
+    }, { passive: false });
+  }
+
+  // 主图区域绑一次键盘左右键与 50px 指针滑动切换
+  if (!portrait.dataset.swipeBound) {
+    portrait.dataset.swipeBound = '1';
+    let startX = null;
+    portrait.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0 || ev.target.closest('button')) return;
+      startX = ev.clientX;
+    });
+    portrait.addEventListener('pointerup', (ev) => {
+      if (startX === null) return;
+      const dx = startX - ev.clientX;
+      startX = null;
+      if (Math.abs(dx) > 50 && state.cardGallery === galleryState) {
+        stepUnlocked(dx > 0 ? 1 : -1);
+      }
+    });
+    portrait.addEventListener('pointercancel', () => { startX = null; });
+    portrait.addEventListener('keydown', (ev) => {
+      if (ev.key === 'ArrowLeft') { ev.preventDefault(); stepUnlocked(-1); }
+      else if (ev.key === 'ArrowRight') { ev.preventDefault(); stepUnlocked(1); }
+    });
+  }
+
+  renderStage();
+  renderStrip();
+}
+
 function renderCard(d, sessions, editorPayload) {
   const s = d.summary ?? {};
 
-  // 立绘：优先播原站动态封面（MP4），没有就海报图，最后退首字母
-  const portrait = $('#card-portrait');
-  portrait.replaceChildren();
-  const coverEl = coverNode(d.media, { playVideo: true, fallbackUrl: d.avatarUrl });
-  if (coverEl) {
-    if (coverEl.tagName === 'IMG') {
-      coverEl.addEventListener('error', () => { portrait.textContent = (d.name || '?').slice(0, 1); });
-    }
-    portrait.append(coverEl);
-  } else {
-    portrait.textContent = (d.name || '?').slice(0, 1);
-  }
+  // 立绘轮播：优先播动态封面/完整相册（含视频按需播放、左右切图、缩略图条、点击不裁头切换）
+  renderCardPortraitCarousel(d);
 
   $('#card-eyebrow').textContent = s.spec ? `角色卡 · ${s.spec}${d.worldId ? ' · 已绑世界' : ''}` : '角色卡';
   $('#card-name').textContent = d.name;
@@ -1132,21 +1492,133 @@ function attachmentNode(a) {
 }
 
 const lightboxDialog = $('#lightbox');
-function openLightbox(src, caption = '') {
-  if (!lightboxDialog || !src) return;
+const lightboxState = { items: [], index: 0, preloads: [] };
+
+function renderLightboxSlide() {
+  if (!lightboxDialog || !lightboxState.items.length) return;
+  const idx = lightboxState.index;
+  const item = lightboxState.items[idx];
   const img = $('#lightbox-img');
-  img.src = src;
-  img.alt = caption || '查看大图';
-  $('#lightbox-cap').textContent = caption;
+  const vid = $('#lightbox-video');
+  const prevBtn = $('#lightbox-prev');
+  const nextBtn = $('#lightbox-next');
+  const countEl = $('#lightbox-count');
+  const capEl = $('#lightbox-cap');
+
+  if (vid) {
+    vid.pause();
+    vid.removeAttribute('src');
+    vid.load();
+  }
+
+  if (item.videoUrl) {
+    if (img) img.hidden = true;
+    if (vid) {
+      vid.hidden = false;
+      vid.poster = item.poster || '';
+      vid.src = item.videoUrl;
+      vid.play().catch(() => {});
+    }
+  } else if (img) {
+    if (vid) vid.hidden = true;
+    img.hidden = false;
+    if (item.srcset) img.srcset = item.srcset;
+    else img.removeAttribute('srcset');
+    img.src = item.src;
+    img.alt = item.caption || '查看大图';
+  }
+
+  const multi = lightboxState.items.length > 1;
+  if (prevBtn) prevBtn.hidden = !multi;
+  if (nextBtn) nextBtn.hidden = !multi;
+  if (countEl) countEl.textContent = multi ? `${idx + 1} / ${lightboxState.items.length}` : '';
+  if (capEl) capEl.textContent = item.caption || '';
+
+  // 与原站 ImageViewer 一致：后台预加载前后相邻大图
+  lightboxState.preloads = [];
+  if (multi) {
+    const len = lightboxState.items.length;
+    for (const nIdx of new Set([(idx - 1 + len) % len, (idx + 1) % len])) {
+      if (nIdx === idx) continue;
+      const neighbor = lightboxState.items[nIdx];
+      if (!neighbor?.src || neighbor.videoUrl) continue;
+      const pre = new Image();
+      if (neighbor.srcset) pre.srcset = neighbor.srcset;
+      pre.src = neighbor.src;
+      lightboxState.preloads.push(pre);
+    }
+  }
+}
+
+function stepLightbox(delta) {
+  const len = lightboxState.items.length;
+  if (len <= 1) return;
+  lightboxState.index = ((lightboxState.index + delta) % len + len) % len;
+  renderLightboxSlide();
+}
+
+function openLightbox(srcOrOpts, caption = '') {
+  if (!lightboxDialog) return;
+  if (srcOrOpts && typeof srcOrOpts === 'object' && Array.isArray(srcOrOpts.items)) {
+    const valid = srcOrOpts.items.filter((x) => x && (x.src || x.videoUrl));
+    if (!valid.length) return;
+    lightboxState.items = valid;
+    lightboxState.index = Math.max(0, Math.min(valid.length - 1, Number(srcOrOpts.index) || 0));
+  } else {
+    const src = String(srcOrOpts ?? '').trim();
+    if (!src) return;
+    lightboxState.items = [{ src, caption }];
+    lightboxState.index = 0;
+  }
+  renderLightboxSlide();
   if (!lightboxDialog.open) lightboxDialog.showModal();
 }
+
 $('#lightbox-close')?.addEventListener('click', () => lightboxDialog?.close());
-lightboxDialog?.addEventListener('click', (event) => { if (event.target === lightboxDialog) lightboxDialog.close(); });
+$('#lightbox-prev')?.addEventListener('click', (ev) => { ev.stopPropagation(); stepLightbox(-1); });
+$('#lightbox-next')?.addEventListener('click', (ev) => { ev.stopPropagation(); stepLightbox(1); });
+lightboxDialog?.addEventListener('close', () => {
+  const vid = $('#lightbox-video');
+  if (vid) { vid.pause(); vid.removeAttribute('src'); vid.load(); }
+});
+lightboxDialog?.addEventListener('click', (event) => {
+  if (event.target === lightboxDialog || event.target.id === 'lightbox-stage') lightboxDialog.close();
+});
+lightboxDialog?.addEventListener('keydown', (event) => {
+  if (event.key === 'ArrowLeft') { event.preventDefault(); stepLightbox(-1); }
+  else if (event.key === 'ArrowRight') { event.preventDefault(); stepLightbox(1); }
+});
+{
+  let swipeStartX = null;
+  const stageEl = $('#lightbox-stage');
+  stageEl?.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
+    swipeStartX = ev.clientX;
+  });
+  stageEl?.addEventListener('pointerup', (ev) => {
+    if (swipeStartX === null) return;
+    const dx = swipeStartX - ev.clientX;
+    swipeStartX = null;
+    if (Math.abs(dx) > 50) stepLightbox(dx > 0 ? 1 : -1);
+  });
+  stageEl?.addEventListener('pointercancel', () => { swipeStartX = null; });
+}
+
 document.addEventListener('click', (event) => {
   if (!(event.target instanceof Element)) return;
   const img = event.target.closest('.msg-scene-fig img, .msg-attachments img, .msg-attach-img, .msg-generated img');
   if (!img) return;
   event.preventDefault();
+  const gallery = img.closest('.msg-scene-gallery');
+  if (gallery) {
+    const imgs = $$('img', gallery);
+    const index = Math.max(0, imgs.indexOf(img));
+    openLightbox({
+      items: imgs.map((n) => ({ src: n.getAttribute('src') || '', caption: n.getAttribute('alt') || '' })),
+      index,
+    });
+    return;
+  }
   openLightbox(img.getAttribute('src'), img.getAttribute('alt') || '');
 });
 
@@ -3430,14 +3902,23 @@ function renderRichPullPreview(out) {
   const cover = coverNode(media, { className: 'rich-cover', playVideo: true, fallbackUrl: out.avatarUrl })
     ?? el('div', { class: 'rich-cover', style: 'display:grid;place-items:center;font-size:24px;font-weight:700', text: (cardData.name || '?').slice(0, 1) });
 
+  const mediaCount = (media?.album?.length || 0)
+    || ((media?.cover ? 1 : 0) + (media?.expressions?.length || 0) + (media?.inline?.length || 0) + (media?.prologues?.length || 0));
+
   const statsChips = el('div', { class: 'chips wrap' },
     el('span', { class: 'pill warn', text: out.platform }),
     el('span', { class: 'pill', text: `12段 ${filled}/12` }),
     el('span', { class: 'pill', text: `世界书 ${out.loreCount} 条` }),
     el('span', { class: 'pill', text: `开场白 ${1 + (out.greetingCount ?? 0)} 个` }),
+    mediaCount > 0 ? el('span', { class: 'pill', text: `画廊/立绘 ${mediaCount} 张` }) : null,
     out.jsxComponents?.length ? el('span', { class: 'pill warn', text: `JSX 组件 ${out.jsxComponents.length} 个` }) : null,
     out.recommendedPersonas?.length ? el('span', { class: 'pill', text: `推荐人设 ${out.recommendedPersonas.length}` }) : null,
   );
+
+  const previewThumbs = [
+    ...(media?.expressions ?? []).map((e) => e?.thumb?.url || e?.poster?.url || e?.static?.url).filter(Boolean),
+    ...(media?.inline ?? []).map((x) => x?.localUrl || x?.url).filter(Boolean),
+  ].slice(0, 12);
 
   const nodes = [
     el('div', { class: 'rich-head' },
@@ -3447,6 +3928,10 @@ function renderRichPullPreview(out) {
         statsChips,
         cardData.tags?.length ? el('div', { class: 'chips wrap' }, ...cardData.tags.slice(0, 8).map((t) => el('span', { class: 'chip', text: t }))) : null)),
   ];
+
+  if (previewThumbs.length) {
+    nodes.push(el('div', { class: 'album-strip preview' }, ...previewThumbs.map((u) => el('div', { class: 'album-thumb' }, el('img', { src: u, alt: '', loading: 'lazy' })))));
+  }
 
   if (out.warnings?.length) {
     nodes.push(el('div', { class: 'notice warn', style: 'margin:0', text: out.warnings.join('\n') }));

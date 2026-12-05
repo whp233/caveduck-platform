@@ -122,7 +122,10 @@
       <!-- ─────────────────────────── 角色详情 ─────────────────────────── -->
       <section id="view-card" class="view" aria-label="角色详情" hidden>
         <header class="card-hero">
-          <div id="card-portrait" class="portrait"></div>
+          <div class="card-media-col">
+            <div id="card-portrait" class="portrait" tabindex="0" aria-label="角色立绘轮播"></div>
+            <div id="card-album-strip" class="album-strip" hidden></div>
+          </div>
           <div class="hero-text">
             <p class="eyebrow" id="card-eyebrow">角色卡</p>
             <h1 id="card-name" class="display">…</h1>
@@ -1277,10 +1280,34 @@
     </div>
   </dialog>
 
+  <dialog id="album-dialog" class="sheet album-sheet" closedby="any" aria-label="角色相册">
+    <div class="sheet-card">
+      <div class="sheet-head">
+        <div>
+          <p class="eyebrow">媒体相册</p>
+          <h2 id="album-dialog-title">全部图片与视频</h2>
+        </div>
+        <button type="button" class="icon-btn" id="album-dialog-close" aria-label="关闭相册">×</button>
+      </div>
+      <div id="album-filters" class="chips wrap album-filters"></div>
+      <div class="sheet-scroll">
+        <div id="album-grid" class="album-grid"></div>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="lightbox" class="lightbox-dialog" closedby="any" aria-label="查看大图">
     <button type="button" class="icon-btn lightbox-close" id="lightbox-close" aria-label="关闭大图">×</button>
-    <img id="lightbox-img" alt="">
-    <p id="lightbox-cap" class="lightbox-cap"></p>
+    <button type="button" class="icon-btn lightbox-nav prev" id="lightbox-prev" aria-label="上一张" hidden>‹</button>
+    <div id="lightbox-stage" class="lightbox-stage">
+      <img id="lightbox-img" alt="">
+      <video id="lightbox-video" controls autoplay loop muted playsinline hidden></video>
+    </div>
+    <button type="button" class="icon-btn lightbox-nav next" id="lightbox-next" aria-label="下一张" hidden>›</button>
+    <div class="lightbox-meta">
+      <span id="lightbox-count" class="lightbox-count"></span>
+      <p id="lightbox-cap" class="lightbox-cap"></p>
+    </div>
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

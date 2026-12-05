@@ -8,7 +8,10 @@ import { DeriveService } from './derive.js';
 import { htmlToText } from '../core/derive.js';
 import { classifyUniversalUrl, chubApiUrl, parseUniversalResponse } from '../core/universalImport.js';
 import { normalizePlatform, resolvePlatformAuth } from './platformAuth.js';
-import { extFromMime, mediaDownloadPlan, mediaLocalName, applyMediaDownloads, rewriteHtmlImageUrls, sniffMediaExt, extractCaveduckMedia } from '../core/mediaAssets.js';
+import {
+  extFromMime, isVideoMime, mediaDownloadPlan, mediaLocalName, applyMediaDownloads,
+  rewriteHtmlImageUrls, sniffMediaExt, extractCaveduckMedia, normalizeCaveduckAlbum,
+} from '../core/mediaAssets.js';
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
@@ -282,14 +285,18 @@ export class PlatformPuller {
     includeVideo = true,
     maxExpressions = 40,
     maxInline = 20,
+    maxAlbum = 60,
+    includeEnlargement = true,
     maxBytes = 12 * 1024 * 1024,
     concurrency = 4,
+    retries = 1,
+    retryDelayMs = 200,
   } = {}) {
     const card = character?.card;
     const media = card?.data?.extensions?.caveduck?.media;
     if (!character?.id || !media) return null;
 
-    const plan = mediaDownloadPlan(media, { includeVideo, maxExpressions, maxInline });
+    const plan = mediaDownloadPlan(media, { includeVideo, maxExpressions, maxInline, maxAlbum, includeEnlargement });
     if (!plan.length) return null;
 
     const done = [];
@@ -299,23 +306,60 @@ export class PlatformPuller {
     const inflight = new Map();
 
     const download = async (item) => {
-      const res = await this.fetch(item.url, {
-        headers: { 'user-agent': BROWSER_UA, referer: 'https://caveduck.io/' },
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const len = Number(res.headers?.get?.('content-length') ?? 0);
-      if (len && len > maxBytes) throw new Error(`超过 ${maxBytes} 字节上限`);
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > maxBytes) throw new Error(`超过 ${maxBytes} 字节上限`);
-      const ct = String(res.headers?.get?.('content-type') ?? '').split(';')[0].trim();
-      const ext = extFromMime(ct, item.url) || item.ext || sniffMediaExt(buf) || 'bin';
-      const rel = this.library.saveAsset(`chars/${character.id}`, mediaLocalName(item), { data: buf, ext });
-      return {
-        localUrl: `/assets/${rel.replace(/^assets\//, '')}`,
-        ext,
-        mimetype: ct || item.mimetype || '',
-        bytes: buf.length,
-      };
+      const accept = isVideoMime(item.mimetype) || item.kind === 'video'
+        ? 'video/*,image/*,*/*;q=0.8'
+        : 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8';
+      let lastErr = null;
+      for (let attempt = 0; attempt <= Math.max(0, retries); attempt++) {
+        try {
+          const res = await this.fetch(item.url, {
+            headers: {
+              'user-agent': BROWSER_UA,
+              referer: 'https://caveduck.io/',
+              accept,
+            },
+          });
+          if (!res.ok) {
+            const retriable = res.status === 429 || res.status >= 500;
+            const err = new Error(`HTTP ${res.status}`);
+            if (retriable && attempt < retries) {
+              lastErr = err;
+              if (retryDelayMs > 0) await sleep(retryDelayMs * (attempt + 1));
+              continue;
+            }
+            throw err;
+          }
+          const len = Number(res.headers?.get?.('content-length') ?? 0);
+          if (len && len > maxBytes) throw new Error(`超过 ${maxBytes} 字节上限`);
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (buf.length > maxBytes) throw new Error(`超过 ${maxBytes} 字节上限`);
+          const ct = String(res.headers?.get?.('content-type') ?? '').toLowerCase().split(';')[0].trim();
+          const sniffed = sniffMediaExt(buf);
+          if (ct.startsWith('text/') || ct === 'application/json') {
+            throw new Error(`非媒体响应 (${ct})`);
+          }
+          if (!ct && !sniffed) {
+            const head = buf.subarray(0, 32).toString('utf8').trimStart().toLowerCase();
+            if (head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('{')) {
+              throw new Error('非媒体响应 (疑似错误页)');
+            }
+          }
+          const ext = extFromMime(ct, item.url) || item.ext || sniffed || 'bin';
+          const rel = this.library.saveAsset(`chars/${character.id}`, mediaLocalName(item), { data: buf, ext });
+          return {
+            localUrl: `/assets/${rel.replace(/^assets\//, '')}`,
+            ext,
+            mimetype: ct || item.mimetype || '',
+            bytes: buf.length,
+          };
+        } catch (err) {
+          lastErr = err;
+          const isHttpAbort = /非媒体响应|超过 .* 字节|HTTP 4\d\d/.test(err?.message || '') && !/HTTP 429/.test(err?.message || '');
+          if (isHttpAbort || attempt >= retries) throw err;
+          if (retryDelayMs > 0) await sleep(retryDelayMs * (attempt + 1));
+        }
+      }
+      throw lastErr || new Error('下载失败');
     };
 
     const runOne = async (item) => {
@@ -370,6 +414,55 @@ export class PlatformPuller {
     };
   }
 
+  async _pullCaveduckAlbum(uuid, { cookie = '', token = '', maxPages = 5, numPerPage = 60 } = {}) {
+    if (!uuid || (!String(cookie ?? '').trim() && !String(token ?? '').trim())) return [];
+    const headers = makeAuthHeaders({
+      cookie, token, origin: 'https://caveduck.io', referer: 'https://caveduck.io/',
+    });
+    const combined = [];
+    const seenKeys = new Set();
+    const absorb = (rawItems) => {
+      for (const it of normalizeCaveduckAlbum(rawItems)) {
+        const k = it.mediaId ? `media:${it.mediaId}` : (it.static?.url || it.poster?.url || it.video?.url || '');
+        if (!k || seenKeys.has(k)) continue;
+        seenKeys.add(k);
+        combined.push({ ...it, index: combined.length });
+      }
+    };
+
+    try {
+      const first = await fetchJson(
+        `https://caveduck.io/api/album/character/${encodeURIComponent(uuid)}?restriction_mode=visible&include_snapshots=true`,
+        { headers, fetchImpl: this.fetch },
+      );
+      if (!first.ok || !first.data) return [];
+      absorb(first.data);
+
+      const totalPages = Math.min(maxPages, Math.max(1, Number(first.data?.total_pages ?? 1) || 1));
+      const totalCount = Number(first.data?.total ?? first.data?.total_count ?? 0) || 0;
+      const needMore = totalPages > 1 || (totalCount > combined.length && combined.length >= numPerPage);
+      if (needMore) {
+        for (let page = 1; page < maxPages; page++) {
+          if (this.intervalMs > 0) await sleep(this.intervalMs);
+          const p = await fetchJson(
+            `https://caveduck.io/api/album/character/${encodeURIComponent(uuid)}/expressions?page=${page}&num_per_page=${numPerPage}&restriction_mode=visible`,
+            { headers, fetchImpl: this.fetch },
+          );
+          if (!p.ok || !p.data) break;
+          const items = Array.isArray(p.data) ? p.data : (p.data.items ?? p.data.expressions ?? []);
+          if (!items.length) break;
+          absorb(items);
+          const tp = Number(p.data?.total_pages ?? 0) || 0;
+          if (tp && page + 1 >= tp) break;
+          if (items.length < numPerPage) break;
+        }
+      }
+    } catch {
+      return combined;
+    }
+    return combined;
+  }
+
   async _pullCaveduckCharacter(uuid, { lang = 'zh-CN' } = {}) {
     const r = await fetchJson(`https://caveduck.io/api/character/${encodeURIComponent(uuid)}`, {
       headers: { 'accept-language': `${lang},en;q=0.8` },
@@ -381,6 +474,7 @@ export class PlatformPuller {
     return {
       sourceFormat: 'caveduck-public',
       payload: r.data,
+      charUuid: uuid,
       // 头像用 poster 静态图；没有才退回原 image（可能是 1MB 的 GIF）
       avatarUrl: extractCaveduckMedia(r.data).cover?.poster?.url || r.data.image || '',
     };
@@ -493,6 +587,8 @@ export class PlatformPuller {
     return {
       sourceFormat: 'caveduck-debug',
       payload: merged,
+      charUuid: charUuid || '',
+      pubChar,
       avatarUrl: pubChar?.image || pubChar?.image_media?.url || '',
     };
   }
@@ -1034,20 +1130,41 @@ export class PlatformPuller {
       avatar,
     });
 
-    // 已入库的 Caveduck 卡：把封面多形态 / 表情差分 / 正文内嵌图搬进本地 assets。
+    // 已入库的 Caveduck 卡：可选先补拉用户相册（仅在提供 Cookie/Token 时），再把多形态/表情/相册/内嵌图搬进本地 assets。
     // 下载失败不影响开聊，只记进 warnings。
     let mediaSummary = null;
-    if (opts.save && parsedTarget.platform === 'caveduck' && derived.character && opts.includeMedia !== false) {
-      try {
-        mediaSummary = await this._materializeCaveduckMedia(derived.character, opts);
-        if (mediaSummary) {
-          derived.character = this.library.get(derived.character.id) ?? derived.character;
-          if (mediaSummary.failed) {
-            derived.warnings = [...(derived.warnings ?? []), `媒体下载：成功 ${mediaSummary.downloaded} 个，失败 ${mediaSummary.failed} 个`];
+    if (opts.save && parsedTarget.platform === 'caveduck' && derived.character) {
+      const charUuid = pulled.charUuid || (parsedTarget.kind === 'character' ? parsedTarget.id : '');
+      const card = derived.character.card;
+      const existingMedia = card?.data?.extensions?.caveduck?.media;
+      const baseMedia = existingMedia ?? (pulled.pubChar ? extractCaveduckMedia(pulled.pubChar) : null);
+      let albumItems = [];
+      if (charUuid && (auth.cookie || auth.token) && opts.includeAlbum !== false) {
+        albumItems = await this._pullCaveduckAlbum(charUuid, pullOpts);
+      }
+      if ((pulled.pubChar && !existingMedia && baseMedia) || albumItems.length) {
+        const patchedCard = structuredClone(card);
+        patchedCard.data = patchedCard.data ?? {};
+        patchedCard.data.extensions = patchedCard.data.extensions ?? {};
+        const cd = patchedCard.data.extensions.caveduck = patchedCard.data.extensions.caveduck ?? {};
+        cd.media = { ...(baseMedia ?? {}), ...(albumItems.length ? { album: albumItems } : {}) };
+        this.library.update(derived.character.id, { card: patchedCard });
+        derived.character = this.library.detail(derived.character.id) ?? { ...derived.character, card: patchedCard };
+      }
+
+      if (opts.includeMedia !== false) {
+        try {
+          mediaSummary = await this._materializeCaveduckMedia(derived.character, opts);
+          if (mediaSummary) {
+            if (albumItems.length) mediaSummary.albumCount = albumItems.length;
+            derived.character = this.library.get(derived.character.id) ?? derived.character;
+            if (mediaSummary.failed) {
+              derived.warnings = [...(derived.warnings ?? []), `媒体下载：成功 ${mediaSummary.downloaded} 个，失败 ${mediaSummary.failed} 个`];
+            }
           }
+        } catch (err) {
+          derived.warnings = [...(derived.warnings ?? []), `媒体下载失败：${err?.message ?? err}`];
         }
-      } catch (err) {
-        derived.warnings = [...(derived.warnings ?? []), `媒体下载失败：${err?.message ?? err}`];
       }
     }
 
