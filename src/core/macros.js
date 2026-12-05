@@ -88,11 +88,14 @@ function evalIfBlocks(src, values) {
   };
   let out = src;
   // 从内向外归约最多 8 层，防止病态嵌套
-  for (let i = 0; i < 8 && out.includes('{{#if'); i++) {
-    const next = out.replace(/\{\{#if\s+([^}]+)\}\}([\s\S]*?)\{\{\/if\}\}/g, (_, cond, inner) => {
-      const parts = inner.split(/\{\{else\}\}/);
+  // 从最内层不包含嵌套 {{#if}} 的块开始逐层归约，避免跨层误吞 {{else}} / {{/if}}
+  for (let i = 0; i < 16 && out.includes('{{#if'); i++) {
+    const next = out.replace(/\{\{#if\s+([^}]+)\}\}((?:(?!\{\{#if\b)[\s\S])*?)\{\{\/if\}\}/g, (_, cond, inner) => {
+      const elseIdx = inner.indexOf('{{else}}');
+      const yes = elseIdx >= 0 ? inner.slice(0, elseIdx) : inner;
+      const no = elseIdx >= 0 ? inner.slice(elseIdx + 8) : '';
       const ok = evaluateCondition(cond, scope, { fallback: false });
-      return ok ? (parts[0] ?? '') : (parts[1] ?? '');
+      return ok ? yes : no;
     });
     if (next === out) break;
     out = next;

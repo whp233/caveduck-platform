@@ -149,6 +149,7 @@ export class MemoryService {
     if (!opts.enabled && !force) return { ok: true, skipped: 'disabled' };
 
     const through = chat.compacted_through_id ?? 0;
+    const startSummary = String(chat.summary ?? '');
     const rows = this.db.prepare(`
       SELECT id, role, body FROM message
        WHERE chat_id = ? AND id > ? AND body <> ''
@@ -189,12 +190,21 @@ export class MemoryService {
     const summary = cleanSummary(text, { maxChars: opts.summaryMaxChars });
     if (!summary) return { ok: false, reason: '摘要是空的或太短' };
 
-    // 落库：摘要 + 归档 + 推进切点，一个事务
+    // 落库：先校验并发/回滚 TOCTOU（await 期间是否被删消息/回滚/重压缩），再写摘要 + 归档 + 推进切点
     this.chatService.db.exec('BEGIN');
     try {
+      const curChat = chats.getChat(this.db, chatId);
+      const cutRow = this.db.prepare('SELECT id FROM message WHERE id = ? AND chat_id = ?').get(plan.cutId, chatId);
+      if (!curChat || !cutRow
+        || (curChat.compacted_through_id ?? 0) !== through
+        || String(curChat.summary ?? '') !== startSummary) {
+        this.db.exec('ROLLBACK');
+        return { ok: true, skipped: 'stale_after_rollback' };
+      }
       memories.rotateSummary(this.db, chatId, summary, {
         archive: true,
         dropKeyMoments: false,   // key_moment 是用户/AI 单独维护的，压缩不该吞掉它
+        compactedThroughId: plan.cutId,
       });
       this.db.prepare('UPDATE chat SET compacted_through_id = ?, compacted_at = ? WHERE id = ?')
         .run(plan.cutId, Date.now(), chatId);
@@ -256,7 +266,10 @@ export class MemoryService {
       summary: chat.summary ?? '',
       summaryChars: [...(chat.summary ?? '')].length,
       locked: bundle.lockedNotes,
+      keyMoments: bundle.keyMoments,
       facts: bundle.facts,
+      factList: bundle.factList ?? [],
+      pinned: bundle.pinned,
       states: bundle.characterStates.length,
     };
   }

@@ -63,13 +63,26 @@ function tokenize(src) {
   return out;
 }
 
+function toFiniteNumber(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (!s) return null;
+    const n = Number(s);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
 function compare(op, l, r) {
   if (l === null || l === undefined || r === null || r === undefined) return false;
-  if (typeof l === 'number' && typeof r === 'number') {
-    if (op === '>') return l > r;
-    if (op === '<') return l < r;
-    if (op === '>=') return l >= r;
-    return l <= r;
+  const nl = toFiniteNumber(l);
+  const nr = toFiniteNumber(r);
+  if (nl !== null && nr !== null) {
+    if (op === '>') return nl > nr;
+    if (op === '<') return nl < nr;
+    if (op === '>=') return nl >= nr;
+    return nl <= nr;
   }
   const a = String(l);
   const b = String(r);

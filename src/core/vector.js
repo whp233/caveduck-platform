@@ -58,8 +58,9 @@ export function norm(a) {
   return Math.sqrt(dot(a, a));
 }
 
-/** 余弦相似度。任一向量为零向量时返回 0（而不是 NaN）。 */
+/** 余弦相似度。维数不一致或任一向量为零向量时返回 0（而不是截断误算或 NaN）。 */
 export function cosine(a, b) {
+  if (!a?.length || !b?.length || a.length !== b.length) return 0;
   const na = norm(a);
   const nb = norm(b);
   if (!na || !nb) return 0;

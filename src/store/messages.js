@@ -105,10 +105,13 @@ export function updateMessage(db, id, patch = {}) {
 export function deleteMessage(db, id) {
   const row = db.prepare('SELECT chat_id FROM message WHERE id = ?').get(id);
   if (!row) return false;
-  unindexMessage(db, id); // 触发器也会删，这里显式一次，防止触发器被误关
-  db.prepare('DELETE FROM message WHERE id = ?').run(id);
-  touchChat(db, row.chat_id);
-  return true;
+  return withTx(db, () => {
+    unindexMessage(db, id); // 触发器也会删，这里显式一次，防止触发器被误关
+    db.prepare("DELETE FROM embedding WHERE owner_kind = 'message' AND owner_id = ?").run(String(id));
+    db.prepare('DELETE FROM message WHERE id = ?').run(id);
+    touchChat(db, row.chat_id);
+    return true;
+  });
 }
 
 /**
@@ -116,11 +119,22 @@ export function deleteMessage(db, id) {
  * keepId 为 null 时清空整个会话。
  */
 export function deleteMessagesAfter(db, chatId, keepId = null) {
-  const res = keepId == null
-    ? db.prepare('DELETE FROM message WHERE chat_id = ?').run(chatId)
-    : db.prepare('DELETE FROM message WHERE chat_id = ? AND id > ?').run(chatId, keepId);
-  touchChat(db, chatId);
-  return Number(res.changes);
+  return withTx(db, () => {
+    let res;
+    if (keepId == null) {
+      db.prepare("DELETE FROM embedding WHERE owner_kind = 'message' AND chat_id = ?").run(chatId);
+      res = db.prepare('DELETE FROM message WHERE chat_id = ?').run(chatId);
+    } else {
+      db.prepare(`
+        DELETE FROM embedding
+         WHERE owner_kind = 'message'
+           AND owner_id IN (SELECT CAST(id AS TEXT) FROM message WHERE chat_id = ? AND id > ?)
+      `).run(chatId, keepId);
+      res = db.prepare('DELETE FROM message WHERE chat_id = ? AND id > ?').run(chatId, keepId);
+    }
+    touchChat(db, chatId);
+    return Number(res.changes);
+  });
 }
 
 export function countMessages(db, chatId) {

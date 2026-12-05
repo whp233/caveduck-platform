@@ -121,6 +121,28 @@ export class PluginService {
     const locales = plugin.config?.locales ?? {};
     const zh = locales['zh-CN'] ?? locales.en ?? {};
 
+    const perms = Array.isArray(plugin.permissions) ? plugin.permissions.map((x) => String(x ?? '').trim().toLowerCase()).filter(Boolean) : [];
+    const hasPerm = (req) => {
+      if (!perms.length) return true; // 未声明 permissions 的旧清单按兼容放行；显式声明则按最小权限校验
+      if (perms.includes('*') || perms.includes('all')) return true;
+      const r = String(req).toLowerCase();
+      const [ns] = r.split(':');
+      const aliases = {
+        variables: ['variables', 'variable'],
+        messages: ['messages', 'message'],
+        character: ['character', 'characters'],
+        tools: ['tools', 'tool'],
+      }[ns] ?? [ns];
+      if (perms.includes(r)) return true;
+      for (const a of aliases) {
+        if (perms.includes(a) || perms.includes(`${a}:*`) || (r.includes(':') && perms.includes(`${a}:${r.split(':')[1]}`))) return true;
+      }
+      return false;
+    };
+    const requirePerm = (req) => {
+      if (!hasPerm(req)) throw new Error(`插件「${plugin.name}」缺少权限：${req}`);
+    };
+
     const addHook = (event, fn) => {
       if (typeof fn !== 'function') return;
       const ev = String(event);
@@ -129,20 +151,24 @@ export class PluginService {
     };
 
     const varApi = {
-      get: (key, s = scope) => extras.getVariable(this.db, { scope: s || scope, key }),
-      set: (key, value, s = scope) => extras.setVariable(this.db, { scope: s || scope, key, value }),
-      delete: (key, s = scope) => extras.deleteVariable(this.db, { scope: s || scope, key }),
-      list: (s = scope) => extras.listVariables(this.db, { scope: s || scope }),
+      get: (key, s = scope) => { requirePerm('variables:read'); return extras.getVariable(this.db, { scope: s || scope, key }); },
+      set: (key, value, s = scope) => { requirePerm('variables:write'); return extras.setVariable(this.db, { scope: s || scope, key, value }); },
+      delete: (key, s = scope) => { requirePerm('variables:write'); return extras.deleteVariable(this.db, { scope: s || scope, key }); },
+      list: (s = scope) => { requirePerm('variables:read'); return extras.listVariables(this.db, { scope: s || scope }); },
     };
 
     const msgApi = {
-      count: () => (chatId ? messages.countMessages(this.db, chatId) : 0),
-      list: (limit = 50) => (chatId
-        ? messages.listMessages(this.db, chatId, { limit }).map((m) => ({
-          id: m.id, role: m.role, content: m.body, body: m.body, speakerName: m.speaker_name || '',
-        }))
-        : []),
+      count: () => { requirePerm('messages:read'); return chatId ? messages.countMessages(this.db, chatId) : 0; },
+      list: (limit = 50) => {
+        requirePerm('messages:read');
+        return chatId
+          ? messages.listMessages(this.db, chatId, { limit }).map((m) => ({
+            id: m.id, role: m.role, content: m.body, body: m.body, speakerName: m.speaker_name || '',
+          }))
+          : [];
+      },
       find: (idx = 0, filter = {}) => {
+        requirePerm('messages:read');
         if (!chatId) return [];
         let rows = messages.listMessages(this.db, chatId, { limit: 5000 });
         if (filter?.role) rows = rows.filter((r) => r.role === filter.role);
@@ -184,17 +210,18 @@ export class PluginService {
       message: msgApi,
       messages: msgApi,
       character: {
-        get: () => (ctx.characterId ? chars.getCharacter(this.db, ctx.characterId) : null),
+        get: () => { requirePerm('character:read'); return ctx.characterId ? chars.getCharacter(this.db, ctx.characterId) : null; },
       },
       regex: {
-        apply: (text, rules = []) => applyRegexRules(text, rules, 'prompt', 'all'),
+        apply: (text, rules = []) => { requirePerm('regex:apply'); return applyRegexRules(text, rules, 'prompt', 'all'); },
       },
       input: {
-        set: (text) => { queuedInputs.push({ action: 'set', text: String(text ?? '') }); return true; },
-        send: () => { queuedInputs.push({ action: 'send' }); return true; },
+        set: (text) => { requirePerm('input:write'); queuedInputs.push({ action: 'set', text: String(text ?? '') }); return true; },
+        send: () => { requirePerm('input:send'); queuedInputs.push({ action: 'send' }); return true; },
       },
       tools: {
         register: (spec = {}) => {
+          requirePerm('tools:register');
           if (!spec.name || typeof spec.handler !== 'function') return;
           tools.push({
             name: String(spec.name),
@@ -236,6 +263,8 @@ export class PluginService {
       Map,
       Set,
       Promise,
+    }, {
+      codeGeneration: { strings: false, wasm: false },
     });
 
     vm.runInContext(String(plugin.code || ''), vmCtx, {

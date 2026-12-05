@@ -117,20 +117,25 @@ export function toAnthropicMessages(messages = [], { promptCache = false } = {})
     pushOrMerge(out, role, content);
   }
 
+  let tailMutatedIdx = -1;
   if (tailSystem.length) {
     const tailText = tailSystem.join('\n\n');
     const last = out.at(-1);
     if (last && last.role === 'user') {
       last.content = prependTextToAnthropicContent(tailText, last.content);
+      tailMutatedIdx = out.length - 1;
     } else if (last && last.role === 'assistant') {
       const lastUserIdx = out.findLastIndex((m) => m.role === 'user');
       if (lastUserIdx >= 0) {
         out[lastUserIdx].content = appendTextToAnthropicContent(out[lastUserIdx].content, tailText);
+        tailMutatedIdx = lastUserIdx;
       } else {
         out.splice(out.length - 1, 0, { role: 'user', content: tailText });
+        tailMutatedIdx = out.length - 2;
       }
     } else {
       out.push({ role: 'user', content: tailText });
+      tailMutatedIdx = out.length - 1;
     }
   }
 
@@ -139,9 +144,13 @@ export function toAnthropicMessages(messages = [], { promptCache = false } = {})
     ? [{ type: 'text', text: systemText, cache_control: { type: 'ephemeral' } }]
     : '';
 
-  const anchorIdx = out.length >= 2 && (out.at(-1).role === 'user' || out.at(-1).role === 'assistant')
+  let anchorIdx = out.length >= 2 && (out.at(-1).role === 'user' || out.at(-1).role === 'assistant')
     ? out.length - 2
     : -1;
+  // prefill 模式下若 out[length - 2] 刚并入了每轮变化的 tailSystem，就把缓存断点前移到上一条稳定轮次，防止前缀缓存失效
+  if (anchorIdx >= 1 && anchorIdx === tailMutatedIdx) {
+    anchorIdx -= 1;
+  }
   const cachedMessages = out.map((m, i) => {
     if (i !== anchorIdx) return m;
     if (Array.isArray(m.content)) {

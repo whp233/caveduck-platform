@@ -80,11 +80,23 @@ export function planCompaction(rows = [], opts = {}) {
   };
 }
 
-/** 把一段消息压成「玩家 / 叙事」交替的纯文本，每条截断。 */
+/** 把一段消息压成「玩家 / 叙事」交替的纯文本；超长消息保留首尾避免丢失结局动作。 */
 export function formatTranscript(rows = [], { perMessageChars = MEMORY_DEFAULTS.perMessageChars } = {}) {
   return rows.map((m) => {
     const who = m.role === 'user' ? '玩家' : m.role === 'system' ? '旁白' : '叙事';
-    const text = String(m.body ?? '').replace(/\s+/g, ' ').trim().slice(0, perMessageChars);
+    const clean = String(m.body ?? '').replace(/\s+/g, ' ').trim();
+    const chars = [...clean];
+    let text = clean;
+    if (chars.length > perMessageChars) {
+      if (perMessageChars <= 16) {
+        text = chars.slice(0, perMessageChars).join('');
+      } else {
+        const innerBudget = perMessageChars - 3;
+        const headLen = Math.max(1, Math.ceil(innerBudget * 0.65));
+        const tailLen = Math.max(1, innerBudget - headLen);
+        text = `${chars.slice(0, headLen).join('')} … ${chars.slice(-tailLen).join('')}`;
+      }
+    }
     return `${who}：${text}`;
   }).filter((line) => line.length > 3).join('\n');
 }

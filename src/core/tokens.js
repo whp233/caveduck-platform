@@ -43,9 +43,25 @@ export function estimateTokens(text) {
   return Math.ceil(tokens);
 }
 
-/** 一条消息（含角色开销）。 */
-export function estimateMessage({ content = '', role = 'user' } = {}) {
-  return estimateTokens(content) + MESSAGE_OVERHEAD + Math.ceil(role.length / 4);
+function estimateAttachmentTokens(attachments) {
+  if (!Array.isArray(attachments) || !attachments.length) return 0;
+  let total = 0;
+  for (const a of attachments) {
+    if (!a || typeof a !== 'object') continue;
+    if (a.textContent) total += estimateTokens(a.textContent);
+    if (a.caption) total += estimateTokens(a.caption);
+    const b64Len = a.base64 ? String(a.base64).length : (a.dataUrl ? String(a.dataUrl).length : 0);
+    if (b64Len > 0) {
+      const approxBytes = Math.floor((b64Len * 3) / 4);
+      total += Math.min(1024, Math.max(256, Math.round(approxBytes / 1024) * 8));
+    }
+  }
+  return total;
+}
+
+/** 一条消息（含角色开销与多模态附件开销）。 */
+export function estimateMessage({ content = '', role = 'user', attachments = null } = {}) {
+  return estimateTokens(content) + estimateAttachmentTokens(attachments) + MESSAGE_OVERHEAD + Math.ceil(role.length / 4);
 }
 
 /** 一组消息。 */

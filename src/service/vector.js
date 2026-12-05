@@ -10,7 +10,7 @@
 import * as store from '../store/embeddings.js';
 import { embed, chunkTexts, embeddingsEndpoint, EmbeddingError } from '../providers/embeddings.js';
 import { hashText, cosine, topK, decodeVector } from '../core/vector.js';
-import { collectLoreEntries } from '../core/lorebook.js';
+import { collectLoreEntries, evaluateLoreCondition } from '../core/lorebook.js';
 
 export class VectorService {
   /** @param {import('./chat.js').ChatService} chatService */
@@ -35,11 +35,16 @@ export class VectorService {
   config(settings = null) {
     const s = settings ?? this.chatService.runtime(null);
     const baseUrl = String(s.embeddingBaseUrl ?? '').trim() || String(s.baseUrl ?? '').trim();
+    const model = String(s.embeddingModel ?? '').trim() || 'qwen3-embedding-8b';
+    const endpoint = embeddingsEndpoint(baseUrl);
+    // 按 model + 规范化 endpoint 做分桶键，避免跨服务复用同名模型的不同向量空间
+    const profileModel = endpoint ? `${model}@${hashText(endpoint.toLowerCase())}` : model;
     return {
       enabled: !!s.embedding,
-      model: String(s.embeddingModel ?? '').trim() || 'qwen3-embedding-8b',
+      model,
+      profileModel,
       baseUrl,
-      endpoint: embeddingsEndpoint(baseUrl),
+      endpoint,
       apiKey: String(s.embeddingApiKey ?? '').trim() || String(s.apiKey ?? ''),
       headers: s.headers ?? {},
       batch: Math.max(1, Math.min(64, Number(s.embeddingBatch) || 16)),
@@ -95,7 +100,7 @@ export class VectorService {
   }
 
   async _indexChatInner(chatId, { force, limit, cfg, includeMemories }) {
-    const model = cfg.model;
+    const model = cfg.profileModel;
     const errors = [];
     let indexed = 0;
 
@@ -109,7 +114,7 @@ export class VectorService {
           baseUrl: cfg.baseUrl,
           apiKey: cfg.apiKey,
           headers: cfg.headers,
-          model,
+          model: cfg.model,
           input: batch.map((r) => r.body),
           timeoutMs: cfg.timeoutMs,
           fetchImpl: this.fetchImpl ?? globalThis.fetch,
@@ -145,7 +150,7 @@ export class VectorService {
             baseUrl: cfg.baseUrl,
             apiKey: cfg.apiKey,
             headers: cfg.headers,
-            model,
+            model: cfg.model,
             input: batch.map((r) => r.content),
             timeoutMs: cfg.timeoutMs,
             fetchImpl: this.fetchImpl ?? globalThis.fetch,
@@ -177,7 +182,7 @@ export class VectorService {
       memIndexed,
       remaining: Math.max(0, stale.length - indexed),
       memRemaining,
-      model,
+      model: cfg.model,
       errors,
     };
   }
@@ -194,7 +199,7 @@ export class VectorService {
       .filter((e) => !e.constant && e.content)
       .map((e, i) => {
         const scope = e.source === 'world' ? `world:${world?.id || 'shared'}` : `card:${cardId || 'local'}`;
-        const ownerId = `${scope}:${e.id ?? i}`;
+        const ownerId = `${scope}:${e.uid ?? e.id ?? i}`;
         const embedText = [e.name, e.keys?.join(', '), e.content].filter(Boolean).join('\n');
         return { entry: e, scope, ownerId, embedText, hash: hashText(embedText) };
       });
@@ -202,7 +207,7 @@ export class VectorService {
 
     const stale = entries.filter((item) => {
       if (force) return true;
-      const existing = store.getEmbedding(this.db, 'lore', item.ownerId, cfg.model);
+      const existing = store.getEmbedding(this.db, 'lore', item.ownerId, cfg.profileModel);
       return !existing || existing.text_hash !== item.hash;
     });
     const target = stale.slice(0, Math.max(1, limit));
@@ -224,7 +229,7 @@ export class VectorService {
             kind: 'lore',
             ownerId: item.ownerId,
             chatId: item.scope,
-            model: cfg.model,
+            model: cfg.profileModel,
             vec: res.vectors[idx],
             textHash: item.hash,
             dim: res.dim,
@@ -247,9 +252,10 @@ export class VectorService {
     };
   }
 
-  /** 语义检索世界书条目（自动增量补齐缺失条目的向量，不命中恒常条目）。 */
+  /** 语义检索世界书条目（自动增量补齐缺失条目的向量，不命中恒常条目，按 condition 门控）。 */
   async searchLore({
     card = null, cardId = '', world = null, texts = [], limit = 4, settings = null, minScore = 0.25,
+    state = {}, vars = {},
   } = {}) {
     const cfg = this.config(settings);
     if (!cfg.enabled) return [];
@@ -257,7 +263,7 @@ export class VectorService {
     if (!list.length) return [];
 
     const idxRes = await this.indexLore({ card, cardId, world, settings, limit: 64 });
-    const entries = idxRes.entries ?? [];
+    const entries = (idxRes.entries ?? []).filter((item) => evaluateLoreCondition(item.entry, { state, vars }));
     if (!entries.length) return [];
 
     const { vectors } = await this.embedTexts(list, settings);
@@ -265,11 +271,12 @@ export class VectorService {
 
     const scored = [];
     for (const item of entries) {
-      const row = store.getEmbedding(this.db, 'lore', item.ownerId, cfg.model);
+      const row = store.getEmbedding(this.db, 'lore', item.ownerId, cfg.profileModel);
       if (!row) continue;
       const vec = decodeVector(row.vec);
       let best = -1;
       for (const q of vectors) {
+        if (q.length !== vec.length) continue;
         const c = cosine(q, vec);
         if (c > best) best = c;
       }
@@ -283,35 +290,42 @@ export class VectorService {
       constant: false,
       matchedKeys: ['~语义召回'],
       source: item.entry.source,
+      position: item.entry.position === 'after_history' ? 'after_history' : 'before_char',
+      ...(item.entry.condition ? { condition: item.entry.condition } : {}),
       score,
     }));
   }
 
-  /** 清理非当前模型的过期向量索引。 */
+  /** 清理非当前模型/配置分桶的过期向量索引。 */
   pruneStaleModels({ chatId = null, settings = null } = {}) {
     const cfg = this.config(settings);
-    return store.pruneOtherModels(this.db, { keepModel: cfg.model, chatId });
+    const res = store.pruneOtherModels(this.db, { keepModel: cfg.profileModel, chatId });
+    return { deleted: res.deleted, keepModel: cfg.model, profileModel: cfg.profileModel };
   }
 
   /** 语义搜消息。返回形状与 store/search.js 的 searchMessages 对齐（多一个 source）。 */
   async searchMessages(chatId, texts, { limit = 8, settings = null, minScore = 0.15 } = {}) {
     const cfg = this.config(settings);
     if (!cfg.enabled) return [];
-    const rows = store.listEmbeddings(this.db, { kind: 'message', chatId, model: cfg.model });
+    const rows = store.listEmbeddings(this.db, { kind: 'message', chatId, model: cfg.profileModel });
     if (!rows.length) return [];
 
     const { vectors } = await this.embedTexts(texts, settings);
     if (!vectors.length) return [];
 
+    const liveIds = new Set(
+      this.db.prepare('SELECT id FROM message WHERE chat_id = ?').all(chatId).map((m) => Number(m.id)),
+    );
     const scored = rows.map((row) => {
       let best = -1;
       const vec = decodeVector(row.vec);
       for (const q of vectors) {
+        if (q.length !== vec.length) continue;
         const c = cosine(q, vec);
         if (c > best) best = c;
       }
       return { id: Number(row.owner_id), score: best };
-    }).filter((x) => Number.isFinite(x.id) && x.score >= minScore);
+    }).filter((x) => Number.isFinite(x.id) && liveIds.has(x.id) && x.score >= minScore);
 
     const top = topK(scored, limit);
     if (!top.length) return [];
@@ -329,21 +343,25 @@ export class VectorService {
   async searchMemories(chatId, texts, { limit = 3, settings = null, minScore = 0.2 } = {}) {
     const cfg = this.config(settings);
     if (!cfg.enabled) return [];
-    const rows = store.listEmbeddings(this.db, { kind: 'memory', chatId, model: cfg.model });
+    const rows = store.listEmbeddings(this.db, { kind: 'memory', chatId, model: cfg.profileModel });
     if (!rows.length) return [];
 
     const { vectors } = await this.embedTexts(texts, settings);
     if (!vectors.length) return [];
 
+    const liveMemIds = new Set(
+      this.db.prepare('SELECT id FROM memory WHERE chat_id = ?').all(chatId).map((m) => Number(m.id)),
+    );
     const scored = rows.map((row) => {
       let best = -1;
       const vec = decodeVector(row.vec);
       for (const q of vectors) {
+        if (q.length !== vec.length) continue;
         const c = cosine(q, vec);
         if (c > best) best = c;
       }
       return { id: Number(row.owner_id), score: best };
-    }).filter((x) => Number.isFinite(x.id) && x.score >= minScore);
+    }).filter((x) => Number.isFinite(x.id) && liveMemIds.has(x.id) && x.score >= minScore);
 
     const top = topK(scored, limit);
     if (!top.length) return [];
@@ -361,25 +379,26 @@ export class VectorService {
   status({ chatId = null, settings = null } = {}) {
     const cfg = this.config(settings);
     const model = cfg.model;
+    const profileModel = cfg.profileModel;
     const count = (sql, ...args) => this.db.prepare(sql).get(...args)?.n ?? 0;
     const modelCounts = store.listModelCounts(this.db, { chatId });
     const staleCount = modelCounts
-      .filter((r) => r.model !== model)
+      .filter((r) => r.model !== profileModel)
       .reduce((sum, r) => sum + Number(r.count ?? 0), 0);
 
     if (chatId) {
       const msgTotal = count("SELECT COUNT(*) AS n FROM message WHERE chat_id = ? AND body <> ''", chatId);
-      const msgIndexed = store.embeddingStats(this.db, { kind: 'message', chatId, model }).n;
+      const msgIndexed = store.embeddingStats(this.db, { kind: 'message', chatId, model: profileModel }).n;
       const memTotal = count(
         `SELECT COUNT(*) AS n FROM memory WHERE chat_id = ? AND kind IN (${store.VECTOR_MEMORY_KINDS.map(() => '?').join(',')}) AND content <> ''`,
         chatId, ...store.VECTOR_MEMORY_KINDS,
       );
-      const memIndexed = store.embeddingStats(this.db, { kind: 'memory', chatId, model }).n;
+      const memIndexed = store.embeddingStats(this.db, { kind: 'memory', chatId, model: profileModel }).n;
       return {
-        enabled: cfg.enabled, model, endpoint: cfg.endpoint,
+        enabled: cfg.enabled, model, profileModel, endpoint: cfg.endpoint,
         messages: { total: msgTotal, indexed: msgIndexed, missing: Math.max(0, msgTotal - msgIndexed) },
         memories: { total: memTotal, indexed: memIndexed, missing: Math.max(0, memTotal - memIndexed) },
-        lore: { indexed: store.embeddingStats(this.db, { kind: 'lore', model }).n },
+        lore: { indexed: store.embeddingStats(this.db, { kind: 'lore', model: profileModel }).n },
         staleCount,
         modelCounts,
         lastError: this.lastError,
@@ -387,10 +406,10 @@ export class VectorService {
     }
 
     return {
-      enabled: cfg.enabled, model, endpoint: cfg.endpoint,
-      messages: { indexed: store.embeddingStats(this.db, { kind: 'message', model }).n },
-      memories: { indexed: store.embeddingStats(this.db, { kind: 'memory', model }).n },
-      lore: { indexed: store.embeddingStats(this.db, { kind: 'lore', model }).n },
+      enabled: cfg.enabled, model, profileModel, endpoint: cfg.endpoint,
+      messages: { indexed: store.embeddingStats(this.db, { kind: 'message', model: profileModel }).n },
+      memories: { indexed: store.embeddingStats(this.db, { kind: 'memory', model: profileModel }).n },
+      lore: { indexed: store.embeddingStats(this.db, { kind: 'lore', model: profileModel }).n },
       staleCount,
       modelCounts,
       lastError: this.lastError,

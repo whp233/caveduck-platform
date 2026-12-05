@@ -72,12 +72,22 @@ export function updateMemory(db, id, patch = {}) {
 }
 
 export function deleteMemory(db, id) {
-  return db.prepare('DELETE FROM memory WHERE id = ?').run(id).changes > 0;
+  return withTx(db, () => {
+    db.prepare("DELETE FROM embedding WHERE owner_kind = 'memory' AND owner_id = ?").run(String(id));
+    return db.prepare('DELETE FROM memory WHERE id = ?').run(id).changes > 0;
+  });
 }
 
 export function clearKind(db, chatId, kind) {
   assertKind(kind);
-  return Number(db.prepare('DELETE FROM memory WHERE chat_id = ? AND kind = ?').run(chatId, kind).changes);
+  return withTx(db, () => {
+    db.prepare(`
+      DELETE FROM embedding
+       WHERE owner_kind = 'memory'
+         AND owner_id IN (SELECT CAST(id AS TEXT) FROM memory WHERE chat_id = ? AND kind = ?)
+    `).run(chatId, kind);
+    return Number(db.prepare('DELETE FROM memory WHERE chat_id = ? AND kind = ?').run(chatId, kind).changes);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -113,6 +123,18 @@ export function factsMap(db, chatId) {
   return out;
 }
 
+/** 返回全部 fact（包含手动添加但无 key 的条目），供提示词拼装使用。 */
+export function listFacts(db, chatId) {
+  const rows = db.prepare("SELECT id, content, pinned, meta_json FROM memory WHERE chat_id = ? AND kind = 'fact' ORDER BY created_at, id")
+    .all(chatId);
+  return rows.map((r) => ({
+    id: r.id,
+    key: String(parseJson(r.meta_json, {}).key ?? '').trim(),
+    content: r.content,
+    pinned: !!r.pinned,
+  }));
+}
+
 // ---------------------------------------------------------------------------
 // 提示词视野：一次取出所有「常驻」记忆
 // ---------------------------------------------------------------------------
@@ -122,6 +144,7 @@ export function memoryBundle(db, chatId) {
   return {
     lockedNotes: by('locked_note').map((r) => r.content).filter(Boolean),
     facts: factsMap(db, chatId),
+    factList: listFacts(db, chatId),
     characterStates: by('character_state'),
     keyMoments: by('key_moment'),
     pinned: rows.filter((r) => r.pinned),
@@ -132,13 +155,16 @@ export function memoryBundle(db, chatId) {
  * 压缩后归档：把本轮摘要写进 memory，并同步 chat.summary。
  * keepKeyMoments=false 时清空本轮的 key_moment（它们已经进了摘要）。
  */
-export function rotateSummary(db, chatId, summary, { archive = true, dropKeyMoments = true } = {}) {
+export function rotateSummary(db, chatId, summary, { archive = true, dropKeyMoments = true, compactedThroughId = null } = {}) {
   return withTx(db, () => {
     if (archive && summary) {
+      const meta = Number.isFinite(Number(compactedThroughId)) && Number(compactedThroughId) > 0
+        ? { compactedThroughId: Number(compactedThroughId) }
+        : {};
       db.prepare(`
         INSERT INTO memory (chat_id, kind, content, pinned, meta_json, created_at)
-        VALUES (?, 'summary', ?, 0, '{}', ?)
-      `).run(chatId, summary, now());
+        VALUES (?, 'summary', ?, 0, ?, ?)
+      `).run(chatId, summary, toJson(meta, {}), now());
     }
     db.prepare('UPDATE chat SET summary = ?, updated_at = ? WHERE id = ?')
       .run(summary, now(), chatId);

@@ -40,24 +40,49 @@ function buildGeminiParts(m) {
 }
 
 export function toGeminiContents(messages = []) {
-  const systemParts = [];
+  const leadingSystem = [];
+  const tailSystem = [];
   const contents = [];
-  for (const m of messages) {
-    if (m.role === 'system') {
-      const t = String(m?.content ?? '');
-      if (t) systemParts.push(t);
-      continue;
-    }
-    const parts = buildGeminiParts(m);
-    if (!parts.length) continue;
-    const role = m.role === 'assistant' ? 'model' : 'user';
+  let seenTurn = false;
+  const pushRoleParts = (role, parts) => {
+    if (!parts.length) return;
     if (contents.length && contents[contents.length - 1].role === role) {
       contents[contents.length - 1].parts.push(...parts);
     } else {
       contents.push({ role, parts });
     }
+  };
+  for (const m of messages) {
+    if (m.role === 'system') {
+      const t = String(m?.content ?? '');
+      if (t) {
+        if (!seenTurn) leadingSystem.push(t);
+        else tailSystem.push(t);
+      }
+      continue;
+    }
+    const parts = buildGeminiParts(m);
+    if (!parts.length) continue;
+    seenTurn = true;
+    pushRoleParts(m.role === 'assistant' ? 'model' : 'user', parts);
   }
-  return { systemInstruction: systemParts.length ? { parts: [{ text: systemParts.join('\n\n') }] } : null, contents };
+  if (tailSystem.length) {
+    const tailText = tailSystem.join('\n\n');
+    const last = contents.at(-1);
+    if (last && last.role === 'user') {
+      last.parts = [{ text: tailText }, ...last.parts];
+    } else if (last && last.role === 'model') {
+      const lastUserIdx = contents.findLastIndex((c) => c.role === 'user');
+      if (lastUserIdx >= 0) {
+        contents[lastUserIdx].parts.push({ text: tailText });
+      } else {
+        contents.splice(contents.length - 1, 0, { role: 'user', parts: [{ text: tailText }] });
+      }
+    } else {
+      contents.push({ role: 'user', parts: [{ text: tailText }] });
+    }
+  }
+  return { systemInstruction: leadingSystem.length ? { parts: [{ text: leadingSystem.join('\n\n') }] } : null, contents };
 }
 
 function extractParts(json) {
